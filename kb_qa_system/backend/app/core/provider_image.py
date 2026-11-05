@@ -8,7 +8,7 @@ import binascii
 import re
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from app.core.public_http import public_get
 
@@ -16,6 +16,7 @@ MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_RESPONSE_BYTES = 88 * 1024 * 1024
 MAX_REFERENCE_IMAGE_BYTES = 1_500_000
 MAX_IMAGE_DOWNLOAD_SECONDS = 60
+MAX_IMAGE_REDIRECTS = 5
 
 
 class ProviderImageError(Exception):
@@ -115,13 +116,8 @@ def image_data_url(encoded: str, *, max_image_bytes: int = MAX_IMAGE_BYTES) -> s
     return f"data:{mime};base64,{encoded}"
 
 
-def download_provider_image_url(
-    image_url: str,
-    *,
-    request_get=public_get,
-    max_image_bytes: int = MAX_IMAGE_BYTES,
-    max_download_seconds: int = MAX_IMAGE_DOWNLOAD_SECONDS,
-) -> str:
+def _normalize_provider_image_url(image_url: str) -> str:
+    """Normalize a provider result before the public SSRF-checked request."""
     try:
         parsed = urlsplit(image_url)
         port = parsed.port
@@ -129,55 +125,83 @@ def download_provider_image_url(
         raise ProviderImageError("图片服务返回了无效地址。") from None
     if (
         len(image_url) > 2048
-        or parsed.scheme != "https"
+        or parsed.scheme not in {"http", "https"}
         or not parsed.hostname
         or parsed.username
         or parsed.password
-        or port not in {None, 443}
         or parsed.fragment
+        or port not in ({None, 80} if parsed.scheme == "http" else {None, 443})
     ):
         raise ProviderImageError("图片服务返回了无效地址。")
+    if parsed.scheme == "http":
+        hostname = parsed.hostname or ""
+        if ":" in hostname:
+            hostname = f"[{hostname}]"
+        return urlunsplit(("https", hostname, parsed.path, parsed.query, ""))
+    return image_url
 
-    try:
-        deadline = time.monotonic() + max_download_seconds
-        response = request_get(
-            image_url,
-            headers={"Accept": "image/png,image/jpeg,image/webp,image/gif,image/svg+xml"},
-            timeout=10,
-            stream=True,
-        )
-    except Exception:
-        raise ProviderImageError("图片下载失败。") from None
-    try:
-        if time.monotonic() > deadline:
+
+def download_provider_image_url(
+    image_url: str,
+    *,
+    request_get=public_get,
+    max_image_bytes: int = MAX_IMAGE_BYTES,
+    max_download_seconds: int = MAX_IMAGE_DOWNLOAD_SECONDS,
+) -> str:
+    image_url = _normalize_provider_image_url(image_url)
+    deadline = time.monotonic() + max_download_seconds
+    redirects = 0
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        if remaining == 0:
             raise ProviderImageError("图片下载超时。")
-        if response.status_code != 200:
-            raise ProviderImageError("图片下载失败。")
-        content_length = response.headers.get("Content-Length")
-        if content_length:
-            try:
-                length = int(content_length)
-                if length > max_image_bytes:
-                    raise _size_error(max_image_bytes)
-                if length < 1:
-                    raise ProviderImageError("图片服务返回了无效文件大小。")
-            except ValueError:
-                raise ProviderImageError("图片服务返回了无效文件大小。") from None
-
-        image = bytearray()
-        for chunk in response.iter_content(chunk_size=256 * 1024):
+        try:
+            response = request_get(
+                image_url,
+                headers={"Accept": "image/png,image/jpeg,image/webp,image/gif,image/svg+xml"},
+                timeout=min(10, remaining),
+                stream=True,
+            )
+        except Exception:
+            raise ProviderImageError("图片下载失败。") from None
+        try:
             if time.monotonic() > deadline:
                 raise ProviderImageError("图片下载超时。")
-            if not chunk:
+            if response.status_code in {301, 302, 303, 307, 308}:
+                if redirects >= MAX_IMAGE_REDIRECTS:
+                    raise ProviderImageError("图片重定向次数过多。")
+                location = response.headers.get("Location")
+                if not isinstance(location, str) or not location:
+                    raise ProviderImageError("图片重定向地址无效。")
+                image_url = _normalize_provider_image_url(urljoin(image_url, location))
+                redirects += 1
                 continue
-            image.extend(chunk)
-            if len(image) > max_image_bytes:
-                raise _size_error(max_image_bytes)
-    finally:
-        response.close()
-
-    encoded = base64.b64encode(image).decode("ascii")
-    return image_data_url(encoded, max_image_bytes=max_image_bytes)
+            if response.status_code != 200:
+                raise ProviderImageError("图片下载失败。")
+            content_length = response.headers.get("Content-Length")
+            if content_length:
+                try:
+                    length = int(content_length)
+                except ValueError:
+                    raise ProviderImageError("图片服务返回了无效文件大小。") from None
+                if length < 1:
+                    raise ProviderImageError("图片服务返回了无效文件大小。")
+                if length > max_image_bytes:
+                    raise _size_error(max_image_bytes)
+            image = bytearray()
+            for chunk in response.iter_content(chunk_size=256 * 1024):
+                if time.monotonic() > deadline:
+                    raise ProviderImageError("图片下载超时。")
+                if chunk:
+                    image.extend(chunk)
+                    if len(image) > max_image_bytes:
+                        raise _size_error(max_image_bytes)
+            return image_data_url(
+                base64.b64encode(image).decode("ascii"),
+                max_image_bytes=max_image_bytes,
+            )
+        finally:
+            response.close()
 
 
 async def image_data_url_from_provider_url(image_url: str) -> str:

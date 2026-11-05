@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-**2026-11-05 最新状态：Windows 桌面开发版 dev.82 已重新打包。** 包含本日文档任务界面、图片转图表及SVG/GIF等已完成改动；TypeScript/Vite、Rust release和NSIS构建成功，新EXE与安装包版本均为 `0.1.0-dev.82`。最终EXE隔离WebView2验收24项通过、15次合成HTTP、0页面异常，接收/原字节下载、任务隔离和加密恢复正常；没有真实供应商请求或重跑全量测试。安装包14,268,974字节，未签名、未安装、未部署，路径与SHA-256见[本次构建记录](DESKTOP_BUILD_2026-11-05.md)。GitHub443连接超时，版本与记录本地提交待同步；不改旧main或用户既有未跟踪资料。
+**2026-11-05 最新状态：修复工作台无法接收模型图片 URL，并重新打包桌面开发版 dev.83。** 公网 HTTP 临时地址升级为 HTTPS；桌面与服务端支持最多5跳、逐跳 SSRF 校验的重定向下载；本机模型仅保留同源 loopback HTTP。前端生图 URL、后端 provider downloader、Rust 原生接收均已更新。定向前端43项、后端下载6项、Rust图片15项通过；TypeScript、ESLint、Rust格式检查通过。最终EXE隔离WebView2验收24项通过、15次合成HTTP、0页面异常，无真实供应商请求。dev.83未签名、未安装、未部署，构建哈希见[图片 URL 修复记录](IMAGE_URL_RECEIVE_FIX_2026-11-05.md)。`simEnv` 有后端运行依赖，但缺 `pytest`、`pytest-asyncio` 和 `ruff`；使用其运行依赖并复用系统 pytest 启动器完成6项同步下载测试。仅保留既有未跟踪资料，不改旧main；Git同步状态另行记录。
 
 **2026-11-05 最新状态：已根据OpenAI官方文档接入SVG静态矢量图与GIF动画生图。** 具体支持型号为 `gpt-image-2.6-sunburst` / `gpt-image-2.6-flare`；独立图片工作室可选格式，GIF提供动作模板、镜头/速度、循环及帧数/时长、自动尺寸，实际最终提示词仍可编辑。浏览器、桌面Rust、BYOK与服务端请求均接通；SVG/GIF仅文字生成，不静默丢弃参考图。结果按真实MIME预览、原字节下载，并纳入加密任务/备份恢复。前端完整158文件/1431项，末次相关5文件/45项，隔离后端78项、Rust39项通过；生产构建/ESLint/Ruff通过。合成浏览器8组布局、原字节下载及锁库恢复通过，0真实供应商请求；未新建桌面安装包、安装或部署。详情见[格式接入记录](IMAGE_FORMATS_2026-11-05.md)，Git同步结果在末尾追加。
 
@@ -1641,3 +1641,10 @@
 - 日志/JSON/截图保留于忽略目录 `.tools/desktop-build-20261105/`。宿主及WebView2子进程退出，按隔离profile核对残留进程0；自动审批以策略限制拒绝删除 `native/run-tTkEPR/webview`，缓存暂留，没有绕过限制。没有读取/修改`.env`、真实供应商请求、业务库连接、邮件或Docker操作；未安装、发布或部署。
 - GitHub fetch因443连接约21秒超时失败，无法确认最新远端差异，因此本轮不推送；版本与记录限定本地开发分支提交，网络恢复后先fetch核对再普通推送。用户既有`.vscode/`、`docs/PROJECT_OVERVIEW.md`、`output/`、`tmp/`不纳入提交，旧main未改动。
 - 风险与下一步：交付未签名dev.82安装包供用户安装；目标实例迁移、复杂Office原生排版、生产并发和低资源真机等历史开放项保留，没有被本次打包验收覆盖。
+
+### 2026-11-05：修复生图结果 URL 无法安全接收并打包 dev.83
+
+- 根因与实现：Qwen/百炼等生图接口可能返回临时 OSS HTTP URL，或通过 CDN 重定向到最终图片；旧桌面接收链路拒绝 HTTP 和所有重定向，浏览器及服务端路径也未兼容此返回形式。公网 HTTP URL 现在先升级为 HTTPS（显式默认80端口移除），HTTP 本机连接仅允许返回与配置端点同源的 loopback。桌面Rust和后端图片下载器最多跟随5次重定向，每跳重新执行 HTTPS/端口/公网 IP、DNS SSRF校验；不向图片 CDN 转发模型 API Key，保持64 MiB图片上限、格式校验和60秒总超时。浏览器直连保持禁止重定向以避免无法逐跳安全验证。
+- 验证：前端 `workbenchModel`/图片引用定向 **43项通过**，`npm run check`、相关 ESLint、Rust `rustfmt --check`通过；Rust `local_images` **15项通过**；在 `simEnv` 运行依赖下的后端 provider 图片下载测试 **6项通过**，覆盖HTTP升级、重定向及私网拒绝。`simEnv` 自身未安装pytest/pytest-asyncio/ruff，系统Python也缺少本项目后端依赖；本次没有安装或修改环境，测试通过复用系统pytest启动器并覆盖asyncio marker配置运行6条同步专项测试。`simEnv` 合成下载冒烟测试通过，未访问真实供应商。
+- 构建产物：`npm run desktop:build`完成TypeScript/Vite、Rust release和Windows x64 NSIS构建，版本 `0.1.0-dev.83`。EXE 17,133,568字节，SHA-256 `16abf7e4def0cf2740f0ad5530275135e0b2ae4a8c30ee41a38054a19f3f0085`；安装包 14,270,177字节，SHA-256 `1749d14bd5427309018e083c6b35e553e8b5cbe744e3a872308dbd5df24ed99b`。最终EXE隔离WebView2原生图片验收 **24项通过**、15次合成HTTP、页面异常0；有效图片接收/下载原字节一致。安装包未签名、未安装、未发布或部署，未运行真实收费模型。
+- 边界与后续：浏览器直接连接仍受CORS及禁止自动重定向策略约束；公网 CDN 要能以HTTPS访问。测试报告、日志和截图在忽略目录 `.tools/image-url-fix-20261105/native-final/`。未修改`.env`、业务库、邮件、Docker或用户既有未跟踪文件；源码与记录保存为开发分支本地提交，未推送，后续推送前需先fetch核对远端。

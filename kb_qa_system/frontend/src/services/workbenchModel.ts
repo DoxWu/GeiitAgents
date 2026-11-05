@@ -74,9 +74,21 @@ function providerImageUrl(value: string, baseUrl: string): string {
   if (value.length > 2048) throw new Error('图片服务返回的图片地址无效。');
   let url: URL;
   try { url = new URL(value, `${baseUrl}/`); } catch { throw new Error('图片服务返回的图片地址无效。'); }
-  if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash || url.port && url.port !== '443'
-      || url.hostname.startsWith('[') || /^\d+(?:\.\d+){3}$/.test(url.hostname)
-      || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || url.hostname.endsWith('.localhost') || url.hostname.endsWith('.local')) {
+  let base: URL;
+  try { base = new URL(baseUrl); } catch { throw new Error('图片服务返回的图片地址无效。'); }
+  const loopbackHosts = ['localhost', '127.0.0.1', '[::1]'];
+  const sameLocalOrigin = loopbackHosts.includes(base.hostname)
+    && loopbackHosts.includes(url.hostname)
+    && base.origin === url.origin;
+  if (url.protocol === 'http:' && !sameLocalOrigin) {
+    try {
+      url.protocol = 'https:';
+      if (url.port === '80') url.port = '';
+    } catch { throw new Error('图片服务返回了不安全的图片地址。'); }
+  }
+  if ((!sameLocalOrigin && url.protocol !== 'https:') || !url.hostname || url.username || url.password || url.hash || !sameLocalOrigin && url.port && url.port !== '443'
+      || (!sameLocalOrigin && (url.hostname.startsWith('[') || /^\d+(?:\.\d+){3}$/.test(url.hostname)))
+      || (!sameLocalOrigin && (loopbackHosts.includes(url.hostname) || url.hostname.endsWith('.localhost') || url.hostname.endsWith('.local')))) {
     throw new Error('图片服务返回了不安全的图片地址。');
   }
   return url.href;

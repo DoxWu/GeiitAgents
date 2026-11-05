@@ -79,7 +79,33 @@ it('downloads Qwen image URLs without forwarding the model API key', async () =>
   expect(fetcher.mock.calls[1][1].headers).not.toHaveProperty('Authorization');
 });
 
-it.each(['http://images.example/result', 'https://127.0.0.1/private', 'https://user:pass@images.example/result', 'https://images.example:8443/result'])('rejects unsafe generated image URL %s before downloading', async resultUrl => {
+it('upgrades a public HTTP image URL to HTTPS before downloading', async () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify({ data: [{ url: 'http://images.example:80/result.png?sig=synthetic' }] })))
+    .mockResolvedValueOnce(new Response(png));
+  vi.stubGlobal('fetch', fetcher);
+  await generateWorkImage(
+    { ...profile, mode: 'direct', name: 'Qwen', baseUrl: 'https://models.example/v1', imageModel: 'qwen-image-3.0-pro' },
+    'fixture-key', 'Synthetic test image', new AbortController().signal,
+  );
+  expect(fetcher.mock.calls[1][0]).toBe('https://images.example/result.png?sig=synthetic');
+});
+
+it('preserves a same-origin loopback HTTP image URL for a local model', async () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify({ data: [{ url: 'http://127.0.0.1:11434/generated.png' }] })))
+    .mockResolvedValueOnce(new Response(png));
+  vi.stubGlobal('fetch', fetcher);
+  await generateWorkImage(
+    { ...profile, mode: 'local', baseUrl: 'http://127.0.0.1:11434/v1', imageModel: 'local-image' },
+    '', 'Synthetic local image', new AbortController().signal,
+  );
+  expect(fetcher.mock.calls[1][0]).toBe('http://127.0.0.1:11434/generated.png');
+});
+
+it.each(['https://127.0.0.1/private', 'https://user:pass@images.example/result', 'https://images.example:8443/result'])('rejects unsafe generated image URL %s before downloading', async resultUrl => {
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [{ url: resultUrl }] })));
     vi.stubGlobal('fetch', fetcher);
     await expect(generateWorkImage(

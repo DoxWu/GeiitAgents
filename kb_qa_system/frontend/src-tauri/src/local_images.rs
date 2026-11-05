@@ -1,6 +1,6 @@
 use std::{
     net::{IpAddr, SocketAddr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -10,6 +10,8 @@ const MAX_RESPONSE_BYTES: usize = 88 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REFERENCE_IMAGE_BYTES: usize = 1_500_000;
 const MAX_ENCODED_IMAGE_BYTES: usize = (MAX_IMAGE_BYTES + 2) / 3 * 4;
+const MAX_IMAGE_REDIRECTS: usize = 5;
+const MAX_IMAGE_DOWNLOAD_TIME: Duration = Duration::from_secs(60);
 
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -117,7 +119,7 @@ fn parse_image_result(body: &[u8], endpoint: &Url) -> Result<GeneratedImage, Str
     {
         return Err("IMAGE_RESULT_DOWNLOAD_FAILED".into());
     }
-    validate_image_url(&url, endpoint).map_err(|_| "IMAGE_RESULT_DOWNLOAD_FAILED")?;
+    let url = prepare_image_url(url, endpoint).map_err(|_| "IMAGE_RESULT_DOWNLOAD_FAILED")?;
     Ok(GeneratedImage::Url(url))
 }
 
@@ -130,6 +132,18 @@ fn same_local_origin(url: &Url, endpoint: &Url) -> bool {
         && url.scheme() == endpoint.scheme()
         && url.host_str() == endpoint.host_str()
         && url.port_or_known_default() == endpoint.port_or_known_default()
+}
+
+fn prepare_image_url(mut url: Url, endpoint: &Url) -> Result<Url, String> {
+    if !same_local_origin(&url, endpoint) && url.scheme() == "http" {
+        if url.port() == Some(80) {
+            url.set_port(None).map_err(|_| "Invalid image port")?;
+        }
+        url.set_scheme("https")
+            .map_err(|_| "Invalid image URL scheme")?;
+    }
+    validate_image_url(&url, endpoint)?;
+    Ok(url)
 }
 
 fn validate_image_url(url: &Url, endpoint: &Url) -> Result<(), String> {
@@ -188,86 +202,115 @@ fn public_address(ip: IpAddr) -> bool {
 }
 
 async fn download_image(url: Url, endpoint: &Url) -> Result<Vec<u8>, String> {
-    validate_image_url(&url, endpoint)?;
-    let same_local_origin = same_local_origin(&url, endpoint);
-    let host = url
-        .host_str()
-        .ok_or("Invalid image host")?
-        .trim_matches(['[', ']'])
-        .to_owned();
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(60));
-
-    if !same_local_origin {
-        if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
-            return Err("Image URL must use public HTTPS".into());
+    let deadline = Instant::now() + MAX_IMAGE_DOWNLOAD_TIME;
+    let mut url = url;
+    let mut redirects = 0;
+    loop {
+        url = prepare_image_url(url, endpoint)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Image download timed out".into());
         }
-        let port = url.port_or_known_default().ok_or("Invalid image port")?;
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            if !public_address(ip) {
-                return Err("Image host is not public".into());
+        let same_local_origin = same_local_origin(&url, endpoint);
+        let host = url
+            .host_str()
+            .ok_or("Invalid image host")?
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5).min(remaining))
+            .timeout(remaining);
+
+        if !same_local_origin {
+            let port = url.port_or_known_default().ok_or("Invalid image port")?;
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if !public_address(ip) {
+                    return Err("Image host is not public".into());
+                }
+            } else {
+                let lookup_timeout =
+                    Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now()));
+                let addresses: Vec<SocketAddr> = tokio::time::timeout(
+                    lookup_timeout,
+                    tokio::net::lookup_host((host.as_str(), port)),
+                )
+                .await
+                .map_err(|_| "Image host lookup timed out")?
+                .map_err(|_| "Image host lookup failed")?
+                .collect();
+                if addresses.is_empty()
+                    || addresses
+                        .iter()
+                        .any(|address| !public_address(address.ip()))
+                {
+                    return Err("Image host is not public".into());
+                }
+                builder = builder.resolve_to_addrs(&host, &addresses);
             }
-        } else {
-            let addresses: Vec<SocketAddr> = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::lookup_host((host.as_str(), port)),
+        }
+
+        let request_timeout = deadline.saturating_duration_since(Instant::now());
+        if request_timeout.is_zero() {
+            return Err("Image download timed out".into());
+        }
+        let client = builder
+            .timeout(request_timeout)
+            .build()
+            .map_err(|_| "Image client unavailable")?;
+        let mut response = client
+            .get(url.clone())
+            .header(
+                "Accept",
+                "image/png,image/jpeg,image/webp,image/gif,image/svg+xml",
             )
+            .send()
             .await
-            .map_err(|_| "Image host lookup timed out")?
-            .map_err(|_| "Image host lookup failed")?
-            .collect();
-            if addresses.is_empty()
-                || addresses
-                    .iter()
-                    .any(|address| !public_address(address.ip()))
-            {
-                return Err("Image host is not public".into());
+            .map_err(|_| "Image download failed")?;
+        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if redirects >= MAX_IMAGE_REDIRECTS {
+                return Err("Too many image redirects".into());
             }
-            builder = builder.resolve_to_addrs(&host, &addresses);
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
+                .ok_or("Image redirect has no location")?;
+            let next_url = url.join(location).map_err(|_| "Invalid image redirect")?;
+            url = prepare_image_url(next_url, endpoint)?;
+            redirects += 1;
+            continue;
         }
-    }
-
-    let client = builder.build().map_err(|_| "Image client unavailable")?;
-    let response = client
-        .get(url)
-        .header(
-            "Accept",
-            "image/png,image/jpeg,image/webp,image/gif,image/svg+xml",
-        )
-        .send()
-        .await
-        .map_err(|_| "Image download failed")?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err("Image download failed".into());
-    }
-    if response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .is_some_and(|length| length == 0 || length > MAX_IMAGE_BYTES)
-    {
-        return Err("IMAGE_RESULT_TOO_LARGE".into());
-    }
-    let mut bytes = Vec::new();
-    let mut response = response;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Invalid image response")?
-    {
-        if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
+        if response.status() != reqwest::StatusCode::OK {
+            return Err("Image download failed".into());
+        }
+        if response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|length| length == 0 || length > MAX_IMAGE_BYTES)
+        {
             return Err("IMAGE_RESULT_TOO_LARGE".into());
         }
-        bytes.extend_from_slice(&chunk);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Invalid image response")?
+        {
+            if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
+                return Err("IMAGE_RESULT_TOO_LARGE".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() || generated_image_mime(&bytes).is_none() {
+            return Err("IMAGE_RESULT_INVALID_FORMAT".into());
+        }
+        return Ok(bytes);
     }
-    if bytes.is_empty() || generated_image_mime(&bytes).is_none() {
-        return Err("IMAGE_RESULT_INVALID_FORMAT".into());
-    }
-    Ok(bytes)
 }
 
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -829,6 +872,13 @@ mod tests {
         assert!(
             matches!(linked, GeneratedImage::Url(value) if value.host_str() == Some("images.example"))
         );
+        let upgraded = parse_image_result(
+            br#"{"data":[{"url":"http://images.example:80/result?sig=test"}]}"#,
+            &endpoint,
+        )
+        .unwrap();
+        assert!(matches!(upgraded, GeneratedImage::Url(value)
+            if value.scheme() == "https" && value.port().is_none() && value.host_str() == Some("images.example")));
     }
 
     #[test]
@@ -843,6 +893,29 @@ mod tests {
         assert!(!public_address("10.0.0.1".parse().unwrap()));
         assert!(image_mime(b"\x89PNG\r\n\x1a\n").is_some());
         assert!(image_mime(b"not an image").is_none());
+    }
+
+    #[test]
+    fn upgrades_external_http_redirects_but_keeps_configured_loopback_http() {
+        let remote_endpoint = Url::parse("https://models.example/v1/images/generations").unwrap();
+        let upgraded = prepare_image_url(
+            Url::parse("http://images.example:80/result.png").unwrap(),
+            &remote_endpoint,
+        )
+        .unwrap();
+        assert_eq!(upgraded.as_str(), "https://images.example/result.png");
+
+        let local_endpoint = Url::parse("http://127.0.0.1:11434/v1/images/generations").unwrap();
+        let local_result = Url::parse("http://127.0.0.1:11434/result.png").unwrap();
+        assert_eq!(
+            prepare_image_url(local_result.clone(), &local_endpoint).unwrap(),
+            local_result
+        );
+        assert!(prepare_image_url(
+            Url::parse("http://127.0.0.1:11435/result.png").unwrap(),
+            &local_endpoint,
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -875,5 +948,77 @@ mod tests {
 
         server.join().unwrap();
         assert_eq!(downloaded, b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[tokio::test]
+    async fn follows_a_validated_local_image_redirect() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let length = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..length]);
+                if request.starts_with("GET /redirect.png ") {
+                    write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: /final.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    assert!(request.starts_with("GET /final.png "));
+                    let image = b"\x89PNG\r\n\x1a\n";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        image.len()
+                    )
+                    .unwrap();
+                    stream.write_all(image).unwrap();
+                }
+            }
+        });
+        let endpoint = Url::parse(&format!("http://{address}/v1/images/generations")).unwrap();
+        let image_url = endpoint.join("/redirect.png").unwrap();
+
+        let downloaded = download_image(image_url, &endpoint).await.unwrap();
+
+        server.join().unwrap();
+        assert_eq!(downloaded, b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_redirect_outside_the_configured_local_origin() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/final.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                address.port() + 1
+            )
+            .unwrap();
+        });
+        let endpoint = Url::parse(&format!("http://{address}/v1/images/generations")).unwrap();
+        let image_url = endpoint.join("/redirect.png").unwrap();
+
+        assert!(download_image(image_url, &endpoint).await.is_err());
+        server.join().unwrap();
     }
 }

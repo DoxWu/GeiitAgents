@@ -176,22 +176,40 @@ def test_provider_image_url_download_is_public_https_and_size_bounded(monkeypatc
     )
 
     assert result == "data:image/png;base64,iVBORw0KGgo="
-    assert calls == [
-        (
-            "https://images.example/result?sig=synthetic",
-            {
-                "headers": {"Accept": "image/png,image/jpeg,image/webp,image/gif,image/svg+xml"},
-                "timeout": 10,
-                "stream": True,
-            },
-        )
-    ]
+    assert len(calls) == 1
+    assert calls[0][0] == "https://images.example/result?sig=synthetic"
+    assert calls[0][1]["headers"] == {"Accept": "image/png,image/jpeg,image/webp,image/gif,image/svg+xml"}
+    assert 0 < calls[0][1]["timeout"] <= 10
+    assert calls[0][1]["stream"] is True
     assert response.closed
 
 
-def test_provider_image_url_rejects_private_hosts_and_non_https(monkeypatch):
+def test_provider_image_url_upgrades_http_and_rejects_unsafe_hosts(monkeypatch):
+    class Response:
+        status_code = 200
+        headers = {"Content-Length": "8"}
+
+        def iter_content(self, chunk_size):
+            assert chunk_size == 256 * 1024
+            yield b"\x89PNG\r\n\x1a\n"
+
+        def close(self):
+            pass
+
+    calls = []
+    real_public_get = image_generation.public_get
+
+    def public_get(url, **kwargs):
+        calls.append(url)
+        if url == "https://images.example/result":
+            return Response()
+        return real_public_get(url, **kwargs)
+
+    monkeypatch.setattr(image_generation, "public_get", public_get)
+    assert image_generation._download_provider_image_url("http://images.example:80/result") == "data:image/png;base64,iVBORw0KGgo="
+    assert calls == ["https://images.example/result"]
+
     for url in (
-        "http://images.example/result",
         "https://127.0.0.1/result",
         "https://user:password@images.example/result",
         "https://images.example:8443/result",
@@ -199,6 +217,64 @@ def test_provider_image_url_rejects_private_hosts_and_non_https(monkeypatch):
     ):
         with pytest.raises(image_generation.ImageGenerationError):
             image_generation._download_provider_image_url(url)
+
+
+def test_provider_image_redirects_are_revalidated_and_http_targets_upgraded():
+    class Redirect:
+        status_code = 302
+        headers = {"Location": "http://cdn.example/final.png?sig=synthetic"}
+
+        def close(self):
+            pass
+
+    class Image:
+        status_code = 200
+        headers = {"Content-Length": "8"}
+
+        def iter_content(self, chunk_size):
+            yield b"\x89PNG\r\n\x1a\n"
+
+        def close(self):
+            pass
+
+    calls = []
+    responses = [Redirect(), Image()]
+
+    def public_get(url, **_kwargs):
+        calls.append(url)
+        return responses.pop(0)
+
+    result = image_generation.download_provider_image_url(
+        "http://images.example:80/start.png", request_get=public_get
+    )
+    assert result == "data:image/png;base64,iVBORw0KGgo="
+    assert calls == [
+        "https://images.example/start.png",
+        "https://cdn.example/final.png?sig=synthetic",
+    ]
+
+
+def test_provider_image_redirect_to_private_address_is_rejected():
+    class Redirect:
+        status_code = 302
+        headers = {"Location": "http://127.0.0.1/private"}
+
+        def close(self):
+            pass
+
+    calls = []
+
+    def first_public_then_real_validation(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            return Redirect()
+        return image_generation.public_get(url, **kwargs)
+
+    with pytest.raises(image_generation.ImageGenerationError):
+        image_generation.download_provider_image_url(
+            "https://images.example/start.png", request_get=first_public_then_real_validation
+        )
+    assert calls == ["https://images.example/start.png", "https://127.0.0.1/private"]
 
 
 def test_provider_image_url_rejects_oversized_response_and_closes(monkeypatch):
@@ -260,10 +336,11 @@ def test_provider_image_url_obeys_total_download_deadline(monkeypatch):
             self.closed = True
 
     response = Response()
-    monkeypatch.setattr(image_generation, "public_get", lambda *_args, **_kwargs: response)
+    calls = []
+    monkeypatch.setattr(image_generation, "public_get", lambda *_args, **_kwargs: calls.append(True) or response)
     monkeypatch.setattr(image_generation, "MAX_IMAGE_DOWNLOAD_SECONDS", -1)
 
     with pytest.raises(image_generation.ImageGenerationError, match="超时"):
         image_generation._download_provider_image_url("https://images.example/slow")
 
-    assert response.closed
+    assert calls == []
