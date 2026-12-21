@@ -1,3 +1,4 @@
+import { sourceCsv } from './tablePort';
 import { executeOfficeTool, type ToolCheckpoint } from '@/officeTasks/toolRunner';
 import { documentExportContent, normalizeDocumentMarkdown, sha256Text, type DocumentTaskInput } from '@/officeTasks/document';
 import { checkChart, parseChartCsv } from '@/officeTasks/chart';
@@ -45,13 +46,14 @@ export interface WorkflowResumeOptions {
   completedResults?: Map<string, string>;
 }
 
-export function prepareWorkflow(definition: WorkflowDefinition, input: WorkflowInput) {
+export function prepareWorkflow(definition: WorkflowDefinition, input: WorkflowInput, csvFromFutureEvent = false) {
   const graph = validateWorkflow(definition), values = validateWorkflowInput(input);
   if (values.triggerNodeId && !graph.nodes.some(n => n.id === values.triggerNodeId && n.kind === 'trigger')) throw new Error('触发入口不存在。');
   if (graph.nodes.some(n => n.kind === 'function' && !n.fn?.reviewed)) throw new Error('请先检查并确认所有函数代码。');
   if (graph.nodes.some(n => n.agent?.capabilities?.some(resource => resource.fn && !resource.fn.reviewed))) throw new Error('智能体绑定了尚未检查确认的工具函数，请在资源仓库检查并重新绑定。');
   // Reject static CSV/chart errors before a model is charged or a task is created.
   for (const node of graph.nodes) {
+    if (node.tablePort || csvFromFutureEvent) continue;
     if (node.kind === 'inspect_csv') parseChartCsv(values.csv);
     if (node.kind === 'render_chart') checkChart({ ...node, csv: values.csv, valueColumn: node.valueColumns[0] });
   }
@@ -164,12 +166,18 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
           mimeType: 'text/markdown', content, sha256: await sha256Text(content), createdAt: new Date().toISOString(), finishReason };
         result = documentExportContent(artifact);
       } else {
+        let csv = values.csv;
+        if (node.tablePort) {
+          const port = node.tablePort;
+          if (!enabled.some(edge => edge.from === port.nodeId)) throw new Error(node.title + '：表格来源步骤未执行。');
+          csv = sourceCsv(results.get(port.nodeId)!, port.path);
+        }
         const args = node.kind === 'inspect_csv' ? {} : node.kind === 'render_chart'
           ? { title: node.title, category_column: node.categoryColumn, value_columns: node.valueColumns, chart_type: node.chartType, unit: node.unit }
           : { title: node.title, markdown: [node.text, node.includeInputs && values.reference ? '\n## 参考材料\n\n' + values.reference : '',
             ...sources.map(source => '\n## ' + source.step + '\n\n' + source.output)].filter(Boolean).join('\n') };
         const executed = await executeOfficeTool({ id: step.id, type: 'function', function: { name: node.kind, arguments: JSON.stringify(args) } },
-          { title: graph.name, instruction: '执行用户配置的工作流', csv: values.csv }, taskId, signal);
+          { title: graph.name, instruction: '执行用户配置的工作流', csv }, taskId, signal);
         artifact = executed.artifact;
         result = artifact?.kind === 'markdown' ? artifact.content : JSON.stringify(executed.result);
       }

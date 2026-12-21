@@ -1,3 +1,6 @@
+import { webcrypto } from 'node:crypto';
+import { Blob as NodeBlob } from 'node:buffer';
+import { vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { commitIndex, loadIndex } from './storage';
@@ -21,4 +24,19 @@ describe('atomic independent local storage', () => {
     expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
     expect((await loadIndex())?.revision).toBe('one');
   });
+});
+
+it('keeps encrypted indexes locked on restart, rejects plaintext overwrite and allows explicit removal', async () => {
+  vi.stubGlobal('crypto', webcrypto); vi.stubGlobal('Blob', NodeBlob);
+  try {
+    const password = 'synthetic-index';
+    await commitIndex(sample('plain'), null);
+    await commitIndex(sample('encrypted'), 'plain', password);
+    await expect(loadIndex()).rejects.toMatchObject({ name:'LockedIndex' });
+    await expect(loadIndex('wrong-key')).rejects.toThrow('口令');
+    await expect(commitIndex(sample('downgrade'), 'encrypted')).rejects.toThrow();
+    expect((await loadIndex(password))?.revision).toBe('encrypted');
+    await commitIndex(sample('clear'), 'encrypted', undefined, true);
+    expect((await loadIndex())?.revision).toBe('clear');
+  } finally { vi.unstubAllGlobals(); }
 });

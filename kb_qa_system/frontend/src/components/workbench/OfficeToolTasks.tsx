@@ -13,7 +13,7 @@ import { ReferenceLibrary } from './ReferenceLibrary';
 
 const statusText: Record<TaskStatus, string> = { running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 const toolText: Record<string, string> = { 'model.tools': '请求模型', 'office.inspect_csv': '读取 CSV', 'office.render_chart': '生成图表', 'office.create_document': '创建文档', 'office.search_wikipedia': '搜索维基百科', 'document.export-docx': '导出 Word' };
-export function OfficeToolTasks() {
+export function OfficeToolTasks({ focus }: {focus?: { id: string }} = {}) {
   const store = useWorkbenchStore(), userId = useAuthStore(s => s.isAuthenticated ? s.user?.id : undefined);
   const [input, setInput] = useState<OfficeToolInput>({ title: '', instruction: '', sourceContent: '', csv: '' });
   const [profileId, setProfileId] = useState(''), [allowCloud, setAllowCloud] = useState(false), [busy, setBusy] = useState(false);
@@ -27,6 +27,10 @@ export function OfficeToolTasks() {
   const chosenProfile = store.profiles.find(profile => profile.id === chosen);
   const cloud = chosen === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(chosenProfile?.mode || '');
   useEffect(() => { setAllowCloud(false); setAllowWebSearch(false); }, [chosen, chosenProfile, userId, store.accountModel]);
+  useEffect(() => {
+    if (!focus || !useWorkbenchStore.getState().taskRuns.some(t => t.type === 'office.tools' && t.id === focus.id)) return;
+    setSelected(focus.id); setSelectedArtifact('');
+  }, [focus]);
   const tasks = store.taskRuns.filter(task => task.type === 'office.tools');
   const task = tasks.find(task => task.id === selected) || tasks[0];
   const taskNavigation = useTaskNavigation(task?.id);

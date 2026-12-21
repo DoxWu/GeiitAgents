@@ -10,19 +10,22 @@
  *   <UploadZone folderId={currentFolderId} />
  */
 
-import { useState, useRef, useCallback } from "react";
+import { createPortal } from 'react-dom';
+import { useState, useRef, useEffect } from "react";
 import { UploadCloud, File as FileIcon, X, Copy, RefreshCw, Layers } from "lucide-react";
 import { Button, Modal } from "@/components/common";
 import { useDocumentStore } from "@/store/documentStore";
 import { useToastStore } from "@/store/toastStore";
 import { SUPPORTED_FILE_TYPES, MAX_FILE_SIZE } from "@/utils/constants";
 import { formatFileSize } from "@/utils/format";
+import { confirmUpload } from "@/api/document";
 import { HttpClientError } from "@/api/client";
 import { cn } from "@/lib/utils";
 import type { DocumentScope, DocumentVisibility, ConflictResolution } from "@/types/document";
 
 /** 上传中的文件状态 */
 interface UploadingFile {
+  id: string;
   /** 文件名 */
   name: string;
   /** 文件大小 */
@@ -30,9 +33,11 @@ interface UploadingFile {
   /** 上传进度（0-100） */
   progress: number;
   /** 上传状态 */
-  status: "uploading" | "success" | "error" | "cancelled";
+  status: "queued" | "uploading" | "success" | "error" | "cancelled";
   /** 错误信息 */
   error?: string;
+  target: string;
+  retry?: () => void;
 }
 
 /** 文件内容冲突信息（后端返回 FILE_HASH_CONFLICT 时填充） */
@@ -60,18 +65,25 @@ interface UploadZoneProps {
   organizationId?: number;
   /** 是否紧凑模式（在工具栏中使用） */
   compact?: boolean;
+  dropTarget?: HTMLDivElement | null;
+  organizationName?: string;
 }
 
 /** UploadZone 组件 */
-export function UploadZone({ folderId, scope, organizationId, compact = false }: UploadZoneProps) {
-  const { uploadDocument } = useDocumentStore();
+export function UploadZone({ folderId, scope, organizationId, compact = false, dropTarget, organizationName }: UploadZoneProps) {
+  const { uploadDocument, loadDocuments } = useDocumentStore();
   const toast = useToastStore();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState<UploadingFile[]>([]);
   // 文档重名/重传修复：内容冲突对话框状态
   const [conflict, setConflict] = useState<ConflictInfo | null>(null);
-  const [resolving, setResolving] = useState(false);
+  const decision = useRef<(resolution?: ConflictResolution) => void>();
+  const queue = useRef<Promise<void>>();
+  useEffect(() => {
+    const controllers = abortControllersRef.current;
+    return () => { controllers.forEach(controller => controller.abort()); decision.current?.(); };
+  }, []);
 
   // 存储每个文件上传对应的 AbortController，用于取消上传
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -92,168 +104,103 @@ export function UploadZone({ folderId, scope, organizationId, compact = false }:
     return null;
   }
 
-  /** 取消指定文件的上传
-   * @param fileName - 文件名
-   */
-  const cancelUpload = useCallback((fileName: string) => {
-    const controller = abortControllersRef.current.get(fileName);
-    if (controller) {
-      controller.abort();
-      abortControllersRef.current.delete(fileName);
+  function cancelUpload(id: string) {
+    const controller = abortControllersRef.current.get(id);
+    if (!controller) { setUploadingFiles(prev => prev.filter(item => item.id !== id)); return; }
+    controller.abort();
+    setUploadingFiles(prev => prev.map(item => item.id === id ? { ...item, status: 'cancelled', error: undefined } : item));
+  }
+  function resolveConflict(resolution?: ConflictResolution) {
+    decision.current?.(resolution); decision.current = undefined; setConflict(null);
+  }
+  function uploadFile(file: File, priorId?: string) {
+    const error = validateFile(file);
+    if (error) { toast.error('文件校验失败', error); return; }
+    const id = priorId ?? crypto.randomUUID();
+    if (abortControllersRef.current.has(id)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    abortControllersRef.current.set(id, controller);
+    const visibility: DocumentVisibility = organizationId !== undefined ? 'organization' : scope === 'public' ? 'public' : 'private';
+    const destination = organizationId !== undefined ? '组织 · ' + (organizationName || organizationId) : visibility === 'public' ? '公共' : '个人';
+    const entry: UploadingFile = { id, name:file.name, size:file.size, progress:0, status:'queued',
+      target:destination + (folderId ? ' · 分支 ' + folderId : ''), retry: () => uploadFile(file, id) };
+    setUploadingFiles(prev => priorId ? prev.map(item => item.id === id ? entry : item) : [...prev, entry]);
+    function patch(value: Partial<UploadingFile>) {
+      if (!signal.aborted) setUploadingFiles(prev => prev.map(item => item.id === id ? { ...item, ...value } : item));
     }
-    // 更新文件状态为已取消
-    setUploadingFiles((prev) =>
-      prev.map((f) =>
-        f.name === fileName && f.status === "uploading"
-          ? { ...f, status: "cancelled", error: "已取消" }
-          : f,
-      ),
-    );
-  }, []);
-
-  /**
-   * 上传单个文件
-   *
-   * 文档重名/重传修复：
-   *   - 首次上传（不传 conflictResolution）：若后端返回 409 FILE_HASH_CONFLICT，
-   *     弹出冲突对话框供用户选择处理方式（重命名 / 覆盖 / 保留两者）。
-   *   - 冲突解决重传（传 conflictResolution）：携带策略重新上传，不再弹窗。
-   *
-   * @param file - 要上传的文件
-   * @param conflictResolution - 冲突处理策略（仅冲突解决重传时传入）
-   */
-  const uploadFile = useCallback(
-    async (file: File, conflictResolution?: ConflictResolution) => {
-      const validationError = validateFile(file);
-      if (validationError) {
-        toast.error("文件校验失败", validationError);
-        return;
+    async function checkReceipt(): Promise<'accepted' | 'absent' | 'unknown'> {
+      try { await confirmUpload(id, signal); }
+      catch (err) { return err instanceof HttpClientError && err.status === 404 ? 'absent' : 'unknown'; }
+      if (!signal.aborted) {
+        patch({ status:'success', progress:100, error:undefined, retry:undefined });
+        toast.success('服务器已确认接收', file.name);
+        void loadDocuments();
+        setTimeout(() => setUploadingFiles(prev => prev.filter(item => item.id !== id)), 3000);
       }
+      return 'accepted';
+    }
+    // The retry closure retains the original folder, scope, File and idempotency key.
 
-      // 创建 AbortController 用于取消上传
-      const abortController = new AbortController();
-      abortControllersRef.current.set(file.name, abortController);
-
-      // 添加到上传列表
-      const fileEntry: UploadingFile = {
-        name: file.name,
-        size: file.size,
-        progress: 0,
-        status: "uploading",
-      };
-      setUploadingFiles((prev) => [...prev, fileEntry]);
-
-      // 修复问题3a：根据当前 scope 派生 visibility，确保拖拽/点击上传能正确归类
-      // - scope=public → visibility=public（公共文档库，非管理员会被后端降级为 private）
-      // - scope=mine/accessible → visibility=private（个人文档库）
-      // 作用：此前未传 visibility，后端默认 private，导致用户在公共库视图下上传的文档
-      //       仍归入个人库，列表刷新后看不到，被误判为"统一出现在全部文档"。
-      const visibility: DocumentVisibility = organizationId !== undefined
-        ? "organization"
-        : scope === "public" ? "public" : "private";
-
-      try {
-        await uploadDocument(
-          {
-            file,
-            visibility,
-            ...(organizationId !== undefined ? { organization_id: organizationId } : {}),
-            folder_id: folderId ?? undefined,
-            conflict_resolution: conflictResolution,
-          },
-          (percent) => {
-            setUploadingFiles((prev) =>
-              prev.map((f) =>
-                f.name === file.name ? { ...f, progress: percent } : f,
-              ),
-            );
-          },
-          abortController.signal,
-        );
-        // 上传成功
-        setUploadingFiles((prev) =>
-          prev.map((f) =>
-            f.name === file.name ? { ...f, status: "success", progress: 100 } : f,
-          ),
-        );
-        toast.success("上传成功", file.name);
-      } catch (err) {
-        // 如果是取消操作，不显示错误 toast（状态已在 cancelUpload 中更新）
-        if (err instanceof Error && err.name === "AbortError") {
+    const run = async () => {
+      let resolution: ConflictResolution | undefined;
+      let waits = 0;
+      if (priorId && !signal.aborted) {
+        const status = await checkReceipt();
+        if (status === 'accepted') return;
+        if (status !== 'absent') {
+          patch({ status:'error', error:'暂时无法确认接收状态，未重复上传。请稍后重试或刷新列表核对。' });
           return;
         }
-        // 文档重名/重传修复：检测文件内容冲突（仅首次上传时弹窗）
-        if (
-          !conflictResolution &&
-          err instanceof HttpClientError &&
-          err.status === 409
-        ) {
-          const errorObj = err.detail as {
-            error?: {
-              code?: string;
-              document_id?: number;
-              existing_title?: string;
-              suggested_name?: string;
-            };
-          };
-          if (errorObj?.error?.code === "FILE_HASH_CONFLICT") {
-            // 弹出冲突对话框，不显示错误 toast
-            setConflict({
-              file,
-              existingTitle: errorObj.error.existing_title || file.name,
-              suggestedName: errorObj.error.suggested_name || `${file.name} (1)`,
-              documentId: errorObj.error.document_id || 0,
+      }
+      while (!signal.aborted) {
+        patch({ status: 'uploading', progress: 0, error: undefined });
+        try {
+          await uploadDocument({ file, upload_id: id, visibility, folder_id: folderId ?? undefined,
+            ...(organizationId !== undefined ? { organization_id: organizationId } : {}), conflict_resolution: resolution },
+          progress => patch({ progress }), signal);
+          if (signal.aborted) return;
+          patch({ status: 'success', progress: 100 }); toast.success('上传成功', file.name);
+          setTimeout(() => setUploadingFiles(prev => prev.filter(item => item.id !== id)), 3000);
+          return;
+        } catch (err) {
+          if (signal.aborted) return;
+          if (err instanceof HttpClientError && err.status === 429 && err.retryAfterMs && err.retryAfterMs <= 120000 && waits++ < 3) {
+            const delay = err.retryAfterMs;
+            patch({ status: 'queued', error: '队列已满，' + Math.ceil(delay / 1000) + ' 秒后重试' });
+            await new Promise<void>(resolve => {
+              const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+              const timer = setTimeout(done, delay); signal.addEventListener('abort', done, { once: true });
             });
-            // 移除上传列表中的该项（本次上传已结束，待用户选择后重新上传）
-            setUploadingFiles((prev) => prev.filter((f) => f.name !== file.name));
-            return;
+            continue;
           }
+          if (!resolution && err instanceof HttpClientError && err.status === 409) {
+            const detail = (err.detail as { error?: { code?: string; document_id?: number; existing_title?: string; suggested_name?: string } })?.error;
+            if (detail?.code === 'FILE_HASH_CONFLICT') {
+              resolution = await new Promise<ConflictResolution | undefined>(resolve => {
+                const cancel = () => resolveConflict();
+                signal.addEventListener('abort', cancel, { once:true });
+                decision.current = value => { signal.removeEventListener('abort', cancel); resolve(value); };
+                setConflict({ file, existingTitle: detail.existing_title || file.name,
+                  suggestedName: detail.suggested_name || file.name + ' (1)', documentId: detail.document_id || 0 });
+              });
+              if (!resolution) { patch({ status: 'cancelled' }); return; }
+              continue;
+            }
+          }
+          const unknown = !(err instanceof HttpClientError) || !err.status || err.status >= 500;
+          if (unknown && (await checkReceipt() === 'accepted' || signal.aborted)) return;
+          patch({ status: 'error', error: unknown ? '接收状态未知，请先刷新文档列表核对。' : err.message });
+          toast.apiError('上传失败', err); return;
         }
-        const errorMsg = err instanceof Error ? err.message : "上传失败";
-        setUploadingFiles((prev) =>
-          prev.map((f) =>
-            f.name === file.name ? { ...f, status: "error", error: errorMsg } : f,
-          ),
-        );
-        toast.apiError("上传失败", err);
-      } finally {
-        // 清理 AbortController 引用
-        abortControllersRef.current.delete(file.name);
       }
-
-      // 3秒后移除成功/失败/取消的上传项
-      setTimeout(() => {
-        setUploadingFiles((prev) =>
-          prev.filter((f) => f.name !== file.name),
-        );
-      }, 3000);
-    },
-    [folderId, scope, organizationId, uploadDocument, toast],
-  );
-
-  /**
-   * 解决文件内容冲突
-   *
-   * 作用：
-   *   用户在冲突对话框中选择处理方式后，携带 conflict_resolution 重新上传。
-   *   重传期间禁用按钮（resolving 状态），完成后关闭对话框。
-   *
-   * @param resolution - 用户选择的冲突处理策略
-   */
-  const resolveConflict = useCallback(
-    async (resolution: ConflictResolution) => {
-      if (!conflict) return;
-      const conflictFile = conflict.file;
-      setResolving(true);
-      setConflict(null);
-      try {
-        await uploadFile(conflictFile, resolution);
-      } finally {
-        setResolving(false);
-      }
-    },
-    [conflict, uploadFile],
-  );
+    };
+    const job = (queue.current ? queue.current.then(run) : run()).finally(() => {
+      abortControllersRef.current.delete(id);
+      if (queue.current === job) queue.current = undefined;
+    });
+    queue.current = job;
+  }
 
   /** 处理文件选择 */
   function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
@@ -271,95 +218,55 @@ export function UploadZone({ folderId, scope, organizationId, compact = false }:
     files.forEach((file) => uploadFile(file));
   }
 
+  const dropArea = (
+    <div
+      onClick={() => fileInputRef.current?.click()}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={handleDrop}
+      className={cn(
+        "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed py-8 transition-colors",
+        dragOver
+          ? "border-brand bg-brand-light"
+          : "border-line bg-surface hover:border-brand hover:bg-muted/50",
+      )}
+    >
+      <UploadCloud
+        className={cn(
+          "h-8 w-8",
+          dragOver ? "text-brand" : "text-ink-tertiary",
+        )}
+      />
+      <div className="text-center">
+        <p className="text-sm font-medium text-ink">
+          点击上传或拖拽文件到此处
+        </p>
+        <p className="mt-0.5 text-xs text-ink-tertiary">
+          支持 {SUPPORTED_FILE_TYPES.join("、")}，单个文件最大{" "}
+          {formatFileSize(MAX_FILE_SIZE)}
+        </p>
+      </div>
+    </div>
+  );
   return (
     <>
-      {compact ? (
-        // 紧凑模式（工具栏中的上传按钮）
-        <>
-          <Button
-            icon={<UploadCloud className="h-4 w-4" />}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            上传文档
-          </Button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={handleFileSelect}
-            accept={SUPPORTED_FILE_TYPES.join(",")}
-          />
-          {/* 上传进度浮层 */}
-          {uploadingFiles.length > 0 && (
-            <UploadProgressList
-              files={uploadingFiles}
-              onCancel={cancelUpload}
-            />
-          )}
-        </>
-      ) : (
-        // 完整模式（拖拽上传区）
-        <div className="space-y-3">
-          {/* 拖拽上传区 */}
-          <div
-            onClick={() => fileInputRef.current?.click()}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOver(true);
-            }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={handleDrop}
-            className={cn(
-              "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed py-8 transition-colors",
-              dragOver
-                ? "border-brand bg-brand-light"
-                : "border-line bg-surface hover:border-brand hover:bg-muted/50",
-            )}
-          >
-            <UploadCloud
-              className={cn(
-                "h-8 w-8",
-                dragOver ? "text-brand" : "text-ink-tertiary",
-              )}
-            />
-            <div className="text-center">
-              <p className="text-sm font-medium text-ink">
-                点击上传或拖拽文件到此处
-              </p>
-              <p className="mt-0.5 text-xs text-ink-tertiary">
-                支持 {SUPPORTED_FILE_TYPES.join("、")}，单个文件最大{" "}
-                {formatFileSize(MAX_FILE_SIZE)}
-              </p>
-            </div>
-          </div>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={handleFileSelect}
-            accept={SUPPORTED_FILE_TYPES.join(",")}
-          />
-
-          {/* 上传进度列表 */}
-          {uploadingFiles.length > 0 && (
-            <UploadProgressList
-              files={uploadingFiles}
-              onCancel={cancelUpload}
-            />
-          )}
-        </div>
-      )}
+      {compact ? <Button icon={<UploadCloud className="h-4 w-4" />} onClick={() => fileInputRef.current?.click()}>上传文档</Button> : dropArea}
+      {compact && dropTarget && createPortal(dropArea, dropTarget)}
+      <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} accept={SUPPORTED_FILE_TYPES.join(",")} />
+      {uploadingFiles.length > 0 && <div className="max-h-56 w-full min-w-0 overflow-y-auto">
+        <UploadProgressList files={uploadingFiles} onCancel={cancelUpload} />
+      </div>}
 
       {/* 文档重名/重传修复：文件内容冲突对话框 */}
       <ConflictDialog
         open={!!conflict}
         conflict={conflict}
-        resolving={resolving}
+        resolving={false}
         onResolve={resolveConflict}
-        onCancel={() => setConflict(null)}
+        onCancel={() => resolveConflict()}
       />
     </>
   );
@@ -475,24 +382,27 @@ function UploadProgressList({
 }) {
   return (
     <div className="space-y-2">
-      {files.map((file, index) => (
+      {files.map((file) => (
         <div
-          key={`${file.name}-${index}`}
+          key={file.id}
           className="flex items-center gap-3 rounded-lg border border-line bg-surface px-3 py-2"
         >
           <FileIcon className="h-4 w-4 shrink-0 text-ink-tertiary" />
-          <div className="flex-1">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between">
               <span className="truncate text-xs font-medium text-ink">
                 {file.name}
               </span>
               <span className="ml-2 text-xs text-ink-tertiary">
+                {file.status === 'queued' && '排队中'}
                 {file.status === "uploading" && `${file.progress}%`}
                 {file.status === "success" && "完成"}
                 {file.status === "error" && "失败"}
                 {file.status === "cancelled" && "已取消"}
               </span>
             </div>
+            <span className="block truncate text-xs text-ink-secondary">{file.target}</span>
+            {file.error && <p className="text-xs text-ink-secondary">{file.error}</p>}
             {/* 进度条 */}
             <div className="mt-1 h-1 overflow-hidden rounded-full bg-muted">
               <div
@@ -507,18 +417,18 @@ function UploadProgressList({
               />
             </div>
           </div>
-          {/* 取消按钮：仅上传中显示 */}
-          {file.status === "uploading" && (
+          {file.status === 'error' && file.retry && <button type="button" className="work-command" aria-label={'重试上传 ' + file.name} onClick={file.retry}>重试</button>}
+          {file.status !== "success" && (
             <button
-              onClick={() => onCancel(file.name)}
+              onClick={() => onCancel(file.id)}
               className={cn(
                 "flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center",
                 "rounded text-ink-tertiary transition-colors",
                 "hover:bg-muted hover:text-danger",
                 "touch-manipulation",
               )}
-              aria-label={`取消上传 ${file.name}`}
-              title="取消上传"
+              aria-label={file.status === "error" || file.status === "cancelled" ? `清除记录 ${file.name}` : `取消上传 ${file.name}`}
+              title={file.status === 'error' || file.status === 'cancelled' ? '清除记录' : '取消上传'}
             >
               <X className="h-4 w-4" />
             </button>

@@ -1,7 +1,7 @@
 import { webcrypto } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { validateCapability } from '@/agents/capabilities';
-import { ensureLocalMcpConnected, localMcpInputContract, localMcpResource, type LocalMcpPackage, type LocalMcpTool } from './localMcp';
+import { schemaHash, ensureLocalMcpConnected, localMcpInputContract, localMcpResource, type LocalMcpPackage, type LocalMcpTool } from './localMcp';
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
@@ -46,4 +46,22 @@ it('discovers and authorizes the first task after a native not-connected respons
   expect(confirm).toHaveBeenCalledOnce();
   expect(mocks.invoke).toHaveBeenCalledWith('mcp_approve', expect.objectContaining({ tools: ['search'] }));
   confirm.mockRestore();
+});
+
+it('does not approve a rediscovered tool whose nested contract changed', async () => {
+  vi.stubGlobal('navigator', { userAgent:'Windows' });
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  const config = { connectionId:crypto.randomUUID(), installationId:pkg.id, entryPoint:'server', args:[] };
+  const saved = tool({ type:'object', properties:{ rows:{ type:'array', items:{type:'number'} } } });
+  const next = tool({ type:'object', properties:{ rows:{ type:'array', items:{type:'string'} } } });
+  const resource = { ...localMcpResource(pkg, config, saved, localMcpInputContract(saved), {}), localSchemaHash:await schemaHash(saved) };
+  mocks.invoke.mockClear().mockImplementation(async (command: string) => {
+    if (command === 'mcp_packages') return [pkg];
+    if (command === 'mcp_status') throw 'MCP_NOT_CONNECTED';
+    if (command === 'mcp_discover') return [next];
+  });
+  try {
+    await expect(ensureLocalMcpConnected([resource], crypto.randomUUID(), new AbortController().signal)).rejects.toThrow('嵌套结构');
+    expect(mocks.invoke.mock.calls.some(call => call[0] === 'mcp_approve')).toBe(false);
+  } finally { confirm.mockRestore(); }
 });

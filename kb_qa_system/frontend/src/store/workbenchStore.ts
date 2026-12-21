@@ -1,4 +1,9 @@
-import { imageStudioBytes, validateImageStudio, validateImageTasks, type ImageStudioDraft, type ImageStudioTask } from '@/officeTasks/composition';
+import { chatRequest } from '@/services/chatRequest';
+import type { EditorProject } from '@/types/workbench';
+import { validateEditorProjects } from '@/services/editorProjects';
+import { vaultImageBytes, readSnapshot, serializeSnapshot } from '@/services/vaultAssets';
+import { deliveryError } from '@/officeTasks/delivery';
+import { validateImageStudio, validateImageTasks, type ImageStudioDraft, type ImageStudioTask } from '@/officeTasks/composition';
 import type { ImageOutputOptions, ImageSize } from '@/services/imageGeneration';
 import { runAgent } from '@/agents/runtime';
 import { disconnectLocalMcpSession, lockLocalMcp } from '@/services/localMcp';
@@ -8,7 +13,7 @@ import { create } from "zustand";
 import { PrivateVault, withVaultWriteLock } from "@/services/privateVault";
 import { createVaultStorage, VAULT_CHANGE_CHANNEL, VAULT_WINDOW_ID } from '@/services/privateVaultStorage';
 import type { VaultBackupSummary } from '@/services/vaultBackup';
-import { completeModel, completeAccountModel, generateWorkImage, getAccountModel, validateImageModel, validateProfile, validateModelEndpoint } from "@/services/workbenchModel";
+import { completeModel, completeAccountModel, completeAccountVision, generateWorkImage, getAccountModel, validateImageModel, validateProfile, validateModelEndpoint } from "@/services/workbenchModel";
 import { discoverModels, type ModelCatalog, type ModelEndpoint } from '@/services/modelDiscovery';
 import { useAuthStore } from "@/store/authStore";
 import type { ModelProfile, StoredReferenceDocument, TaskRun, ToolRun, VaultData, WorkArtifact, WorkConversation, WorkMessage } from "@/types/workbench";
@@ -19,11 +24,11 @@ import { MAX_IMAGES_PER_MESSAGE, MAX_VAULT_IMAGE_BYTES, validateWorkImage } from
 import type { SearchHit } from '@/localKnowledge/core';
 import { buildKnowledgeMessages, type KnowledgeTurn } from '@/localKnowledge/answer';
 import { answerMarkdown, type KnowledgeAnswerArtifact } from '@/localKnowledge/answerArtifact';
-import { buildDocumentMessages, documentExportContent, normalizeDocumentMarkdown, sha256Text, validateDocumentTask, type DocumentTaskInput } from '@/officeTasks/document';
+import { buildDocumentMessages, documentModelScope, documentExportContent, normalizeDocumentMarkdown, sha256Text, validateDocumentTask, type DocumentTaskInput } from '@/officeTasks/document';
 import { generationPreview, type GenerationPreview } from '@/services/generationPreview';
 import type { FinishReason } from '@/services/modelStream';
 import { isWorkflowModelNode, validateWorkflow, workflowOrder, type WorkflowDefinition, type WorkflowInput } from '@/workflows/definition';
-import { isDue, nextIntervalAt, scheduleEvent, validateWorkflowSchedule, type WorkflowSchedule } from '@/workflows/schedule';
+import { consumeEvent, isDue, nextIntervalAt, scheduleEvent, validateWorkflowSchedule, type WorkflowSchedule, type WorkflowEvent } from '@/workflows/schedule';
 import type { ChartInput } from '@/officeTasks/chart';
 import { CHART_IMAGE_PROMPT, parseChartImageDraft, type ChartImageDraft } from '@/officeTasks/chartFromImage';
 import { selectedPersonalItems, validatePersonalInput, type PersonalInput, type PersonalItem, type PersonalSelection } from '@/personal/items';
@@ -46,6 +51,7 @@ let vaultLock: Promise<void> | null = null;
 let secrets: VaultData["profiles"] = [];
 let generation = 0;
 let imageTaskTimer: ReturnType<typeof setTimeout> | undefined;
+let editorTimer: ReturnType<typeof setTimeout> | undefined;
 let pendingImageTask: { task: ImageStudioTask; migrateLegacy: boolean } | null = null;
 function clearPendingImageTask() { clearTimeout(imageTaskTimer); imageTaskTimer = undefined; pendingImageTask = null; }
 let textBatchGeneration = 0;
@@ -86,7 +92,9 @@ interface WorkbenchState {
   queueImageTask: (task: ImageStudioTask, migrateLegacy?: boolean) => void;
   flushImageTask: () => Promise<void>;
   imageTasks: ImageStudioTask[];
-  saveImageTask: (task: ImageStudioTask, migrateLegacy?: boolean) => Promise<void>;
+  editorProjects: EditorProject[];
+  updateProject: (id: string, project?: EditorProject) => void;
+  saveImageTask: (task: ImageStudioTask, migrateLegacy?: boolean, updateResults?: boolean) => Promise<void>;
   removeImageTask: (id: string) => Promise<void>;
   imageDraft: ImageStudioDraft | null;
   saveImageDraft: (draft: ImageStudioDraft) => Promise<void>;
@@ -125,8 +133,9 @@ interface WorkbenchState {
   saveWorkflowSchedule: (schedule: WorkflowSchedule) => Promise<WorkflowSchedule>;
   removeWorkflowSchedule: (id: string) => Promise<void>;
   toggleWorkflowSchedule: (id: string, enabled: boolean) => Promise<void>;
-  triggerWorkflowEvent: (eventName: string) => Promise<void>;
-  runWorkflowSchedule: (id: string, allowCloud: boolean) => Promise<string>;
+  triggerWorkflowEvent: (eventName: string, source?: Pick<WorkflowEvent, 'sourceId' | 'artifactId'>) => Promise<void>;
+  runWorkflowSchedule: (id: string, allowCloud: boolean, expectedEventId?: string) => Promise<string>;
+  skipWorkflowEvent: (id: string, eventId: string) => Promise<void>;
   vaultTransferBusy: boolean;
   vaultRestorePreview: { id: string; replacing: boolean; summary: VaultBackupSummary } | null;
   exportWorkbenchBackup: (password: string, includeKeys: boolean) => Promise<{ file: Blob; summary: VaultBackupSummary }>;
@@ -179,7 +188,7 @@ interface WorkbenchState {
   generationPreviews: Record<string, GenerationPreview>;
   errors: Record<string, string>;
   storageError: string | null;
-  accountModel: { userId: number; model: string } | null;
+  accountModel: { userId: number; model: string; visionModel?: string } | null;
   accountLoading: boolean;
   accountError: string | null;
   refreshAccountModel: () => Promise<void>;
@@ -197,7 +206,7 @@ interface WorkbenchState {
   rename: (id: string, title: string) => void;
   removeConversation: (id: string) => void;
   setProfile: (id: string, profileId: string) => void;
-  send: (id: string, text: string, images?: WorkImage[], allowCloudImages?: boolean) => Promise<void>;
+  send: (id: string, text: string, images?: WorkImage[], allowCloudImages?: boolean, onlyNewImages?: boolean, accountVision?: boolean) => Promise<void>;
   cancel: (id: string) => void;
   saveKnowledgeAnswer: (answer: KnowledgeAnswerArtifact) => Promise<string>;
   startDocumentTask: (profileId: string, input: DocumentTaskInput, allowCloud: boolean) => Promise<string>;
@@ -281,9 +290,14 @@ async function persist(required = false) {
   }
 }
 
+function mergeImageDraft(task: ImageStudioTask, tasks: ImageStudioTask[]) {
+  const saved = tasks.find(item => item.id === task.id);
+  return saved?.receipt ? { ...task, draft: { ...task.draft, result: saved.draft.result }, receipt: saved.receipt, versions: saved.versions } : task;
+}
+
 function vaultSnapshot(): VaultData {
   const state = useWorkbenchStore.getState();
-  return { imageTasks: state.imageTasks, imageDraft: state.imageDraft, capabilities: state.capabilities, pptxDraft: state.pptxDraft, agents: state.agents, workflows: state.workflows, workflowDraft: state.workflowDraft, workflowSchedules: state.workflowSchedules, profiles: secrets, conversations: state.conversations, taskRuns: state.taskRuns, toolRuns: state.toolRuns, artifacts: state.artifacts, referenceDocuments: state.referenceDocuments, personalItems: state.personalItems, personalDrafts: state.personalDrafts, organizerRuns: state.organizerRuns, reminderDrafts: state.reminderDrafts, reminderTemplates: state.reminderTemplates, fileEditDraft: state.fileEditDraft, fileEditVersions: state.fileEditVersions };
+  return { editorProjects: state.editorProjects, imageTasks: state.imageTasks, imageDraft: state.imageDraft, capabilities: state.capabilities, pptxDraft: state.pptxDraft, agents: state.agents, workflows: state.workflows, workflowDraft: state.workflowDraft, workflowSchedules: state.workflowSchedules, profiles: secrets, conversations: state.conversations, taskRuns: state.taskRuns, toolRuns: state.toolRuns, artifacts: state.artifacts, referenceDocuments: state.referenceDocuments, personalItems: state.personalItems, personalDrafts: state.personalDrafts, organizerRuns: state.organizerRuns, reminderDrafts: state.reminderDrafts, reminderTemplates: state.reminderTemplates, fileEditDraft: state.fileEditDraft, fileEditVersions: state.fileEditVersions };
 }
 
 async function pollWorkflowSchedules() {
@@ -291,8 +305,12 @@ async function pollWorkflowSchedules() {
   if (workflowSchedulePolling || !state.unlocked || !vault) return;
   const epoch = generation;
   workflowSchedulePolling = true;
+  const jobs: Promise<string>[] = [];
   try {
     const now = new Date();
+    const running = new Set(state.taskRuns.filter(task => task.status === 'running').map(task => task.workflow?.definition.id));
+    for (const trigger of state.workflowSchedules) if (workflowSchedulesInFlight.has(trigger.id)) running.add(trigger.workflowId);
+    const slots = Math.max(0, 3 - Math.max(controllers.size, workflowSchedulesInFlight.size));
     for (const schedule of state.workflowSchedules) {
       if (epoch !== generation || !useWorkbenchStore.getState().unlocked) return;
       if (!isDue(schedule, now) || workflowSchedulesInFlight.has(schedule.id)) continue;
@@ -315,9 +333,15 @@ async function pollWorkflowSchedules() {
         await persist();
         continue;
       }
-      await executeWorkflowSchedule(schedule.id, false);
+      if (jobs.length >= slots || running.has(schedule.workflowId)) continue;
+      running.add(schedule.workflowId);
+      jobs.push(executeWorkflowSchedule(schedule.id, false).catch(() => ''));
     }
-  } finally { workflowSchedulePolling = false; }
+  } finally {
+    // The caller can await its own jobs; unrelated events can still dispatch.
+    workflowSchedulePolling = false;
+    await Promise.allSettled(jobs);
+  }
 }
 
 async function executeWorkflowSchedule(id: string, allowCloud: boolean): Promise<string> {
@@ -329,7 +353,8 @@ async function executeWorkflowSchedule(id: string, allowCloud: boolean): Promise
   const workflow = state.workflows.find(item => item.id === schedule.workflowId && item.revision === schedule.workflowRevision);
   if (!workflow) throw new Error('触发器引用的工作流修订不存在。');
   if (workflowHasLocalMcp(workflow)) throw new Error('含本机 MCP 的工作流不能由定时或事件触发。');
-  if (workflowSchedulesInFlight.has(id)) throw new Error('触发器运行中，请先等待或停止工作流。');
+  if (state.workflowSchedules.some(s => s.workflowId === workflow.id && workflowSchedulesInFlight.has(s.id)) ||
+      state.taskRuns.some(t => t.status === 'running' && t.workflow?.definition.id === workflow.id)) throw new Error('该工作流正在运行，请先等待或停止。');
   const token = Symbol(id);
   workflowSchedulesInFlight.set(id, token);
   const now = new Date();
@@ -337,10 +362,29 @@ async function executeWorkflowSchedule(id: string, allowCloud: boolean): Promise
   try {
     await persist(true);
     if (epoch !== generation || !useWorkbenchStore.getState().unlocked) throw new DOMException('工作流触发期间密钥库已锁定。', 'AbortError');
-    const runId = await state.startWorkflow(schedule.workflowId, schedule.workflowRevision, schedule.input, schedule.profileId, allowCloud);
+    const event = schedule.pendingEvents?.[0];
+    const input = { ...schedule.input };
+    if (event && schedule.eventInput && schedule.eventInput !== 'fixed') {
+      const current = useWorkbenchStore.getState();
+      const value = schedule.eventName === 'task.completed' ? current.artifacts.find(a => a.id === event.artifactId && a.taskId === event.sourceId)?.content
+        : schedule.eventName === 'reference.added' ? current.referenceDocuments.find(r => r.id === event.sourceId)?.content
+        : schedule.eventName === 'todo.completed' ? current.personalItems.find(p => p.id === event.sourceId && p.kind === 'todo' && p.status === 'done' && (!event.artifactId || String(p.revision) === event.artifactId))?.title : undefined;
+      if (!value) throw new Error('事件来源已删除、已变更或没有可映射内容。');
+      input[schedule.eventInput] = value;
+    }
+    const runId = await state.startWorkflow(schedule.workflowId, schedule.workflowRevision, input, schedule.profileId, allowCloud);
     if (epoch !== generation || !useWorkbenchStore.getState().unlocked) throw new DOMException('工作流触发期间密钥库已锁定。', 'AbortError');
     const finished = new Date();
-    useWorkbenchStore.setState(current => ({ workflowSchedules: current.workflowSchedules.map(item => item.id === id ? { ...item, status: item.enabled ? 'enabled' : 'paused', lastRunAt: finished.toISOString(), nextRunAt: item.enabled && item.kind === 'interval' ? nextIntervalAt(item, finished) : undefined, lastError: item.enabled ? undefined : item.lastError, updatedAt: finished.toISOString() } : item) }));
+    const run = useWorkbenchStore.getState().taskRuns.find(t => t.id === runId);
+    if (run && run.status !== 'succeeded') throw new Error(run.error || '触发任务未完成，请检查运行记录。');
+    const at = finished.toISOString();
+    useWorkbenchStore.setState(current => ({ workflowSchedules: current.workflowSchedules.map(item => {
+      if (item.id !== id) return item;
+      if (event) return { ...consumeEvent(item, event.id, at), lastRunAt: at };
+      return { ...item, status: item.enabled ? 'enabled' : 'paused', lastRunAt: at, updatedAt: at,
+        nextRunAt: item.enabled ? (item.kind === 'interval' ? nextIntervalAt(item, finished) : item.pendingEvents?.length ? at : undefined) : undefined,
+        lastError: item.enabled ? undefined : item.lastError };
+    }) }));
     await persist(true);
     return runId;
   } catch (error) {
@@ -350,7 +394,10 @@ async function executeWorkflowSchedule(id: string, allowCloud: boolean): Promise
     await persist();
     throw error;
   } finally {
-    if (workflowSchedulesInFlight.get(id) === token) workflowSchedulesInFlight.delete(id);
+    if (workflowSchedulesInFlight.get(id) === token) {
+      workflowSchedulesInFlight.delete(id);
+      if (epoch === generation) void pollWorkflowSchedules().catch(() => {});
+    }
   }
 }
 
@@ -395,7 +442,7 @@ function eraseMemory() {
   clearWorkflowDraftTimer();
   clearWorkflowScheduleTimer();
   workflowSchedulesInFlight.clear();
-  useWorkbenchStore.setState({ unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], referenceDocuments: [], workflowSchedules: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderDrafts: [], reminderTemplates: [], organizerRuns: [], organizerBusy: organizerInFlight, fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, vaultTransferBusy: false, vaultRestorePreview: null, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
+  useWorkbenchStore.setState({ unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], editorProjects: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], referenceDocuments: [], workflowSchedules: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderDrafts: [], reminderTemplates: [], organizerRuns: [], organizerBusy: organizerInFlight, fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, vaultTransferBusy: false, vaultRestorePreview: null, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
 }
 
 // Edits and restores share the same task lock, immutable append and persistence semantics.
@@ -404,7 +451,7 @@ async function appendArtifactVersion(sourceId: string, change: { kind: 'edit'; c
   if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
   const source = get().artifacts.find(item => item.id === sourceId);
   const task = get().taskRuns.find(item => item.id === source?.taskId);
-  if (!source || !task || (task.type === 'office.tools' ? task.status === 'running' : task.status !== 'succeeded')) throw new Error('源成果不存在或任务尚未完成。');
+  if (!source || !task || (task.type === 'office.tools' ? task.status === 'running' : !['succeeded', 'failed'].includes(task.status))) throw new Error('源成果不存在或任务尚未完成。');
   if (source.kind !== 'markdown' || !['document.generate-markdown', 'office.tools'].includes(task.type)) throw new Error('仅 Markdown 文档支持版本编辑和恢复。');
   if (artifactOperations.has(task.id)) throw new Error('此任务正在保存或导出，请稍后重试。');
   const content = change.kind === 'edit' ? change.content : source.content;
@@ -428,10 +475,12 @@ async function appendArtifactVersion(sourceId: string, change: { kind: 'edit'; c
     const artifact: WorkArtifact = { id, taskId: task.id, kind: 'markdown', name: latest.name, mimeType: 'text/markdown',
       parentArtifactId: latest.id, version: latest.version + 1, content, sha256, createdAt: now,
       ...(change.kind === 'restore' ? { restoredFromArtifactId: source.id, ...(source.finishReason ? { finishReason: source.finishReason } : {}) } : {}) };
+    const validation = task.type === 'document.generate-markdown' ? await deliveryError(task, artifact, controller.signal) : undefined;
+    if (epoch !== generation || controller.signal.aborted) throw new Error('已锁库或取消。');
     set(state => ({ artifacts: [...state.artifacts, artifact],
       toolRuns: [...state.toolRuns, { id: toolId, taskId: task.id, tool: change.kind === 'restore' ? 'document.restore' : 'document.edit',
         status: 'succeeded', sourceArtifactId: source.id, previousArtifactId: latest.id, outputArtifactId: id, startedAt: now, finishedAt: now }],
-      taskRuns: state.taskRuns.map(item => item.id === task.id ? { ...item, updatedAt: now, artifactIds: [...item.artifactIds, id], toolRunIds: [...item.toolRunIds, toolId] } : item) }));
+      taskRuns: state.taskRuns.map(item => item.id === task.id ? { ...item, ...(task.type === 'document.generate-markdown' ? { status: validation ? 'failed' as const : 'succeeded' as const, error: validation } : {}), updatedAt: now, artifactIds: [...item.artifactIds, id], toolRunIds: [...item.toolRunIds, toolId] } : item) }));
     await persist(true);
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
     return id;
@@ -446,9 +495,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (get().vaultTransferBusy || organizerInFlight || controllers.size || artifactOperations.size) throw new Error('请先等待或停止正在运行的模型、文件和导出操作。');
     // Capture immediately, including debounced drafts and unsaved changes after
     // quota errors. Export must remain usable when local persistence is full.
-    const snapshot = JSON.parse(JSON.stringify(vaultSnapshot())) as VaultData;
+    const snapshot = readSnapshot(serializeSnapshot(vaultSnapshot())) as VaultData;
     if (pendingImageTask) {
-      snapshot.imageTasks = validateImageTasks([pendingImageTask.task, ...(snapshot.imageTasks ?? []).filter(task => task.id !== pendingImageTask!.task.id)]);
+      snapshot.imageTasks = validateImageTasks([mergeImageDraft(pendingImageTask.task, snapshot.imageTasks ?? []), ...(snapshot.imageTasks ?? []).filter(task => task.id !== pendingImageTask!.task.id)]);
       if (pendingImageTask.migrateLegacy) snapshot.imageDraft = null;
     }
     const epoch = generation, token = ++transferGeneration; set({ vaultTransferBusy: true });
@@ -892,7 +941,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       ...(draftEditId ? { personalDrafts: state.personalDrafts.filter(draft => draft.id !== id || draft.editId !== draftEditId), personalDraftSaving: true } : {}) }));
     await persist(true);
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定，请重新解锁查看保存结果。');
-    if (completedTodo) void get().triggerWorkflowEvent('todo.completed').catch(() => {});
+    if (completedTodo) void get().triggerWorkflowEvent('todo.completed', { sourceId: item.id, artifactId: String(item.revision) }).catch(() => {});
     return item;
   },
   removePersonalItem: async (id, expectedRevision) => {
@@ -904,7 +953,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     await persist(true);
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定，请重新解锁查看删除结果。');
   },
-  unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], referenceDocuments: [], workflowSchedules: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {}, storageError: null,
+  unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], editorProjects: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], referenceDocuments: [], workflowSchedules: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {}, storageError: null,
   accountModel: null, accountLoading: false, accountError: null,
   refreshAccountModel: async () => {
     accountLookup?.abort();
@@ -957,17 +1006,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           ? { ...schedule, enabled: false, status: 'error' as const, nextRunAt: undefined, lastError: '本机 MCP 不能用于定时或事件触发，请改为手动运行。', updatedAt: unlockedAt }
           : schedule;
       });
-    set({ unlocked: true, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: data.imageDraft ?? null, imageTasks: data.imageTasks ?? [], capabilities: data.capabilities ?? [], pptxDraft: data.pptxDraft ?? null, agents: (data.agents ?? []).map(validateAgent), workflows: data.workflows ?? [], referenceDocuments: data.referenceDocuments ?? [], workflowSchedules: recoveredSchedules, workflowDraft: data.workflowDraft ?? null, workflowDraftSaving: false, profiles: publicProfiles(), conversations: data.conversations, taskRuns, toolRuns, artifacts: data.artifacts ?? [], personalItems: data.personalItems ?? [], personalDrafts: data.personalDrafts ?? [], personalDraftSaving: false, reminderDrafts: data.reminderDrafts ?? [], reminderTemplates: data.reminderTemplates ?? [], organizerRuns, organizerBusy: organizerInFlight, fileEditDraft: data.fileEditDraft ?? null, fileEditVersions, fileEditSaving: false,
+    set({ unlocked: true, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: data.imageDraft ?? null, imageTasks: data.imageTasks ?? [], editorProjects: data.editorProjects ?? [], capabilities: data.capabilities ?? [], pptxDraft: data.pptxDraft ?? null, agents: (data.agents ?? []).map(validateAgent), workflows: data.workflows ?? [], referenceDocuments: data.referenceDocuments ?? [], workflowSchedules: recoveredSchedules, workflowDraft: data.workflowDraft ?? null, workflowDraftSaving: false, profiles: publicProfiles(), conversations: data.conversations, taskRuns, toolRuns, artifacts: data.artifacts ?? [], personalItems: data.personalItems ?? [], personalDrafts: data.personalDrafts ?? [], personalDraftSaving: false, reminderDrafts: data.reminderDrafts ?? [], reminderTemplates: data.reminderTemplates ?? [], organizerRuns, organizerBusy: organizerInFlight, fileEditDraft: data.fileEditDraft ?? null, fileEditVersions, fileEditSaving: false,
       currentId: data.conversations[0]?.id ?? null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {}, storageError: null });
     if (taskRuns.some((task, index) => task !== (data.taskRuns ?? [])[index]) || toolRuns.some((tool, index) => tool !== (data.toolRuns ?? [])[index]) || organizerRuns.some((run, index) => run !== data.organizerRuns?.[index]) || fileEditVersions.some((r, i) => r !== data.fileEditVersions?.[i])) await persist();
     if (recoveredSchedules.some((item, index) => item !== workflowSchedules[index])) await persist();
     clearWorkflowScheduleTimer();
     workflowScheduleTimer = setInterval(() => { void pollWorkflowSchedules().catch(() => {}); }, 30_000);
   },
+  updateProject: (id, project) => {
+    if (!get().unlocked || !vault) return;
+    const rest = get().editorProjects.filter(item => item.id !== id);
+    if (project) {
+      if (rest.length >= 100) throw new Error('草稿已满，请先删除旧草稿。');
+      validateEditorProjects([project]);
+      rest.unshift(project);
+      if (vaultImageBytes({ ...get(), editorProjects: rest }) > MAX_VAULT_IMAGE_BYTES) throw new Error('图片总量超过 128 MiB。此草稿未保存。');
+    } else if (rest.length === get().editorProjects.length) return;
+    set({ editorProjects: rest });
+    clearTimeout(editorTimer);
+    editorTimer = setTimeout(() => { editorTimer = undefined; void persist(); }, 450);
+  },
   lock: async () => {
     if (vaultLock) return vaultLock;
     const nativeLock = lockLocalMcp().catch(() => {});
     // Capture the editor's latest debounced draft before clearing unlocked state.
+    if (editorTimer) { clearTimeout(editorTimer); editorTimer = undefined; void persist(); }
     void get().flushImageTask().catch(() => {});
     get().cancelVaultTransfer(); get().cancelPersonalImport(); get().cancelFileEditBatch();
     // Queue the current draft snapshot before clearing memory; flush below waits
@@ -978,7 +1041,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     for (const controller of controllers.values()) controller.abort();
     for (const controller of artifactOperations.values()) controller.abort();
     clearWorkflowScheduleTimer();
-    set({ unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], referenceDocuments: [], workflowSchedules: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderDrafts: [], reminderTemplates: [], reminderDraftSaving: false, organizerRuns: [], fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
+    set({ unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], editorProjects: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], referenceDocuments: [], workflowSchedules: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderDrafts: [], reminderTemplates: [], reminderDraftSaving: false, organizerRuns: [], fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
     secrets = [];
     const completion = (async () => {
       try { await lockingVault?.flush(); } catch { /* Keep the last successfully encrypted snapshot. */ }
@@ -992,10 +1055,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   saveImageDraft: async draft => {
     if (!get().unlocked) throw new Error('请先解锁本机加密库。');
     const clean = validateImageStudio(draft), epoch = generation, previous = get().imageDraft;
-    const bytes = imageStudioBytes({ imageDraft: clean, imageTasks: get().imageTasks })
-      + get().conversations.flatMap(c => c.messages).flatMap(m => m.images ?? []).reduce((sum,i) => sum+i.bytes,0)
-      + get().taskRuns.flatMap(t => t.referenceImages ?? []).reduce((sum,i) => sum+i.bytes,0)
-      + (get().pptxDraft?.slides.reduce((sum,s) => sum+(s.image?.bytes ?? 0),0) ?? 0);
+    const bytes = vaultImageBytes({ ...get(), imageDraft: clean });
     if (bytes > MAX_VAULT_IMAGE_BYTES) throw new Error('本机图片总量超过128 MiB，请删除较早素材。');
     set({ imageDraft: clean });
     try { await persist(true); } catch (e) { if (epoch === generation && get().imageDraft === clean) set({ imageDraft: previous }); throw e; }
@@ -1016,16 +1076,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw error;
     }
   },
-  saveImageTask: async (task, migrateLegacy = false) => {
+  saveImageTask: async (task, migrateLegacy = false, updateResults = false) => {
     if (pendingImageTask?.task.id === task.id) clearPendingImageTask();
     if (!get().unlocked || !vault) throw new Error('请先解锁本机加密库。');
     const previous = get().imageTasks, oldDraft = get().imageDraft, epoch = generation;
+    // Draft autosaves must never replace a background generation that just finished.
+    if (!updateResults) task = mergeImageDraft(task, previous);
     const tasks = validateImageTasks([task, ...previous.filter(item => item.id !== task.id)]);
     const imageDraft = migrateLegacy ? null : oldDraft;
-    const bytes = imageStudioBytes({ imageTasks: tasks, imageDraft })
-      + get().conversations.flatMap(c => c.messages).flatMap(m => m.images ?? []).reduce((sum, image) => sum + image.bytes, 0)
-      + get().taskRuns.flatMap(t => t.referenceImages ?? []).reduce((sum, image) => sum + image.bytes, 0)
-      + (get().pptxDraft?.slides.reduce((sum, slide) => sum + (slide.image?.bytes ?? 0), 0) ?? 0);
+    const bytes = vaultImageBytes({ ...get(), imageTasks: tasks, imageDraft });
     if (bytes > MAX_VAULT_IMAGE_BYTES) throw new Error('本机图片总量超过128 MiB，请删除较早素材。');
     set({ imageTasks: tasks, imageDraft });
     try { await persist(true); } catch (error) {
@@ -1071,10 +1130,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { validatePptxDesign } = await import('@/officeTasks/pptxDesign');
     if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
     const clean = validatePptxDesign(deck);
-    const otherImages = get().conversations.flatMap(item => item.messages).flatMap(message => message.images ?? [])
-      .concat(get().taskRuns.flatMap(task => task.referenceImages ?? [])).reduce((sum, image) => sum + image.bytes, 0);
-    const deckImages = clean.slides.reduce((sum, slide) => sum + (slide.image?.bytes ?? 0), 0);
-    if (otherImages + deckImages + imageStudioBytes(get()) > MAX_VAULT_IMAGE_BYTES) throw new Error('设计图片会使本机加密库中的图片总量超过 128 MiB，请删除较早的含图对话或任务。');
+    if (vaultImageBytes({ ...get(), pptxDraft: clean }) > MAX_VAULT_IMAGE_BYTES) throw new Error('设计图片会使本机加密库中的图片总量超过 128 MiB，请删除较早的含图对话或任务。');
     set({ pptxDraft: clean });
     await persist(true);
   },
@@ -1215,7 +1271,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   removeConversation: (id) => {
     get().cancel(id);
     const remaining = get().conversations.filter((item) => item.id !== id);
-    set({ conversations: remaining, currentId: get().currentId === id ? remaining[0]?.id ?? null : get().currentId });
+    set({ conversations: remaining, editorProjects: get().editorProjects.filter(p => p.kind !== 'chat' || !p.id.endsWith(':' + id)), currentId: get().currentId === id ? remaining[0]?.id ?? null : get().currentId });
     void persist();
   },
   setProfile: (id, profileId) => {
@@ -1223,7 +1279,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((state) => ({ conversations: state.conversations.map((c) => c.id === id ? { ...c, profileId } : c) }));
     void persist();
   },
-  send: async (id, text, images = [], allowCloudImages = false) => {
+  send: async (id, text, images = [], allowCloudImages = false, onlyNewImages = false, accountVision = false) => {
     if (!get().unlocked || get().running[id] || (!text.trim() && !images.length)) return;
     const conversation = get().conversations.find((item) => item.id === id);
     const profile = get().profiles.find((item) => item.id === conversation?.profileId);
@@ -1233,13 +1289,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (conversation.kind === 'knowledge-answer') throw new Error('来源快照是只读记录，请新建对话。');
     if (images.length > MAX_IMAGES_PER_MESSAGE) throw new Error('每条消息最多附加 3 张图片。');
     images.forEach(validateWorkImage);
-    const historyImageBytes = conversation.messages.flatMap(message => message.images ?? []).reduce((total, image) => total + image.bytes, 0);
-    const vaultImageBytes = get().conversations.flatMap(item => item.messages.flatMap(message => message.images ?? [])).reduce((total, image) => total + image.bytes, 0);
+    const historyImageBytes = onlyNewImages ? 0 : conversation.messages.flatMap(message => message.images ?? []).reduce((total, image) => total + image.bytes, 0);
     const newImageBytes = images.reduce((total, image) => total + image.bytes, 0);
-    if (vaultImageBytes + imageStudioBytes(get()) + newImageBytes + get().taskRuns.flatMap(t => t.referenceImages ?? []).reduce((sum,i) => sum+i.bytes,0) + (get().pptxDraft?.slides.reduce((sum,s) => sum+(s.image?.bytes ?? 0),0) ?? 0) > MAX_VAULT_IMAGE_BYTES) throw new Error('本机工作台图片总量超过 128 MiB，请先删除不再需要的旧对话。');
+    if (vaultImageBytes(get(), images) > MAX_VAULT_IMAGE_BYTES) throw new Error('本机工作台图片总量超过 128 MiB，请先删除不再需要的旧对话。');
     const isCloud = useAccount || ['relay', 'direct'].includes(profile?.mode || '');
     if (isCloud && (historyImageBytes > 0 || newImageBytes > 0) && !allowCloudImages) throw new Error('云端发送包含本对话中的图片，需重新明确授权。');
     if (useAccount) {
+      if (accountVision && !get().accountModel?.visionModel) throw new Error('账号视觉模型未配置，请重新选择模型。');
       if (!get().accountModel || !useAuthStore.getState().isAuthenticated || get().accountModel?.userId !== useAuthStore.getState().user?.id) throw new Error("当前账号没有可用的云端模型，请登录有权限的账号或添加模型连接。");
     } else if (!profile || !secret) throw new Error("请先选择已保存的模型连接。");
     if (controllers.size >= 3) throw new Error("最多同时运行 3 个模型请求。");
@@ -1248,6 +1304,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
     const userMessage: WorkMessage = { id: crypto.randomUUID(), role: "user", content: text.trim(), ...(images.length ? { images } : {}), createdAt: new Date().toISOString() };
     const messages = [...conversation.messages, userMessage];
+    const request = chatRequest(messages, onlyNewImages, profile);
+    if (request.maxBytes && request.bytes > request.maxBytes) throw new Error('请求体超过 6 MiB，请勾选仅发送本次图片或缩短材料。');
     const controller = new AbortController();
     controllers.set(id, controller);
     if (useAccount || profile?.mode === 'relay') accountRequests.add(id);
@@ -1260,17 +1318,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     await persist();
     try {
       if (epoch !== generation || controller.signal.aborted) return;
-      const input = messages.map(({ role, content, images: attachments }) => ({
-        role,
-        content: attachments?.length ? [{ type: 'text' as const, text: content }, ...attachments.map(image => ({ type: 'image_url' as const, image_url: { url: image.dataUrl } }))] : content,
-      }));
+      const input = request.messages;
       const onChunk = (chunk: string) => {
         if (epoch !== generation || controller.signal.aborted || !get().unlocked || controllers.get(id) !== controller) return;
         set(state => ({ streamingContent: { ...state.streamingContent, [id]: (state.streamingContent[id] ?? '') + chunk } }));
       };
       let finishReason: WorkMessage['finishReason'] = 'unknown';
       const onFinish = (reason: NonNullable<WorkMessage['finishReason']>) => { finishReason = reason; };
-      const result = useAccount ? await completeAccountModel(input, controller.signal, onChunk, onFinish) : {
+      const result = useAccount ? accountVision ? await completeAccountVision(input, controller.signal) : await completeAccountModel(input, controller.signal, onChunk, onFinish) : {
         content: await completeModel(profile!, secret!.apiKey, input, controller.signal, onChunk, onFinish), model: profile!.model,
       };
       if (epoch !== generation || controller.signal.aborted) return;
@@ -1309,11 +1364,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
     if (get().taskRuns.length >= 100) throw new Error('最多保留 100 个办公任务，请先删除旧任务。');
     const clean = validateDocumentTask(input);
-    const storedImageBytes = get().conversations.flatMap(item => item.messages).flatMap(message => message.images ?? []).reduce((sum, image) => sum + image.bytes, 0)
-      + (get().pptxDraft?.slides.reduce((sum, slide) => sum + (slide.image?.bytes ?? 0), 0) ?? 0)
-      + get().taskRuns.flatMap(item => item.referenceImages ?? []).reduce((sum, image) => sum + image.bytes, 0);
-    if (storedImageBytes + imageStudioBytes(get()) + (clean.referenceImages ?? []).reduce((sum, image) => sum + image.bytes, 0) > MAX_VAULT_IMAGE_BYTES) throw new Error('本机加密库中的图片总量将超过 128 MiB，请先删除较早的含图对话或任务。');
-    const messages = buildDocumentMessages(clean);
+    if (vaultImageBytes(get(), clean.referenceImages) > MAX_VAULT_IMAGE_BYTES) throw new Error('本机加密库中的图片总量将超过 128 MiB，请先删除较早的含图对话或任务。');
+    const scoped = documentModelScope(clean);
+    const messages = buildDocumentMessages(scoped, scoped.referenceImages?.length && !scoped.textOnly ? [] : undefined);
     const profile = get().profiles.find(item => item.id === profileId);
     const secret = secrets.find(item => item.id === profileId);
     const account = profileId === ACCOUNT_MODEL_ID;
@@ -1360,19 +1413,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return { ...reply, finishReason };
       };
       const guard = () => { if (controller.signal.aborted || epoch !== generation || !get().unlocked) throw new DOMException('任务已停止', 'AbortError'); };
+      if (scoped.referenceImages?.length && !scoped.textOnly && !scoped.agent) {
+        const { visionCopies } = await import('@/services/workbenchImages');
+        const copies = await visionCopies(scoped.referenceImages); guard();
+        messages.splice(0, messages.length, ...buildDocumentMessages(scoped, copies));
+      }
       const result = clean.agent ? await runAgent(clean.agent, clean.agentInputs!, controller.signal, request, allowCloud, capabilityRecorder(id, clean.agent, guard), id) : await request(messages);
       if (controller.signal.aborted || epoch !== generation) throw new DOMException('任务已取消或密钥库已锁定', 'AbortError');
       const content = normalizeDocumentMarkdown(result.content), completedAt = new Date().toISOString();
       const artifact: WorkArtifact = { id: crypto.randomUUID(), taskId: id, kind: 'markdown', version: 1,
         name: `${clean.title.replace(/[<>:"/\\|?*]/g, '_') || 'document'}.md`, mimeType: 'text/markdown', content,
         sha256: await sha256Text(content), createdAt: completedAt, finishReason };
+      const validation = await deliveryError(task, artifact, controller.signal);
       if (controller.signal.aborted || epoch !== generation) throw new DOMException('任务已取消或密钥库已锁定', 'AbortError');
       set(state => ({ artifacts: [artifact, ...state.artifacts],
-        taskRuns: state.taskRuns.map(item => item.id === id ? { ...item, status: 'succeeded', updatedAt: completedAt, artifactIds: [artifact.id], error: undefined } : item),
+        taskRuns: state.taskRuns.map(item => item.id === id ? { ...item, status: validation ? 'failed' : 'succeeded', updatedAt: completedAt, artifactIds: [artifact.id], error: validation } : item),
         toolRuns: state.toolRuns.map(item => item.id === toolId ? { ...item, status: 'succeeded', model: result.model, finishReason, finishedAt: completedAt, error: undefined } : item) }));
       await persist(true);
       if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定，请解锁后检查任务成果。');
-      void get().triggerWorkflowEvent('task.completed').catch(() => {});
+      if (!validation) void get().triggerWorkflowEvent('task.completed', { sourceId: id, artifactId: artifact.id }).catch(() => {});
       return id;
     } catch (error) {
       if (epoch === generation && !get().taskRuns.find(item => item.id === id)?.artifactIds.length) {
@@ -1691,7 +1750,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (workflowSchedulesInFlight.has(clean.id)) throw new Error('触发器运行中，请先等待或停止工作流。');
     const { prepareWorkflow } = await import('@/workflows/runner');
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
-    prepareWorkflow(workflow, clean.input);
+    prepareWorkflow(workflow, clean.input, clean.kind === 'event' && clean.eventInput === 'csv');
     if (clean.profileId && clean.profileId !== ACCOUNT_MODEL_ID && !get().profiles.some(item => item.id === clean.profileId)) throw new Error('触发器默认模型连接不存在。');
     const saved = { ...clean, updatedAt: new Date().toISOString(), status: clean.enabled ? 'enabled' as const : 'paused' as const,
       nextRunAt: clean.enabled ? (clean.kind === 'interval' ? clean.nextRunAt ?? nextIntervalAt(clean) : clean.nextRunAt) : undefined };
@@ -1715,20 +1774,34 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const now = new Date().toISOString();
     set(state => ({ workflowSchedules: state.workflowSchedules.map(item => item.id === id ? {
       ...item, enabled, status: enabled ? 'enabled' as const : 'paused' as const,
-      nextRunAt: enabled && item.kind === 'interval' ? item.nextRunAt ?? nextIntervalAt(item) : enabled ? item.nextRunAt : undefined,
+      nextRunAt: enabled && item.kind === 'interval' ? item.nextRunAt ?? nextIntervalAt(item) : enabled ? (item.pendingEvents?.length ? now : item.nextRunAt) : undefined,
       lastError: enabled ? undefined : item.lastError, updatedAt: now,
     } : item) }));
     await persist(true);
   },
-  triggerWorkflowEvent: async eventName => {
+  triggerWorkflowEvent: async (eventName, source) => {
     if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
-    if (!get().workflowSchedules.some(item => item.enabled && item.kind === 'event' && item.eventName === eventName && item.status === 'enabled')) return;
+    if (!get().workflowSchedules.some(item => item.enabled && item.kind === 'event' && item.eventName === eventName)) return;
     const now = new Date();
-    set(state => ({ workflowSchedules: state.workflowSchedules.map(item => scheduleEvent(item, eventName, now)) }));
+    const id = source ? JSON.stringify([source.sourceId, source.artifactId ?? null]) : crypto.randomUUID();
+    if (id.length > 200) throw new Error('事件来源标识过长。');
+    const event: WorkflowEvent = { id, sourceId: 'manual', ...source, createdAt: now.toISOString() };
+    set(state => ({ workflowSchedules: state.workflowSchedules.map(item => scheduleEvent(item, eventName, now, event, workflowSchedulesInFlight.has(item.id))) }));
     await persist(true);
     await pollWorkflowSchedules();
   },
-  runWorkflowSchedule: async (id, allowCloud) => {
+  skipWorkflowEvent: async (id, eventId) => {
+    if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
+    if (workflowSchedulesInFlight.has(id)) throw new Error('触发器运行中，请先等待或停止工作流。');
+    const now = new Date().toISOString();
+    set(state => ({ workflowSchedules: state.workflowSchedules.map(item => item.id === id ? consumeEvent(item, eventId, now) : item) }));
+    const epoch = generation;
+    await persist(true);
+    if (epoch === generation) await pollWorkflowSchedules();
+  },
+  runWorkflowSchedule: async (id, allowCloud, expectedEventId) => {
+    const item = get().workflowSchedules.find(s => s.id === id);
+    if (!item?.enabled || item.pendingEvents?.[0]?.id !== expectedEventId) throw new Error('待处理事件已改变，请重新核对。');
     return executeWorkflowSchedule(id, allowCloud);
   },
   cancelTask: (id) => { controllers.get(`task:${id}`)?.abort(); },
@@ -1783,6 +1856,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     validateWorkImage(image);
     if (typeof instruction !== 'string' || instruction.length > 2000) throw new Error('图表补充要求最多2000字符。');
     const profile = get().profiles.find(item => item.id === profileId), secret = secrets.find(item => item.id === profileId);
+    if (profileId === ACCOUNT_MODEL_ID) {
+      const account = get().accountModel;
+      if (!allowCloud || !account?.visionModel || !useAuthStore.getState().isAuthenticated || account.userId !== useAuthStore.getState().user?.id) throw new Error('请选择并授权当前账号视觉模型。');
+      const reply = await modelCheck('relay', signal, requestSignal => completeAccountVision([
+        { role: 'system', content: CHART_IMAGE_PROMPT },
+        { role: 'user', content: [
+          { type: 'text', text: instruction.trim() || '识别图表，保留可读的标题、单位、系列与数据。' },
+          { type: 'image_url', image_url: { url: image.dataUrl } },
+        ] },
+      ], requestSignal), 100000);
+      if (get().accountModel !== account || account.userId !== useAuthStore.getState().user?.id) throw new Error('账号或模型已切换。');
+      return parseChartImageDraft(reply.content);
+    }
     if (!profile || !secret) throw new Error('请选择可用的视觉模型连接。');
     if (profile.mode !== 'local' && !allowCloud) throw new Error('发送图表图片到云端前需要本次明确授权。');
     const epoch = generation, testedSecret = secret.apiKey;
@@ -1859,7 +1945,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw error;
     }
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定，参考材料未保存。');
-    void get().triggerWorkflowEvent('reference.added').catch(() => {});
+    void get().triggerWorkflowEvent('reference.added', { sourceId: document.id }).catch(() => {});
     return document.id;
   },
   removeReferenceDocument: async id => {
@@ -1890,7 +1976,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       await persist(true); guard();
       const { exportDocx } = await import('@/officeTasks/docxClient'); guard();
-      const result = await exportDocx(documentExportContent(source), task.title, controller.signal, style, format); guard();
+      const result = await exportDocx(documentExportContent(source), task.title, controller.signal, style, format, ...(task.referenceImages?.length ? [task.referenceImages] as const : [])); guard();
       const hash = await crypto.subtle.digest('SHA-256', result.bytes); guard();
       const sha256 = Array.from(new Uint8Array(hash), value => value.toString(16).padStart(2, '0')).join('');
       const safeName = Array.from(source.name.replace(/\.md$/i, '')).map(char => char.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(char) ? '_' : char).join('').slice(0, 100);

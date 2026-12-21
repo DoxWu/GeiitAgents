@@ -74,27 +74,43 @@ enum GeneratedImage {
     Url(Url),
 }
 
+#[cfg(test)]
 fn parse_image_result(body: &[u8], endpoint: &Url) -> Result<GeneratedImage, String> {
+    parse_candidates(body, endpoint)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "IMAGE_RESULT_INVALID_FORMAT".to_string())?
+}
+
+fn parse_candidates(
+    body: &[u8],
+    endpoint: &Url,
+) -> Result<Vec<Result<GeneratedImage, String>>, String> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "IMAGE_RESULT_INVALID_FORMAT")?;
-    let image = if let Some(images) = value["data"].as_array().filter(|items| items.len() == 1) {
-        images[0].clone()
-    } else {
-        let choices = value["output"]["choices"]
-            .as_array()
-            .filter(|items| items.len() == 1)
-            .ok_or("IMAGE_RESULT_INVALID_FORMAT")?;
-        let images: Vec<&str> = choices[0]["message"]["content"]
-            .as_array()
-            .ok_or("IMAGE_RESULT_INVALID_FORMAT")?
-            .iter()
-            .filter_map(|part| part["image"].as_str())
-            .collect();
-        if images.len() != 1 {
-            return Err("IMAGE_RESULT_INVALID_FORMAT".into());
+    let mut results = Vec::new();
+    if let Some(items) = value["data"].as_array() {
+        for item in items.iter().take(8) {
+            results.push(parse_candidate(item, endpoint));
         }
-        serde_json::json!({"url": images[0]})
-    };
+    } else if let Some(choices) = value["output"]["choices"].as_array() {
+        for part in choices
+            .iter()
+            .filter_map(|c| c["message"]["content"].as_array())
+            .flatten()
+            .filter_map(|p| p["image"].as_str())
+            .take(8)
+        {
+            results.push(parse_candidate(&serde_json::json!({"url":part}), endpoint));
+        }
+    }
+    if results.is_empty() {
+        return Err("IMAGE_RESULT_INVALID_FORMAT".into());
+    }
+    Ok(results)
+}
+
+fn parse_candidate(image: &serde_json::Value, endpoint: &Url) -> Result<GeneratedImage, String> {
     if let Some(encoded) = image["b64_json"].as_str() {
         if encoded.len() > MAX_ENCODED_IMAGE_BYTES {
             return Err("IMAGE_RESULT_TOO_LARGE".into());
@@ -106,7 +122,7 @@ fn parse_image_result(body: &[u8], endpoint: &Url) -> Result<GeneratedImage, Str
     }
     let value = image["url"]
         .as_str()
-        .filter(|url| !url.is_empty() && url.len() <= 2048)
+        .filter(|url| !url.is_empty() && url.len() <= 16_384)
         .ok_or("IMAGE_RESULT_INVALID_FORMAT")?;
     let url = endpoint
         .join(value)
@@ -546,7 +562,7 @@ pub async fn generate(
     size: String,
     references: Vec<String>,
     output: ImageOutput,
-) -> Result<String, String> {
+) -> Result<serde_json::Value, String> {
     validate_size(&size)?;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -586,7 +602,41 @@ pub async fn generate(
         return Err(provider_error(status.as_u16(), &bytes, !references.is_empty()).into());
     }
     let provider_endpoint = url;
-    let image = parse_image_result(&bytes, &provider_endpoint)?;
+    let candidates = parse_candidates(&bytes, &provider_endpoint)?;
+    drop(bytes);
+    let mut results = Vec::new();
+    let mut total = 0;
+    let mut error = "IMAGE_RESULT_INVALID_FORMAT".to_owned();
+    for candidate in candidates {
+        let image = match candidate {
+            Ok(item) => item,
+            Err(e) => {
+                error = e;
+                continue;
+            }
+        };
+        match receive_candidate(image, &provider_endpoint).await {
+            Ok(encoded) if total + encoded.len() <= MAX_RESPONSE_BYTES => {
+                total += encoded.len();
+                results.push(encoded);
+            }
+            Ok(_) => break,
+            Err(e) => error = e,
+        }
+    }
+    match results.len() {
+        0 => Err(error),
+        1 => Ok(serde_json::Value::String(results.remove(0))),
+        _ => Ok(serde_json::Value::Array(
+            results.into_iter().map(serde_json::Value::String).collect(),
+        )),
+    }
+}
+
+async fn receive_candidate(
+    image: GeneratedImage,
+    provider_endpoint: &Url,
+) -> Result<String, String> {
     match image {
         GeneratedImage::Embedded(encoded) => {
             let bytes = STANDARD
@@ -596,7 +646,7 @@ pub async fn generate(
             Ok(encoded)
         }
         GeneratedImage::Url(image_url) => {
-            let bytes = download_image(image_url, &provider_endpoint)
+            let bytes = download_image(image_url, provider_endpoint)
                 .await
                 .map_err(|error| match error.as_str() {
                     "IMAGE_RESULT_TOO_LARGE" | "IMAGE_RESULT_INVALID_FORMAT" => error,
@@ -856,6 +906,18 @@ mod tests {
         ] {
             assert!(validate_size(size).is_err());
         }
+    }
+
+    #[test]
+    fn accepts_valid_siblings_when_one_result_is_invalid() {
+        let endpoint = Url::parse("https://models.example/v1/images/generations").unwrap();
+        let items = parse_candidates(
+            br#"{"data":[{}, {"b64_json":"aGVsbG8="},{"url":"https://cdn.example/image"}]}"#,
+            &endpoint,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items[0].is_err() && items[1].is_ok() && items[2].is_ok());
     }
 
     #[test]

@@ -136,7 +136,7 @@ export default function OrganizationsPage() {
             </button>
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
               <span className="text-xs text-ink-secondary">{active ? (membership?.role === 'org_admin' ? '组织子管理员' : '已加入') : pending ? (membership?.pendingAction === 'leave' ? '退出待审批' : '加入待审批') : '未加入'}</span>
-              {active && membership?.pendingAction !== 'leave' && <button className="work-command" disabled={busy || membership.role === 'org_admin' && members.filter(item => item.role === 'org_admin' && item.status === 'active').length <= 1} onClick={() => void act('退出申请已提交。', () => requestOrganizationLeave(org.id))}>申请退出</button>}
+              {active && membership?.pendingAction !== 'leave' && <button className="work-command" disabled={busy || membership.canLeave === false} title={membership.canLeave === false ? '请先由总管理员任命接任者' : undefined} onClick={() => void act('退出申请已提交。', () => requestOrganizationLeave(org.id))}>申请退出</button>}
               {pending && membership?.pendingAction === 'join' && <span className="inline-flex items-center gap-1 text-xs text-ink-secondary"><Clock3 size={13} />等待审批</span>}
               {!active && !pending && <button className="work-command" disabled={busy} onClick={() => void act('加入申请已提交。', () => requestOrganizationJoin(org.id))}><UserPlus size={14} />申请加入</button>}
             </div>

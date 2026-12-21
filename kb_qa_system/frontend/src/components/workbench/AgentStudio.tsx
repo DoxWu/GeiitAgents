@@ -1,3 +1,5 @@
+import { firstPage, pageSize } from '@/api/library';
+import { LibrarySearch } from './LibrarySearch';
 import { useEffect, useRef, useState } from 'react';
 import { Copy, Download, Plus, Save, Share2, Trash2 } from 'lucide-react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
@@ -14,6 +16,7 @@ export function AgentStudio() {
   const store = useWorkbenchStore(), authenticated = useAuthStore(state => state.isAuthenticated);
   const [draft, setDraft] = useState<AgentDefinition>(newAgent);
   const [selected, setSelected] = useState('');
+  const [page, setPage] = useState(firstPage);
   const [publicAgents, setPublicAgents] = useState<PublicAgent[]>([]);
   const [mine, setMine] = useState<PublicAgent[]>([]);
   const [publishedOrganizationId, setPublishedOrganizationId] = useState('');
@@ -31,7 +34,7 @@ export function AgentStudio() {
     if (published) setPublishedOrganizationId(published.organizationId ? String(published.organizationId) : '');
   }, [draft.sharedId, mine]);
 
-  useEffect(() => { const currentEpoch = epoch; currentEpoch.current++; setPublicAgents([]); setMine([]); return () => { currentEpoch.current++; }; }, [userId]);
+  useEffect(() => { const currentEpoch = epoch; currentEpoch.current++; setPublicAgents([]); setMine([]); setPage(firstPage); return () => { currentEpoch.current++; }; }, [userId]);
   useEffect(() => { if (!store.unlocked) { initialized.current = false; setDraft(newAgent()); setSelected(''); epoch.current++; }
     else if (!initialized.current) { initialized.current = true; if (store.agents[0]) { setDraft(store.agents[0]); setSelected(store.agents[0].id); } }
   }, [store.agents, store.unlocked]);
@@ -51,10 +54,10 @@ export function AgentStudio() {
     } catch (reason) { setError(reason instanceof Error ? reason.message : '保存失败。'); }
     finally { setBusy(false); }
   }
-  async function refreshPublic() {
+  async function refreshPublic(next = page) {
     const guard = operationGuard();
     setBusy(true); setError(''); setNotice('');
-    try { const items = await listPublicAgents(); guard(); setPublicAgents(items); const own = await listMyPublicAgents(); guard(); setMine(own); setNotice('已更新共有智能体列表。'); }
+    try { const items = await listPublicAgents(next); guard(); setPage(next); setPublicAgents(items); const own = await listMyPublicAgents(); guard(); setMine(own); setNotice('已更新共有智能体列表。'); }
     catch (reason) { setError(reason instanceof Error ? reason.message : '共有仓库不可用。'); }
     finally { setBusy(false); }
   }
@@ -67,7 +70,7 @@ export function AgentStudio() {
       const saved = await savePublicAgent(clean, publishedOrganizationId ? Number(publishedOrganizationId) : null); guard();
       const updated = { ...clean, sharedId: saved.id };
       setMine(items => [saved, ...items.filter(item => item.id !== saved.id)]);
-      await store.saveAgent(updated); guard(); setDraft(updated); setSelected(updated.id); setPublicAgents(items => [saved, ...items.filter(item => item.id !== saved.id)]); setNotice('智能体已发布到共有仓库。');
+      await store.saveAgent(updated); guard(); setDraft(updated); setSelected(updated.id); setPublicAgents(await listPublicAgents(page).then(items => { guard(); return items; })); setNotice('智能体已发布到共有仓库。');
     } catch (reason) { setError(reason instanceof Error ? reason.message : '发布失败。'); }
     finally { setBusy(false); }
   }
@@ -98,9 +101,10 @@ export function AgentStudio() {
       <div className="flex items-center justify-between"><h2 className="text-sm font-semibold">本机私有仓库 · {store.agents.length}</h2><button className="work-icon" title="新建智能体" aria-label="新建智能体" disabled={!store.unlocked || busy} onClick={() => { const next = newAgent(); setDraft(next); setSelected(''); }}><Plus size={17} /></button></div>
       {!store.unlocked && <p className="text-sm text-ink-secondary">请解锁本机加密库后创建私有智能体。</p>}
       {store.agents.map(item => <button key={item.id} className={`w-full truncate border px-3 py-2 text-left text-sm ${selected === item.id ? 'border-brand bg-muted' : 'border-line'}`} onClick={() => { setDraft(structuredClone(item)); setSelected(item.id); }}>{item.name}{item.sharedId ? ' · 已共享' : ''}</button>)}
-      <div className="mt-3 grid gap-2 border-t border-line pt-3"><div className="flex items-center justify-between"><h3 className="text-sm font-semibold">共有仓库 · {publicAgents.length}</h3><button className="work-icon" title="刷新共有仓库" aria-label="刷新共有仓库" disabled={!authenticated || busy} onClick={() => void refreshPublic()}><Download size={15} /></button></div>
+      <div className="mt-3 grid gap-2 border-t border-line pt-3"><div className="flex items-center justify-between"><h3 className="text-sm font-semibold">共有仓库 · {Math.min(pageSize, publicAgents.length)}</h3><button className="work-icon" title="刷新共有仓库" aria-label="刷新共有仓库" disabled={!authenticated || busy} onClick={() => void refreshPublic()}><Download size={15} /></button></div>
         {!authenticated && <p className="text-xs text-ink-secondary">登录后查看共有智能体。</p>}
-        {publicAgents.map(item => <article key={item.id} className="grid gap-1 border border-line p-2 text-xs"><strong className="truncate">{item.agent.name}</strong><span className="text-ink-secondary">{item.organizationId ? organizations.find(org => org.id === item.organizationId)?.name || '组织共享' : '全站共享'} · {item.ownerName} · {item.agent.summary || '暂无说明'}</span><button className="work-command justify-self-start" disabled={!store.unlocked || busy} onClick={() => void importPublic(item)}><Copy size={14} />复制到私有</button></article>)}
+        {authenticated && <LibrarySearch key={userId} page={page} count={publicAgents.length} disabled={busy} organizations={organizations} onLoad={next => void refreshPublic(next)} />}
+        {publicAgents.slice(0, pageSize).map(item => <article key={item.id} className="grid gap-1 border border-line p-2 text-xs"><strong className="truncate">{item.agent.name}</strong><span className="text-ink-secondary">{item.organizationId ? organizations.find(org => org.id === item.organizationId)?.name || '组织共享' : '全站共享'} · {item.ownerName} · {item.agent.summary || '暂无说明'}</span><button className="work-command justify-self-start" disabled={!store.unlocked || busy} onClick={() => void importPublic(item)}><Copy size={14} />复制到私有</button></article>)}
       </div>
     </aside>
     <div className="grid content-start gap-5 p-4 sm:p-6">

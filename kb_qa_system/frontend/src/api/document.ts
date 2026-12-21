@@ -211,6 +211,7 @@ export async function uploadDocument(
 ): Promise<DocumentResponse> {
   const formData = new FormData();
   formData.append("file", params.file);
+  if (params.upload_id) formData.append("upload_id", params.upload_id);
 
   if (params.title) formData.append("title", params.title);
   if (params.category) formData.append("category", params.category);
@@ -232,6 +233,10 @@ export async function uploadDocument(
     onProgress,
     signal,
   );
+}
+
+export function confirmUpload(id: string, signal: AbortSignal) {
+  return apiClient.get<DocumentResponse>('/documents/uploads/' + encodeURIComponent(id), { signal, cache: 'no-store' });
 }
 
 /**

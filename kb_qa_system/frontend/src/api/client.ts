@@ -22,6 +22,7 @@ import type { ApiError, RequestOptions } from "@/types/api";
 
 /** 自定义错误类，携带 HTTP 状态码和错误详情 */
 export class HttpClientError extends Error {
+  retryAfterMs?: number;
   requestId?: string;
   /** HTTP 状态码 */
   status: number;
@@ -567,7 +568,13 @@ export const apiClient: ApiClient = {
           } catch {
             // 非 JSON 响应
           }
-          reject(new HttpClientError(xhr.status, detail));
+          const error = new HttpClientError(xhr.status, detail);
+          const retry = xhr.getResponseHeader?.('Retry-After');
+          if (retry) {
+            const ms = /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+            if (Number.isFinite(ms)) error.retryAfterMs = Math.max(1000, ms);
+          }
+          reject(error);
         }
       };
 

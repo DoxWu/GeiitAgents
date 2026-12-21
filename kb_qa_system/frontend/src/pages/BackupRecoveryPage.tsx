@@ -89,7 +89,7 @@ export default function BackupRecoveryPage() {
       </section>
       <section className="rounded-lg border border-line bg-surface p-5">
         <h2 className="font-semibold">备份快照</h2>
-        <p className="mt-1 text-sm text-ink-secondary">验证会在临时库中实际还原。恢复写入单独配置的空目标库，已有数据时拒绝执行。</p>
+        <p className="mt-1 text-sm text-ink-secondary">数据库快照不含上传文件卷、客户端工作台和本地知识库。恢复完整服务还需单独核对文件卷与数据库版本。验证会在临时库中实际还原。恢复写入单独配置的空目标库，已有数据时拒绝执行。</p>
         {!snapshots.length && <p className="py-6 text-sm text-ink-secondary">暂无备份快照。</p>}
         <div className="mt-3 divide-y divide-line">{snapshots.map((snapshot) => <article key={snapshot.id} className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center">
           <div className="min-w-0 flex-1"><p className="text-sm font-medium">{date(snapshot.created_at)}</p><p className="break-all font-mono text-xs text-ink-secondary">{snapshot.id}</p><p className="mt-1 text-xs text-ink-secondary">{(snapshot.size_bytes / 1024 / 1024).toFixed(1)} MiB · {snapshot.verified ? "已通过备份验证" : "未验证"} · {snapshot.within_restore_window ? "有效期内" : "超出恢复时限"}</p></div>

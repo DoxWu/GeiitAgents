@@ -43,6 +43,8 @@ export interface DocumentResponse {
   visibility: DocumentVisibility;
   /** 所属组织 ID，仅组织共享文档有值 */
   organization_id?: number | null;
+  organization_name?: string | null;
+  can_manage?: boolean;
   /** 所属文档库分支ID（null 表示未分类） */
   folder_id: number | null;
   /** 当前处理步骤描述 */
@@ -115,6 +117,7 @@ export type ConflictResolution = "rename" | "overwrite" | "keep_both";
 export interface UploadDocumentParams {
   /** 文件对象 */
   file: File;
+  upload_id?: string;
   /** 文档标题（可选，不填用文件名） */
   title?: string;
   /** 文档分类，默认 "other" */

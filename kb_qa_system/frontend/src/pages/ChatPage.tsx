@@ -19,7 +19,8 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
+import { listMyOrganizations, type OrganizationSummary } from '@/api/organizations';
 import {
   Menu,
   MessageSquare,
@@ -58,6 +59,7 @@ export default function ChatPage() {
     streamingSources,
     loadingMessages,
     currentConversationId,
+    knowledgeScope = 'all',
     error,
     loadConversations,
     selectConversation,
@@ -133,6 +135,22 @@ export default function ChatPage() {
 
   /** 当前用户是否为游客（游客不能使用文档对话） */
   const isGuest = user?.user_type === "guest";
+  const navigate = useNavigate();
+  const [scopes, setScopes] = useState<OrganizationSummary[]>([]);
+  useEffect(() => {
+    let active = true;
+    setScopes([]);
+    if (user?.id && !isGuest) void listMyOrganizations().then(items => {
+      if (active) setScopes(items.filter(m => m.status === 'active' && m.organization.isActive).map(m => m.organization));
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [user?.id, isGuest, currentConversationId]);
+  function changeScope(scope: string) {
+    if (isStreaming || loadingMessages || scope === knowledgeScope) return;
+    setDocMessages([]); setDocConversationId(null);
+    startNewConversation(scope);
+    if (conversationId !== undefined) navigate('/chat');
+  }
 
   /** 滚动事件处理 */
   const handleScroll = useCallback(() => {
@@ -191,9 +209,13 @@ export default function ChatPage() {
    *   避免残留的 docMessages 干扰新对话的显示。
    *   注意：首次挂载时不触发清除（prevRef 初始值与 conversationId 一致）。
    */
+  const documentSelection = useRef(0);
   const prevConversationIdRef = useRef(conversationId);
   useEffect(() => {
     if (prevConversationIdRef.current !== conversationId) {
+      documentSelection.current++;
+      docAbortRef.current?.abort(); docAbortRef.current = null;
+      setUploading(false); setSelectingFromLibrary(false); setLibraryPickerOpen(false);
       setDocMessages([]);
       setDocSessionId(null);
       setDocConversationId(null);
@@ -236,7 +258,8 @@ export default function ChatPage() {
   // 组件卸载时取消文档对话流式请求
   useEffect(() => {
     return () => {
-      docAbortRef.current?.abort();
+      documentSelection.current++;
+      docAbortRef.current?.abort(); docAbortRef.current = null;
     };
   }, []);
 
@@ -262,18 +285,22 @@ export default function ChatPage() {
       setDocStreamingContent("");
       docStreamingContentRef.current = "";
 
+      const version = ++documentSelection.current;
       setUploading(true);
       setUploadProgress(0);
 
       try {
         const response = await documentChatApi.uploadDocument(
           file,
-          (percent) => setUploadProgress(percent),
+          (percent) => { if (version === documentSelection.current) setUploadProgress(percent); },
         );
 
+        if (version !== documentSelection.current) return;
         // 切换到文档对话模式
         // 修复：如果用户在现有对话中上传文档，文档对话应关联到当前对话，
         // 而不是创建新对话。通过 getState() 获取最新值避免 stale closure。
+        const current = useChatStore.getState();
+        if (current.knowledgeScope && current.knowledgeScope !== 'all') current.startNewConversation();
         const currentConvId = useChatStore.getState().currentConversationId;
         setDocSessionId(response.session_id);
         setUploadedFile(response);
@@ -290,10 +317,9 @@ export default function ChatPage() {
           }，可以开始提问了`,
         );
       } catch (err) {
-        apiError("文档上传失败", err);
+        if (version === documentSelection.current) apiError("文档上传失败", err);
       } finally {
-        setUploading(false);
-        setUploadProgress(0);
+        if (version === documentSelection.current) { setUploading(false); setUploadProgress(0); }
       }
     },
     [isGuest, toastError, toastSuccess, apiError],
@@ -317,7 +343,9 @@ export default function ChatPage() {
    *       后续 sendMessage 复用同一对话，后端从数据库加载完整历史（含文档对话消息）。
    */
   const handleClearFile = useCallback(() => {
-    docAbortRef.current?.abort();
+    documentSelection.current++;
+    docAbortRef.current?.abort(); docAbortRef.current = null;
+    setUploading(false); setSelectingFromLibrary(false);
 
     // 捕获文档对话关联的 conversation_id，用于同步到 chatStore
     const convIdToSync = docConversationId;
@@ -357,6 +385,7 @@ export default function ChatPage() {
       setDocStreamingContent("");
       docStreamingContentRef.current = "";
 
+      const version = ++documentSelection.current;
       setSelectingFromLibrary(true);
 
       try {
@@ -364,9 +393,12 @@ export default function ChatPage() {
           documentId,
         );
 
+        if (version !== documentSelection.current) return;
         // 切换到文档对话模式
         // 修复：如果用户在现有对话中选择文档库文档，文档对话应关联到当前对话，
         // 而不是创建新对话。通过 getState() 获取最新值避免 stale closure。
+        const current = useChatStore.getState();
+        if (current.knowledgeScope && current.knowledgeScope !== 'all') current.startNewConversation();
         const currentConvId = useChatStore.getState().currentConversationId;
         setDocSessionId(response.session_id);
         setUploadedFile(response);
@@ -383,9 +415,9 @@ export default function ChatPage() {
           }`,
         );
       } catch (err) {
-        apiError("从文档库加载失败", err);
+        if (version === documentSelection.current) apiError("从文档库加载失败", err);
       } finally {
-        setSelectingFromLibrary(false);
+        if (version === documentSelection.current) setSelectingFromLibrary(false);
       }
     },
     [isGuest, toastError, toastSuccess, apiError],
@@ -424,10 +456,12 @@ export default function ChatPage() {
           },
           {
             onChunk: (text) => {
+              if (docAbortRef.current !== controller || controller.signal.aborted) return;
               docStreamingContentRef.current += text;
               setDocStreamingContent((prev) => prev + text);
             },
             onDone: (data) => {
+              if (docAbortRef.current !== controller || controller.signal.aborted) return;
               // 添加完整 AI 消息
               const aiMsg: DocChatMessage = {
                 id: ++docMsgIdRef.current,
@@ -450,6 +484,7 @@ export default function ChatPage() {
               loadConversations();
             },
             onError: (msg) => {
+              if (docAbortRef.current !== controller || controller.signal.aborted) return;
               toastError("文档对话失败", msg);
               // 修复问题3：后端发送 error 事件后不会发送 done 事件，
               // 已生成的流式内容会随 docStreaming=false 丢失。
@@ -476,6 +511,7 @@ export default function ChatPage() {
           controller.signal,
         );
       } catch (err) {
+        if (docAbortRef.current !== controller) return;
         // 用户取消时不报错
         if (err instanceof DOMException && err.name === "AbortError") {
           // 修复：使用 ref 读取最新流式内容，而非闭包中的 stale state
@@ -495,8 +531,7 @@ export default function ChatPage() {
           apiError("文档对话失败", err);
         }
       } finally {
-        setDocStreaming(false);
-        docAbortRef.current = null;
+        if (docAbortRef.current === controller) { setDocStreaming(false); docAbortRef.current = null; }
       }
     },
     [docSessionId, docConversationId, apiError, toastError, loadConversations],
@@ -793,6 +828,14 @@ export default function ChatPage() {
         )}
         </div>
 
+        {!inDocMode && !isGuest && <label className="flex flex-wrap items-center gap-2 px-4 pt-2 text-xs text-ink-secondary">问答范围
+          <select aria-label="问答范围" className="max-w-full rounded border border-line bg-surface px-2 py-1 text-ink" value={knowledgeScope}
+            disabled={isStreaming || loadingMessages || uploading || selectingFromLibrary} onChange={event => changeScope(event.target.value)}>
+            <option value="all">全部可见资料</option><option value="private">仅我的个人文档</option><option value="public">仅公共文档</option>
+            {scopes.map(org => <option key={org.id} value={'organization:' + org.id}>组织 · {org.name}</option>)}
+            {knowledgeScope.startsWith('organization:') && !scopes.some(o => 'organization:' + o.id === knowledgeScope) && <option value={knowledgeScope}>原组织 · 待核实访问权限</option>}
+          </select>{currentConversationId && <span>切换范围将新建对话</span>}
+        </label>}
         {/* 输入区 */}
         <ChatInput
           streaming={isStreaming}

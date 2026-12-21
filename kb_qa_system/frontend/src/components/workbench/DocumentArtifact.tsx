@@ -61,7 +61,7 @@ export function DocumentArtifact({ versions, preferredFormat }: { versions: Work
     setBusy(true); setError(''); setNotice('');
     try {
       const html = preferredFormat === 'html'
-        ? generatedHtmlDocument(artifact.content)
+        ? generatedHtmlDocument(artifact.content, store.taskRuns.find(task => task.id === artifact.taskId)?.referenceImages ?? [])
         : (await import('@/officeTasks/html')).markdownToHtml(documentExportContent(artifact), artifact.name.replace(/\.md$/i, '')).html;
       if (mounted.current && useWorkbenchStore.getState().unlocked) {
         download(new Blob([html], { type: 'text/html;charset=utf-8' }), `${artifact.name.replace(/\.md$/i, '')}-v${artifact.version}.html`);
@@ -120,7 +120,7 @@ export function DocumentArtifact({ versions, preferredFormat }: { versions: Work
         setError(''); setNotice(''); setRestorePlan({ sourceId: artifact.id, latestId: ordered[0].id, sourceVersion: artifact.version, nextVersion: ordered[0].version + 1 });
       }}><RotateCcw size={16} />恢复为新版本</button>}
     </div>
-    <p className="mt-3 text-xs leading-5 text-ink-secondary">DOCX、PPTX、XLS、XLSX 和 HTML 均在本机转换并记录校验值；表格工作簿从成果中的首张 Markdown 表格生成，仅含文本单元格。导出文件为明文，下载后请在目标应用中检查排版。</p>
+    <p className="mt-3 text-xs leading-5 text-ink-secondary">DOCX、PPTX、XLS、XLSX 和 HTML 均在本机转换并记录校验值；工作簿保留数值，带前导零的编号及公式样式文本不执行。DOCX 在文末按顺序附上本任务的图片。导出文件为明文，下载后请在目标应用中检查排版。</p>
     {artifact.finishReason && <p className="mt-3 text-sm text-ink-secondary" aria-label="文档生成状态">{finishLabel(artifact.finishReason)}{artifact.finishReason !== 'stop' ? '。导出会附带此生成状态说明。' : ''}</p>}
     {artifact.id !== ordered[0].id && artifact.content === ordered[0].content && <p className="mt-2 text-xs text-ink-secondary">此版本与最新版本内容相同，无需恢复。</p>}
     {comparing && !editing && <ArtifactComparison key={artifact.id} versions={ordered} target={artifact} />}

@@ -68,3 +68,36 @@ async def stream_account(request: AccountCompletion, completion=None) -> AsyncGe
         raise
     except Exception:
         raise PrivateModelError(502, "账号云端模型暂不可用，请稍后重试。") from None
+
+
+def account_vision_name():
+    from app.core.model_provider.config_loader import ConfigLoader
+    try:
+        return next((endpoint.model for endpoint in ConfigLoader.load().providers.get('vision', [])
+                     if endpoint.enabled and endpoint.api_key and endpoint.api_base and endpoint.model), None)
+    except Exception:
+        return None
+
+
+async def complete_account_vision(request: AccountCompletion):
+    """Explicit vision route: never silently send these images to the text endpoint."""
+    if not any(isinstance(m.content, list) and any(p['type'] == 'image_url' for p in m.content) for m in request.messages):
+        raise PrivateModelError(422, '请选择用于识别的图片。')
+
+    def invoke():
+        from app.core.model_provider import get_model_manager
+        vision = get_model_manager().get_vision_client()
+        result = vision.client.chat.completions.create(
+            model=vision.config.model, messages=[m.model_dump() for m in request.messages],
+            timeout=min(90, vision.config.timeout or 90),
+        )
+        content = result.choices[0].message.content
+        if not content or len(content.encode('utf-8')) > 2 * 1024 * 1024:
+            raise ValueError('Invalid response')
+        return {'content': content, 'model': vision.config.model}
+
+    try:
+        async with asyncio.timeout(95):
+            return await asyncio.to_thread(invoke)
+    except Exception:
+        raise PrivateModelError(502, '账号视觉模型暂不可用，请检查模型配置或切换连接。') from None

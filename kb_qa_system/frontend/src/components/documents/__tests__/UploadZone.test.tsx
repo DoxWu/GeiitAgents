@@ -17,6 +17,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 const { mockDocStore } = vi.hoisted(() => ({
   mockDocStore: {
     uploadDocument: vi.fn(),
+    loadDocuments: vi.fn(),
   },
 }));
 
@@ -38,6 +39,9 @@ vi.mock("@/store/toastStore", () => ({
   useToastStore: () => mockToastStore,
 }));
 
+vi.mock('@/api/document', () => ({confirmUpload:vi.fn()}));
+import { confirmUpload } from '@/api/document';
+import { HttpClientError } from '@/api/client';
 import { UploadZone } from "../UploadZone";
 
 /** 辅助函数：模拟文件选择（通过 fireEvent.change 触发 onChange） */
@@ -53,6 +57,7 @@ function uploadFile(input: HTMLInputElement, file: File) {
 describe("UploadZone 组件", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(confirmUpload).mockReset().mockRejectedValue(new Error('offline'));
   });
 
   it("完整模式渲染拖拽上传区和格式提示", () => {
@@ -161,6 +166,45 @@ describe("UploadZone 组件", () => {
     await waitFor(() => {
       expect(screen.getByText("已取消")).toBeInTheDocument();
     });
+  });
+
+  it('keeps a ten-file batch when the empty drop area disappears, freezes its target and retries only missing receipts', async () => {
+    let release!: () => void;
+    const first = new Promise<void>(resolve => { release = resolve; });
+    const host = document.createElement('div');
+    const files = Array.from({length:10}, (_, i) => new File([String(i)], 'same.txt'));
+    mockDocStore.uploadDocument.mockReturnValueOnce(first).mockRejectedValueOnce(new Error('lost')).mockResolvedValue({id:1});
+    const { rerender } = render(<UploadZone compact organizationId={1} dropTarget={host} />);
+    fireEvent.drop(host.firstElementChild!, {dataTransfer:{files}});
+    expect(mockDocStore.uploadDocument).toHaveBeenCalledTimes(1);
+    rerender(<UploadZone compact organizationId={2} />);
+    fireEvent.click(screen.getAllByLabelText('取消上传 same.txt')[5]);
+    release();
+    await waitFor(() => expect(mockDocStore.uploadDocument).toHaveBeenCalledTimes(9));
+    const sent = mockDocStore.uploadDocument.mock.calls.map(([params]) => params);
+    expect(new Set(sent.map(p => p.upload_id)).size).toBe(9);
+    expect(sent.every(p => p.organization_id === 1 && p.file !== files[5])).toBe(true);
+    fireEvent.click(screen.getByLabelText('重试上传 same.txt'));
+    await screen.findByText(/暂时无法确认接收状态/);
+    expect(mockDocStore.uploadDocument).toHaveBeenCalledTimes(9);
+    vi.mocked(confirmUpload).mockRejectedValueOnce(new HttpClientError(404, 'absent'));
+    fireEvent.click(screen.getByLabelText('重试上传 same.txt'));
+    await waitFor(() => expect(mockDocStore.uploadDocument).toHaveBeenCalledTimes(10));
+    expect(mockDocStore.uploadDocument.mock.calls[9][0]).toEqual(sent[1]);
+  });
+
+  it('honors Retry-After and confirms an accepted upload on manual retry without another POST', async () => {
+    const busy = new HttpClientError(429, 'busy'); busy.retryAfterMs = 15;
+    mockDocStore.uploadDocument.mockRejectedValueOnce(busy).mockRejectedValueOnce(new Error('lost response'));
+    render(<UploadZone compact />);
+    uploadFile(document.querySelector('input[type=file]')!, new File(['receipt'],'receipt.txt'));
+    expect(await screen.findByText(/队列已满/)).toBeVisible();
+    const retry = await screen.findByLabelText('重试上传 receipt.txt');
+    vi.mocked(confirmUpload).mockResolvedValueOnce({ id:10 } as Awaited<ReturnType<typeof confirmUpload>>);
+    fireEvent.click(retry);
+    expect(await screen.findByText('完成')).toBeVisible();
+    expect(mockDocStore.uploadDocument).toHaveBeenCalledTimes(2);
+    expect(mockDocStore.loadDocuments).toHaveBeenCalledOnce();
   });
 
   it("上传失败 - 显示错误 toast", async () => {

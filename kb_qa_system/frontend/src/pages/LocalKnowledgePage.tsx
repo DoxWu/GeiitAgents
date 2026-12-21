@@ -21,6 +21,12 @@ async function acquireSession(): Promise<() => void> {
   });
 }
 export default function LocalKnowledgePage() {
+  const indexPassword = useRef<string>();
+  const [locked, setLocked] = useState(false);
+  const [protectedIndex, setProtectedIndex] = useState(false);
+  const [passphrase, setPassphrase] = useState(''), [verify, setVerify] = useState('');
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [skipped, setSkipped] = useState<string[]>([]);
   const [index, setIndex] = useState<LocalIndex | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [draft, setDraft] = useState(JSON.stringify(DEFAULT_PROFILE, null, 2));
@@ -50,8 +56,12 @@ export default function LocalKnowledgePage() {
     void loadIndex().then(value => {
       if (!mounted) return;
       setIndex(value); if (value) setDraft(JSON.stringify(value.profile, null, 2)); setLoaded(true);
-    }).catch(e => { if (mounted) setError(String(e)); });
-    return () => { mounted = false; lifecycle.current++; client.current?.stop(); client.current = null; release.current?.(); release.current = null; };
+    }).catch(e => {
+      if (!mounted) return;
+      if (e?.name === 'LockedIndex') { setProtectedIndex(true); setLocked(true); }
+      else setError(String(e));
+    });
+    return () => { mounted = false; indexPassword.current = undefined; lifecycle.current++; client.current?.stop(); client.current = null; release.current?.(); release.current = null; };
   }, []);
   function stop() {
     generation.current++; client.current?.stop(); client.current = null; release.current?.(); release.current = null;
@@ -60,10 +70,45 @@ export default function LocalKnowledgePage() {
   async function save(value: LocalIndex | null, expected: string | null) {
     setCommitting(true);
     try {
-      await commitIndex(value, expected); setIndex(value); setHits([]); setSearched(false);
+      if (indexPassword.current) await commitIndex(value, expected, indexPassword.current);
+      else await commitIndex(value, expected);
+      if (!value) { indexPassword.current = undefined; setProtectedIndex(false); }
+      setIndex(value); setHits([]); setSearched(false);
       setDocumentScope(current => current === null || !value ? null : current.filter(id => value.documents.some(document => document.id === id)));
     }
     finally { setCommitting(false); }
+  }
+  function lockIndex() {
+    stop(); indexPassword.current = undefined; setLocked(true); setLoaded(false); setIndex(null);
+    setDocumentScope(null); setQuery(''); setSearchedQuestion(''); setSkipped([]); setError('');
+    setAdvanced(false); setDraft(JSON.stringify(DEFAULT_PROFILE, null, 2)); setStatus('本机索引已锁定');
+  }
+  async function protect() {
+    if (busy || backupBusy || ready || committing) return;
+    const version = generation.current;
+    setBusy(true); setError('');
+    let unlock: (() => void) | undefined;
+    try {
+      unlock = await acquireSession();
+      if (version !== generation.current) return;
+      if (locked) {
+        const saved = await loadIndex(passphrase);
+        if (!saved) throw new Error('索引已变化，请重新打开本地知识库。');
+        if (version !== generation.current) return;
+        indexPassword.current = passphrase; setIndex(saved); setDraft(JSON.stringify(saved.profile, null, 2));
+        setLocked(false); setLoaded(true); setStatus('本机索引已解锁，模型未启用。');
+      } else if (index) {
+        if (!protectedIndex && (passphrase.length < 8 || passphrase !== verify)) throw new Error('索引口令至少 8 个字符，且两次输入需一致。');
+        if (protectedIndex && !window.confirm('取消保护后，此设备的本地索引将以明文保存。继续吗？')) return;
+        const next = { ...index, revision: crypto.randomUUID() };
+        const password = protectedIndex ? undefined : passphrase;
+        await commitIndex(next, index.revision, password, protectedIndex);
+        if (version !== generation.current) return;
+        indexPassword.current = password;
+        setIndex(next); setProtectedIndex(!!password); setStatus(password ? '本机索引已加密，离开页面后需重新解锁。' : '本机索引已取消保护。');
+      }
+    } catch (e) { setError(e instanceof Error ? e.message : '索引操作失败，原数据保留。'); }
+    finally { unlock?.(); setBusy(false); setPassphrase(''); setVerify(''); }
   }
   async function enable() {
     const run = ++generation.current;
@@ -97,23 +142,37 @@ export default function LocalKnowledgePage() {
     const run = generation.current;
     setBusy(true); setError('');
     try {
-      if (files.length + (index?.documents.length ?? 0) > LIMITS.documents) throw new Error('最多 100 个文件、合计 10 MiB 文本。');
-      setStatus('读取所选文件…');
-      const added = [];
-      let totalBytes = index?.documents.reduce((s, d) => s + d.bytes, 0) ?? 0;
-      for (const file of files) {
+      let active = index, accepted = 0;
+      const skipped: string[] = [];
+      setSkipped([]);
+      let totalBytes = index?.documents.reduce((sum, d) => sum + d.bytes, 0) ?? 0;
+      let batch: LocalIndex['documents'] = [];
+      async function commitBatch() {
+        if (!batch.length || run !== generation.current) return;
+        const value = await client.current!.build([...(active?.documents ?? []), ...batch], active);
         if (run !== generation.current) return;
-        const document = await readLocalDocument(file);
-        if (run !== generation.current) return;
-        totalBytes += document.bytes;
-        if (totalBytes > LIMITS.totalBytes) throw new Error('提取文本合计超过 10 MiB，原索引保留。');
-        added.push(document);
+        await save(value, active?.revision ?? null);
+        active = value; accepted += batch.length; batch = [];
       }
+      for (const [position, file] of files.entries()) {
+        if (run !== generation.current) return;
+        setStatus('读取 ' + (position + 1) + ' / ' + files.length + ' · 已提交 ' + accepted + ' 份');
+        try {
+          const doc = await readLocalDocument(file);
+          if (run !== generation.current) return;
+          if ([...(active?.documents ?? []), ...batch].some(d => d.name === doc.name && d.text === doc.text)) throw new Error('已建立相同内容的索引');
+          if (totalBytes + doc.bytes > LIMITS.totalBytes) throw new Error('提取文本合计超过 10 MiB，请先移除部分文档');
+          if ((active?.documents.length ?? 0) + batch.length >= LIMITS.documents) throw new Error('已达到本机文档数量上限');
+          totalBytes += doc.bytes; batch.push(doc);
+        } catch (e) {
+          skipped.push(file.name + '：' + (e instanceof Error ? e.message : '无法读取'));
+          if (run === generation.current) setSkipped([...skipped]);
+        }
+        if (batch.length >= 5) await commitBatch();
+      }
+      await commitBatch();
       if (run !== generation.current) return;
-      const value = await client.current!.build([...(index?.documents ?? []), ...added], index);
-      if (run !== generation.current) return;
-      await save(value, index?.revision ?? null);
-      setStatus(`导入完成 · ${value.documents.length} 个文件 / ${value.chunks.length} 个片段`);
+      setStatus('本次导入 ' + accepted + ' 份 · 跳过 ' + skipped.length + ' 份 · 已提交的批次可直接检索');
       // Best effort only; browser storage can still be removed by the user.
       void navigator.storage?.persist?.().catch(() => false);
     } catch (e) { if (run === generation.current) setError(e instanceof Error ? e.message : '导入失败，原索引保留'); }
@@ -156,7 +215,16 @@ export default function LocalKnowledgePage() {
     <header><span className="lk-eyebrow">ON YOUR DEVICE</span><h1><BookOpen />本地知识库</h1>
       <p>把你选择的文档留在本机，按内容查找相关片段。</p></header>
     <div className="lk-notice"><ShieldCheck size={21} /><div>本地文档、向量和设置独立保存，不上传到云端知识库。
-      <small>存储位于此浏览器或客户端的数据目录，当前未加密，同一设备配置下的账号共享。清除应用数据会丢失本地库，请保留原文件。可在检索后选择生成模型；云端回答需要单独授权发送片段。</small></div></div>
+      <small>存储位于此浏览器或客户端的数据目录，{protectedIndex ? '索引已加密。' : '索引未加密，同一设备配置下的账号共享。'}清除应用数据会丢失本地库，请保留原文件。可在检索后选择生成模型；云端回答需要单独授权发送片段。</small></div></div>
+    {(locked || index) && <details className="lk-card" open={locked || undefined}><summary>本机索引保护 · {locked ? '待解锁' : protectedIndex ? '已加密' : '未加密'}</summary>
+      <p className="lk-muted">保护文档、向量与模型设置。索引口令与备份口令独立，忘记后无法解锁。操作前请关闭本机模型。</p>
+      <fieldset disabled={busy || ready || committing || backupBusy} className="lk-backup-fields">
+        {(!protectedIndex || locked) && <label>索引口令<input type="password" autoComplete="off" maxLength={256} value={passphrase} onChange={e => setPassphrase(e.target.value)} /></label>}
+        {!protectedIndex && <label>确认索引口令<input type="password" autoComplete="new-password" maxLength={256} value={verify} onChange={e => setVerify(e.target.value)} /></label>}
+        <button type="button" onClick={() => void protect()}>{locked ? '解锁本机索引' : protectedIndex ? '取消索引加密' : '加密本机索引'}</button>
+      </fieldset>
+      {protectedIndex && !locked && <button disabled={busy || committing || backupBusy} onClick={lockIndex}>关闭模型并锁定索引</button>}
+    </details>}
     <div className="lk-layout"><section className="lk-card">
       <h2>1. 启用本地模型</h2><p>默认 multilingual-e5-small · 384 维 · CPU</p>
       <p className="lk-muted">首次启用下载约 129 MiB 模型资源，请预留至少 500 MiB 存储空间。加载时还需要额外内存。再次进入仍需手动启用，可复用完整缓存。</p>
@@ -175,6 +243,8 @@ export default function LocalKnowledgePage() {
       {error && <p role="alert" className="lk-error">{error}</p>}
     </section><section className="lk-card">
       <h2>2. 添加你的文档</h2><p className="lk-muted">Markdown / TXT：UTF-8，2 MiB；PDF：10 MB；DOCX：2 MB；PPTX：5 MB。<br />最多 100 个文件、10 MiB 提取文本、2000 个片段。PDF 不支持扫描件 OCR。</p>
+      <p className="lk-muted">剩余 {LIMITS.documents - (index?.documents.length ?? 0)} 个文件 · {(10 - (index?.documents.reduce((n, d) => n + d.bytes, 0) ?? 0) / 1048576).toFixed(1)} MiB 文本 · {LIMITS.chunks - (index?.chunks.length ?? 0)} 个片段。每 5 份提交一次，中断可重新选择原文件，已完成的同名同内容文件会跳过。</p>
+      {!!skipped.length && <details open role="alert"><summary>跳过 {skipped.length} 个文件</summary>{skipped.map((message, i) => <p key={i} className="lk-muted">{message}</p>)}</details>}
       <input ref={input} type="file" accept=".md,.markdown,.txt,.pdf,.docx,.pptx" multiple hidden aria-label="选择本地文档" disabled={!ready || busy}
         onChange={e => { const files = Array.from(e.target.files ?? []); e.target.value = ''; void importFiles(files); }} />
       <button className="lk-primary" disabled={!ready || busy} onClick={() => input.current?.click()}>选择文件并建立索引</button>
@@ -202,9 +272,9 @@ export default function LocalKnowledgePage() {
         <small>字符 {hit.start + 1}–{hit.end} · 入库文本（UTF-16 位置）</small><pre>{hit.text}</pre></article>)}
       {searched && hits.length > 0 && <LocalKnowledgeAnswer key={`${index?.revision}:${searchedQuestion}`} question={searchedQuestion} sources={hits} />}
     </section>
-    <LocalKnowledgeBackup disabled={!loaded || ready || busy} onRestore={value => {
+    {!locked && <LocalKnowledgeBackup onBusy={setBackupBusy} indexPassword={() => indexPassword.current} disabled={!loaded || ready || busy} onRestore={value => {
       setIndex(value); setDraft(JSON.stringify(value.profile, null, 2)); setHits([]); setSearched(false); setDocumentScope(null);
       setError(''); setStatus('本地库已恢复，模型尚未启用');
-    }} />
+    }} />}
   </main>;
 }

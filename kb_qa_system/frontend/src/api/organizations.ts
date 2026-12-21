@@ -1,3 +1,4 @@
+import { pageQuery, type LibraryPage } from './library';
 import { apiClient } from '@/api/client';
 import { workflowHasLocalMcp } from '@/agents/capabilities';
 
@@ -13,6 +14,7 @@ export interface OrganizationSummary {
 
 export interface OrganizationMembershipSummary {
   organization: OrganizationSummary;
+  canLeave?: boolean;
   role: 'member' | 'org_admin';
   status: 'active' | 'pending';
   pendingAction: 'join' | 'leave' | null;
@@ -99,17 +101,26 @@ export function setOrganizationRole(id: number, userId: number, role: 'member' |
   return apiClient.request(`/organizations/${id}/members/${userId}/role`, { ...requestOptions, method: 'PUT', body: JSON.stringify({ role }), headers: { 'Content-Type': 'application/json' } });
 }
 
-export function listOrganizationWorkflows(id: number): Promise<OrganizationWorkflowTemplate[]> {
-  return apiClient.get(`/organizations/${id}/workflows`, requestOptions);
+export function listOrganizationWorkflows(id: number, page?: LibraryPage): Promise<OrganizationWorkflowTemplate[]> {
+  return apiClient.get(`/organizations/${id}/workflows` + (page ? pageQuery(page) : ''), requestOptions);
+}
+
+function checkSharedWorkflow(definition: unknown) {
+  if (workflowHasLocalMcp((definition as { workflow?: object })?.workflow ?? definition as object)) throw new Error('请移除工作流中的本机 MCP 节点或替换为已审批的共享能力。');
+  const serialized = JSON.stringify(definition, (key, value) => {
+    if (/^local(?:Env|Args|Package|ConnectionId|EntryPoint|InputMode|SchemaHash)$/i.test(key) && value !== undefined || key === 'transport' && value === 'stdio') throw new Error('共享模板中不能包含本机 MCP 参数。');
+    return value;
+  });
+  if (new TextEncoder().encode(serialized).length > 512 * 1024) throw new Error('组织模板超过 512 KiB，请缩短指令或拆分流程。');
 }
 
 export function publishOrganizationWorkflow(id: number, name: string, definition: unknown): Promise<OrganizationWorkflowTemplate> {
-  if (workflowHasLocalMcp(definition as Parameters<typeof workflowHasLocalMcp>[0])) throw new Error('含本机 MCP 的工作流只能保存在个人私有仓库。');
+  checkSharedWorkflow(definition);
   return apiClient.post(`/organizations/${id}/workflows`, { name, definition }, requestOptions);
 }
 
 export function updateOrganizationWorkflow(id: number, workflowId: string, name: string, definition: unknown): Promise<OrganizationWorkflowTemplate> {
-  if (workflowHasLocalMcp(definition as Parameters<typeof workflowHasLocalMcp>[0])) throw new Error('含本机 MCP 的工作流只能保存在个人私有仓库。');
+  checkSharedWorkflow(definition);
   return apiClient.request(`/organizations/${id}/workflows/${workflowId}`, { ...requestOptions, method: 'PUT', body: JSON.stringify({ name, definition }), headers: { 'Content-Type': 'application/json' } });
 }
 

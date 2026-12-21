@@ -1,4 +1,7 @@
-import { AlignmentType, BorderStyle, Document, Footer, HeadingLevel, Header, LevelFormat, PageNumber, Packer, Paragraph, Table, TableCell, TableLayoutType, TableOfContents, TableRow, TextRun, WidthType, type IRunOptions } from 'docx';
+import type { WorkImage } from '@/types/workbench';
+import { decodeBase64 } from '../services/binaryBase64';
+import { validateGeneratedWorkImage } from '../services/workbenchImages';
+import { AlignmentType, ImageRun, BorderStyle, Document, Footer, HeadingLevel, Header, LevelFormat, PageNumber, Packer, Paragraph, Table, TableCell, TableLayoutType, TableOfContents, TableRow, TextRun, WidthType, type IRunOptions } from 'docx';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
@@ -10,7 +13,7 @@ export const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordproc
 export interface DocxResult { bytes: ArrayBuffer; warnings: string[]; converterVersion: string }
 
 // Runs only in the on-demand export Worker. No network, HTML, external relationships or image fetching.
-export async function markdownToDocx(content: string, title: string, style: DocxStyle = 'standard', format: DocxFormatOptions = {}): Promise<DocxResult> {
+export async function markdownToDocx(content: string, title: string, style: DocxStyle = 'standard', format: DocxFormatOptions = {}, images: WorkImage[] = []): Promise<DocxResult> {
   if (!isDocxStyle(style)) throw new Error('请选择受支持的 DOCX 样式。');
   const options = validateDocxFormat(format);
   const theme = style === 'business' ? { accent: '1F4E79', paper: { width: 11906, height: 16838, margin: { top: 1417, right: 1276, bottom: 1417, left: 1276 } } }
@@ -103,6 +106,25 @@ export async function markdownToDocx(content: string, title: string, style: Docx
     new TableOfContents('TOC', { hyperlink: true, headingStyleRange: '1-3' }),
     new Paragraph({ pageBreakBefore: true, children: [] }),
   );
+  for (const [index, image] of images.entries()) {
+    validateGeneratedWorkImage(image);
+    let data: Uint8Array = decodeBase64(image.dataUrl.split(',')[1]);
+    const bitmap = await createImageBitmap(new Blob([data.slice().buffer], { type: image.mimeType }));
+    try {
+      const scale = Math.min(1, contentWidth / 15 / bitmap.width, 660 / bitmap.height);
+      if (image.mimeType === 'image/webp') {
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('WebP 转换失败，请使用 PNG 或 JPEG。');
+        ctx.drawImage(bitmap, 0, 0);
+        data = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer());
+      }
+      children.push(new Paragraph({ alignment: AlignmentType.CENTER, keepNext: true, children: [new ImageRun({
+        type: image.mimeType === 'image/jpeg' ? 'jpg' : 'png', data,
+        transformation: { width: Math.max(1, Math.round(bitmap.width * scale)), height: Math.max(1, Math.round(bitmap.height * scale)) },
+      })] }), new Paragraph({ alignment: AlignmentType.CENTER, children: [text('图 ' + (index + 1) + ' · ' + image.name)] }));
+    } finally { bitmap.close(); }
+  }
   const headings = ['heading1', 'heading2', 'heading3', 'heading4', 'heading5', 'heading6'];
   const font = options.fontFamily ?? 'Calibri';
   const styles = Object.fromEntries(headings.map((key, i) => [key, { run: { color: theme.accent, bold: true, size: [32, 28, 26, 24, 23, 22][i] }, paragraph: { spacing: { before: 240, after: 120 } } }]));

@@ -122,6 +122,8 @@ class Settings(BaseSettings):
 
     # Redis-backed in-flight provider/chat limits are shared by API replicas.
     REQUEST_CONCURRENCY_LEASE_SECONDS: int = 90
+    REQUEST_QUEUE_WAIT_SECONDS: float = 8.0
+    REQUEST_BORROW_IDLE_SLOTS: bool = True
     CHAT_MAX_CONCURRENT_PER_USER: int = 2
     CHAT_MAX_CONCURRENT_GLOBAL: int = 8
     MODEL_MAX_CONCURRENT_PER_USER: int = 2

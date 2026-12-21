@@ -246,3 +246,13 @@ it('imports a validated portable definition as an unsaved draft and exports only
   createObjectUrl.mockRestore(); click.mockRestore();
   view.unmount();
 });
+
+it('opens an older run directly from the common run center', async () => {
+  const timestamp = new Date().toISOString();
+  const runs = Array.from({length:12}, (_, i) => ({ id:'run-'+i, type:'workflow.run' as const, title:'report '+i, profileId:'',
+    instruction:'', status:'succeeded' as const, createdAt:timestamp, updatedAt:timestamp, toolRunIds:[], artifactIds:[] }));
+  store.setState({taskRuns:runs});
+  render(<Workflows focus={{ id:'run-11' }} />);
+  expect(await screen.findByLabelText('选择工作流运行')).toHaveValue('run-11');
+  expect(store.getState().startWorkflow).not.toHaveBeenCalled();
+});

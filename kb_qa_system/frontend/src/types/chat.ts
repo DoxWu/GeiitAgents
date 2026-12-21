@@ -28,6 +28,7 @@ export interface SourceItem {
 
 /** 提问请求（对齐后端 QuestionRequest Schema） */
 export interface QuestionRequest {
+  knowledge_scope?: string;
   rerank_mode?: import('@/services/rerankPreference').RerankMode;
   /** 问题内容（1-2000 字符） */
   question: string;
@@ -88,6 +89,7 @@ export interface ChatMessage {
 
 /** 对话响应（对齐后端 ConversationResponse Schema） */
 export interface Conversation {
+  knowledge_scope?: string;
   /** 对话ID */
   id: number;
   /** 对话标题 */

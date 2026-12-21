@@ -1,10 +1,12 @@
+import { StudioLibrary } from './StudioLibrary';
+import { useProject } from './ProjectPicker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, ImagePlus, Loader2, Play, RotateCcw, Trash2 } from 'lucide-react';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
 import { useAuthStore } from '@/store/authStore';
 import { readWorkImages } from '@/services/workbenchImages';
 import type { WorkImage } from '@/types/workbench';
-import { htmlFromArtifact } from './webDesignerOutput';
+import { generatedHtmlDocument } from '@/officeTasks/html';
 import { WebPagePreview } from './WebPagePreview';
 import { ImageGenerator } from './ImageGenerator';
 import { WebDesignCanvas } from './WebDesignCanvas';
@@ -72,6 +74,8 @@ export function WebDesigner() {
   const [images, setImages] = useState<WorkImage[]>([]);
   const [profileId, setProfileId] = useState('');
   const [consent, setConsent] = useState(false);
+  const [view, setView] = useState<'canvas' | 'result' | 'code'>('canvas');
+  const [textOnly, setTextOnly] = useState(false);
   const [busy, setBusy] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState('');
   const [error, setError] = useState('');
@@ -81,17 +85,34 @@ export function WebDesigner() {
   const artifact = task?.artifactIds.map(id => store.artifacts.find(item => item.id === id)).find(item => item?.kind === 'markdown');
   const cloud = profileId === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(store.profiles.find(item => item.id === profileId)?.mode || '');
   const imageSupport = store.profiles.find(item => item.id === profileId)?.capabilities?.vision?.state;
-  const generatedHtml = useMemo(() => artifact ? htmlFromArtifact(artifact.content, task?.referenceImages ?? images) : null, [artifact, images, task?.referenceImages]);
+  const generatedHtml = useMemo(() => {
+    if (!artifact) return null;
+    try { return generatedHtmlDocument(artifact.content, task?.referenceImages ?? []); } catch { return null; }
+  }, [artifact, task?.referenceImages]);
   const palette = { '--web-primary': colors.primary, '--web-secondary': colors.secondary, '--web-background': colors.background, '--web-text': colors.text, '--web-surface': colors.surface, '--web-button': colors.button } as React.CSSProperties;
   const selectedComponent = components.find(item => item.id === selectedComponentId) ?? components[0];
-  useEffect(() => { setConsent(false); }, [profileId, userId, store.accountModel]);
+  useEffect(() => { setConsent(false); }, [profileId, userId, store.accountModel, images, textOnly, components, brief, colors, sampleText, layout, selectedEffects, pageName]);
 
+  const project = useProject('web', pageName, { pageName, brief, sampleText, layout, colors, components, selectedEffects, selectedComponentId, textOnly }, images, (draft, originals) => {
+    if (![draft.pageName, draft.brief, draft.sampleText].every(x => typeof x === 'string') || !draft.colors || !Array.isArray(draft.selectedEffects)) throw new Error();
+    setPageName(draft.pageName); setBrief(draft.brief); setSampleText(draft.sampleText); setLayout(draft.layout);
+    setColors(draft.colors); setComponents(normalizeWebComponents(draft.components)); setSelectedComponentId(draft.selectedComponentId);
+    setSelectedEffects(draft.selectedEffects); setImages(originals); setTextOnly(!!draft.textOnly); setConsent(false); setView('canvas');
+  }, () => {
+    setLayout('custom'); setColors(initialColors); setComponents(structuredClone(defaultWebComponents)); setSelectedComponentId(defaultWebComponents[1].id);
+    setSelectedEffects(['reveal','sticky']); setImages([]); setPageName('新网页'); setBrief(''); setSampleText(''); setView('canvas'); setConsent(false);
+  });
   function updateComponent(id: string, changes: Partial<WebDesignComponent>) {
     setComponents(current => current.map(item => item.id === id ? { ...item, ...changes } : item));
   }
 
   async function selectImages(files: FileList | null) {
-    try { setImages(files ? await readWorkImages(files) : []); setError(''); }
+    try {
+      if (!files?.length) return;
+      const next = [...images, ...await readWorkImages(Array.from(files), true)];
+      if (next.length > 50 || next.reduce((n, item) => n + item.bytes, 0) > 128 * 1024 * 1024) throw new Error('网页最多 50 张原图，合计 128 MiB。');
+      setImages(next); setError('');
+    }
     catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法读取。'); }
   }
   function toggleEffect(id: EffectId) {
@@ -99,6 +120,7 @@ export function WebDesigner() {
   }
   function reuseDesign() {
     if (!task?.sourceContent) return;
+    project.fresh();
     try {
       const design = JSON.parse(task.sourceContent) as { layout?: string; colors?: Partial<WebDesignColors>; components?: unknown; effects?: EffectId[]; brief?: string; sampleText?: string };
       if (layouts.some(item => item.id === design.layout)) setLayout(design.layout as typeof layout);
@@ -109,7 +131,7 @@ export function WebDesigner() {
       if (design.effects) setSelectedEffects(design.effects);
       if (design.brief) setBrief(design.brief);
       if (design.sampleText) setSampleText(design.sampleText);
-      setImages(task.referenceImages ?? []); setPageName(task.title.replace(/^网页设计：/, ''));
+      setView('canvas'); setImages(task.referenceImages ?? []); setPageName(task.title.replace(/^网页设计：/, ''));
       if (store.profiles.some(item => item.id === task.profileId) || task.profileId === ACCOUNT_MODEL_ID) setProfileId(task.profileId);
       setConsent(false); setNotice('已载入设计设置和本机加密保存的图片。');
     } catch { setError('无法读取已保存的设计设置。'); }
@@ -135,12 +157,12 @@ export function WebDesigner() {
     ].join('\n');
     const spec = JSON.stringify(design, null, 2);
     const prior = new Set(store.taskRuns.map(item => item.id));
-    const pending = store.startDocumentTask(profileId, { title: `网页设计：${pageName.trim() || '新网页'}`, instruction, outputFormat: 'html', sourceName: 'web-design-spec.json', sourceContent: spec, referenceImages: images }, consent);
+    const pending = store.startDocumentTask(profileId, { title: `网页设计：${pageName.trim() || '新网页'}`, instruction, outputFormat: 'html', sourceName: 'web-design-spec.json', sourceContent: spec, referenceImages: images, textOnly }, consent);
     queueMicrotask(() => {
       const created = useWorkbenchStore.getState().taskRuns.find(item => !prior.has(item.id));
       if (created) setSelectedTaskId(created.id);
     });
-    try { const id = await pending; setSelectedTaskId(id); setNotice('网页代码已生成并保存到本机加密任务记录。'); }
+    try { const id = await pending; setSelectedTaskId(id); setView('result'); setNotice('网页代码已保存到本机任务记录。'); }
     catch (reason) { setError(reason instanceof Error ? reason.message : '网页生成失败。'); }
     finally { setBusy(false); }
   }
@@ -150,6 +172,7 @@ export function WebDesigner() {
       <form className="grid content-start gap-5" onSubmit={generate}>
         <div className="flex items-center gap-1"><h1 className="text-xl font-semibold">AI 网页设计</h1><Hint label="网页设计">调整版式、色彩、滚动效果和素材，生成可下载的独立网页。组件可在预览画布移动和缩放，文本说明会随设计一起交给模型。</Hint></div>
         {error && <p role="alert" className="text-sm text-danger">{error}</p>}{notice && <p role="status" className="text-sm text-ink-secondary">{notice}</p>}
+        {project.picker}
         {!!tasks.length && <div className="flex gap-2"><label className="work-label min-w-0 flex-1">已生成网页<select aria-label="已生成网页" className="work-input" value={task?.id ?? ''} onChange={event => setSelectedTaskId(event.target.value)}>{tasks.map(item => <option key={item.id} value={item.id}>{item.title} · {item.status === 'succeeded' ? '已完成' : item.status}</option>)}</select></label><button type="button" className="work-command self-end" onClick={reuseDesign}><RotateCcw size={15} />复用设计</button></div>}
         <label className="work-label">网页名称<input className="work-input" value={pageName} maxLength={80} onChange={event => setPageName(event.target.value)} /></label>
         <label className="work-label">网页需求<textarea className="work-input min-h-24 resize-y" required maxLength={4000} value={brief} onChange={event => setBrief(event.target.value)} placeholder="例如：为一家植物工作室设计简洁的品牌首页，介绍服务并提供预约入口。" /></label>
@@ -171,10 +194,11 @@ export function WebDesigner() {
         <fieldset className="grid gap-3"><legend className="text-sm font-medium">页面配色</legend><div className="grid grid-cols-2 gap-3">{([['primary', '主色'], ['secondary', '副色'], ['background', '页面底色'], ['text', '文字'], ['surface', '内容底色'], ['button', '按钮']] as const).map(([key, label]) => <label key={key} className="flex items-center gap-2 text-sm"><input aria-label={label} type="color" value={colors[key]} onChange={event => setColors(current => ({ ...current, [key]: event.target.value }))} className="h-9 w-11 cursor-pointer border-0 bg-transparent p-0" /><span>{label}</span><code className="ml-auto text-xs text-ink-secondary">{colors[key]}</code></label>)}</div></fieldset>
         <fieldset className="grid gap-2"><legend className="text-sm font-medium">滚动效果</legend><div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{effects.map(item => <label key={item.id} className="flex items-center gap-2 border border-line px-2 py-2 text-sm"><input type="checkbox" checked={selectedEffects.includes(item.id)} onChange={() => toggleEffect(item.id)} />{item.label}</label>)}</div><label className="work-label mt-1">动画示例<select aria-label="动画示例" className="work-input" value={demoEffect} onChange={event => setDemoEffect(event.target.value as EffectId)}>{effects.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label><Demo effect={demoEffect} /></fieldset>
         <label className="work-label">示例文字<textarea className="work-input min-h-24 resize-y" maxLength={10000} value={sampleText} onChange={event => setSampleText(event.target.value)} /></label>
-        <ImageGenerator contextKey={task?.id ?? 'new-web-design'} disabled={busy} onImage={image => { try { const next = [...images, image]; if (next.length > 3 || next.reduce((sum, item) => sum + item.bytes, 0) > 4 * 1024 * 1024) throw new Error('网页最多附加 3 张图片，总量不能超过 4 MiB。'); setImages(next); } catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法使用。'); } }} />
+        <ImageGenerator contextKey={task?.id ?? 'new-web-design'} disabled={busy} onImage={image => { try { const next = [...images, image]; if (next.length > 50 || next.reduce((sum, item) => sum + item.bytes, 0) > 128 * 1024 * 1024) throw new Error('网页最多 50 张原图，合计 128 MiB。'); setImages(next); } catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法使用。'); } }} />
+        <StudioLibrary disabled={busy} onImage={image => { try { const next = [...images, image]; if (next.length > 50 || next.reduce((sum, item) => sum + item.bytes, 0) > 128 * 1024 * 1024) throw new Error('网页最多 50 张原图，合计 128 MiB。'); setImages(next); } catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法使用。'); } }} />
         <section className="grid gap-2" aria-label="网页图片素材"><div className="flex items-center justify-between"><span className="text-sm font-medium">图片素材</span><button type="button" className="work-command" disabled={busy} onClick={() => fileInput.current?.click()}><ImagePlus size={16} />添加图片</button><input ref={fileInput} hidden type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="选择网页图片" onChange={event => { void selectImages(event.currentTarget.files); event.currentTarget.value = ''; }} /></div>
-          {images.length > 0 && <div className="flex flex-wrap gap-2">{images.map(image => <figure key={image.name} className="relative w-24 border border-line p-1"><img className="h-16 w-full object-cover" src={image.dataUrl} alt={image.name} /><figcaption className="truncate text-xs" title={image.name}>{image.name}</figcaption><button type="button" className="work-icon absolute right-1 top-1 bg-surface" title={`移除 ${image.name}`} aria-label={`移除 ${image.name}`} onClick={() => setImages(current => current.filter(item => item !== image))}><Trash2 size={14} /></button></figure>)}</div>}
-          <p className="text-xs text-ink-secondary">最多 3 张 PNG/JPEG/WebP，每张不超过 1.5 MiB；附件仅存本机加密库，生成时随本次模型请求发送。</p>
+          {images.length > 0 && <div className="flex flex-wrap gap-2">{images.map((image, index) => <figure key={index} className="relative w-24 border border-line p-1"><img className="h-16 w-full object-cover" src={image.dataUrl} alt={image.name} /><figcaption className="truncate text-xs" title={image.name}>{image.name}</figcaption><button type="button" className="work-icon absolute right-1 top-1 bg-surface" title={`移除 ${image.name}`} aria-label={`移除 ${image.name}`} onClick={() => { setImages(current => current.filter((_, i) => i !== index)); setComponents(current => current.map(c => c.imageIndex === undefined || c.imageIndex < index ? c : { ...c, imageIndex: c.imageIndex === index ? undefined : c.imageIndex - 1 })); }}><Trash2 size={14} /></button></figure>)}</div>}
+          <p className="text-xs text-ink-secondary">原图保留在本机用于离线网页；模型最多接收前 3 张的视觉副本。</p><label className="text-sm"><input type="checkbox" checked={textOnly} onChange={e => setTextOnly(e.target.checked)} /> 只发送文字和素材清单</label>
           {images.length > 0 && imageSupport !== 'supported' && <p className="text-xs text-ink-secondary">当前连接的视觉能力尚未验证或不支持，模型可能无法理解图片内容；可在模型连接页运行视觉测试。</p>}
         </section>
         <label className="work-label">网页生成模型<select aria-label="网页生成模型" className="work-input" required value={profileId} onChange={event => { setProfileId(event.target.value); setConsent(false); }}><option value="">请选择模型</option>{store.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.model}</option>)}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>
@@ -183,11 +207,12 @@ export function WebDesigner() {
         <button type="submit" className="work-command justify-self-start bg-brand text-white" disabled={busy || !profileId || !brief.trim() || cloud && !consent}><Play size={16} />{busy ? <><Loader2 size={15} className="animate-spin" />正在生成</> : '生成网页代码'}</button>
       </form>
       <section className="grid min-w-0 content-start gap-3" aria-label="网页预览与代码">
-        <div className="flex items-center gap-2 border-b border-line pb-2"><h2 className="min-w-0 flex-1 text-sm font-semibold">{generatedHtml ? '生成结果预览' : '设计预览'}</h2>{generatedHtml && <button type="button" className="work-command" onClick={() => downloadHtml(generatedHtml, `${pageName.replace(/[<>:"/\\|?*]/g, '_') || 'web-page'}.html`)}><Download size={15} />下载 HTML</button>}</div>
-        {generatedHtml ? <WebPagePreview key={task?.id} html={generatedHtml} /> :
+        <div className="flex items-center gap-2 border-b border-line pb-2"><h2 className="min-w-0 flex-1 text-sm font-semibold">{view === 'canvas' ? '设计画布' : view === 'code' ? '代码' : '生成结果预览'}</h2>{generatedHtml && <button type="button" className="work-command" onClick={() => downloadHtml(generatedHtml, `${pageName.replace(/[<>:"/\\|?*]/g, '_') || 'web-page'}.html`)}><Download size={15} />下载 HTML</button>}</div>
+        {artifact && <div className="flex flex-wrap gap-1">{(['canvas','result','code'] as const).map((mode, index) => <button type="button" key={mode} className="work-command aria-pressed:bg-brand-light" aria-pressed={view === mode} onClick={() => setView(mode)}>{['画布','预览','代码'][index]}</button>)}</div>}
+        {view === 'code' && artifact ? <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words">{artifact.content}</pre> : view === 'result' && generatedHtml ? <WebPagePreview key={task?.id} html={generatedHtml} /> :
           <div className="grid gap-2"><div className="flex items-center justify-between gap-2"><span className="text-xs text-ink-secondary">{components.length} / 16 个组件</span><span className="text-xs text-ink-secondary">{layouts.find(option => option.id === layout)?.label}</span></div><div style={{ ...palette, backgroundColor: colors.background, color: colors.text }}><WebDesignCanvas components={components} images={images} selectedId={selectedComponentId} onSelect={setSelectedComponentId} onChange={setComponents} /></div></div>}
         {task?.error && <p role="alert" className="text-sm text-danger">{task.error}</p>}
-        {artifact && !generatedHtml && <div className="border border-line p-3 text-sm"><p>模型已生成内容，但没有找到 HTML 代码块。</p><pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words text-xs">{artifact.content}</pre></div>}
+        {artifact && !generatedHtml && <div className="border border-line p-3 text-sm"><p>网页结构或素材引用无效，请在文档记录中修复。</p><pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words text-xs">{artifact.content}</pre></div>}
       </section>
     </div>
   </div>;

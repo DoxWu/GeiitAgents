@@ -5,11 +5,11 @@ import type { ModelMessageContent, ModelProfile } from "@/types/workbench";
 import { finishReason, readModelResponse, type FinishReason } from './modelStream';
 import { MAX_GENERATED_IMAGE_BYTES } from './workbenchImages';
 import { GENERATED_IMAGE_TOO_LARGE, MAX_IMAGE_RESPONSE_BYTES } from './workbenchCapacity';
-import { generatedImageFromBase64, generatedImageFromDataUrl } from './generatedImages';
+import { generatedImageFromBase64, generatedImageFromDataUrl, receivedBatch, imageBatch } from './generatedImages';
 import { encodeBase64 } from './binaryBase64';
 import type { GeneratedWorkImage, WorkImage } from '@/types/workbench';
 import { imageSizeValue, validateImagePrompt, imageOutputFields, requireImageOutputModel, type ImageOutputOptions, type ImageSize } from './imageGeneration';
-import { imageReferenceData, imageRequest, imageResult, imageRequestError, IMAGE_REQUEST_ERRORS } from './imageRequest';
+import { imageReferenceData, imageRequest, imageResults, imageRequestError, IMAGE_REQUEST_ERRORS } from './imageRequest';
 
 export const isDesktop = () => "__TAURI_INTERNALS__" in window;
 
@@ -71,7 +71,7 @@ async function readBoundedBody(response: Response, limit: number, signal: AbortS
 }
 
 function providerImageUrl(value: string, baseUrl: string): string {
-  if (value.length > 2048) throw new Error('图片服务返回的图片地址无效。');
+  if (value.length > 16384) throw new Error('图片服务返回的图片地址无效。');
   let url: URL;
   try { url = new URL(value, `${baseUrl}/`); } catch { throw new Error('图片服务返回的图片地址无效。'); }
   let base: URL;
@@ -204,7 +204,7 @@ export async function generateWorkImage(profile: ModelProfile, apiKey: string, p
     const result = await apiClient.post<{ data_url: string }>('/private-models/images/generate', { base_url: baseUrl, model, prompt, size, ...fields, ...(referenceImages.length ? { reference_images: referenceImages } : {}) }, {
       signal, headers: { 'X-Model-Api-Key': apiKey }, cache: 'no-store', redirect: 'error',
     });
-    return generatedImageFromDataUrl(result.data_url, 'generated-image');
+    return receivedBatch(result, 'generated-image');
   }
   if (isDesktop()) {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -212,10 +212,19 @@ export async function generateWorkImage(profile: ModelProfile, apiKey: string, p
     signal.addEventListener('abort', abort, { once: true });
     try {
       if (signal.aborted) throw new Error();
-      const encoded = await invoke<string>('generate_local_image', { requestId, baseUrl, apiKey, model, prompt, size, referenceImages, ...(output ? { output } : {}), direct: profile.mode === 'direct' });
+      const result = await invoke<string | string[]>('generate_local_image', { requestId, baseUrl, apiKey, model, prompt, size, referenceImages, ...(output ? { output } : {}), direct: profile.mode === 'direct' });
       if (signal.aborted) throw new Error();
-      if (typeof encoded !== 'string' || encoded.length > Math.ceil(MAX_GENERATED_IMAGE_BYTES / 3) * 4) throw new Error('IMAGE_RESULT_TOO_LARGE');
-      return generatedImageFromBase64(encoded, 'generated-image');
+      const values = Array.isArray(result) ? result.slice(0, 8) : [result];
+      const received: GeneratedWorkImage[] = [];
+      let lastError: unknown;
+      for (const encoded of values) {
+        try {
+          if (typeof encoded !== 'string' || encoded.length > Math.ceil(MAX_GENERATED_IMAGE_BYTES / 3) * 4) throw new Error('IMAGE_RESULT_TOO_LARGE');
+          received.push(generatedImageFromBase64(encoded, 'generated-image'));
+        } catch (e) { lastError = e; }
+      }
+      if (!received.length && lastError) throw lastError;
+      return imageBatch(received);
     } catch (error) {
       if (signal.aborted) throw new DOMException('已取消', 'AbortError');
       // Tauri rejects before sending the request when a command lacks ACL
@@ -240,8 +249,18 @@ export async function generateWorkImage(profile: ModelProfile, apiKey: string, p
     const data = response.body ? await readBoundedBody(response, MAX_IMAGE_RESPONSE_BYTES, signal, IMAGE_REQUEST_ERRORS.IMAGE_RESPONSE_TOO_LARGE) : new Uint8Array();
     if (!response.ok) throw imageRequestError(response.status, data, referenceImages.length > 0);
     const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
-    const dataUrl = await providerImageDataUrl(imageResult(payload), baseUrl, signal);
-    return generatedImageFromDataUrl(dataUrl, 'generated-image');
+    const received: GeneratedWorkImage[] = [];
+    let total = 0, lastError: unknown;
+    for (const item of imageResults(payload)) {
+      try {
+        const dataUrl = await providerImageDataUrl(item, baseUrl, signal);
+        const image = generatedImageFromDataUrl(dataUrl, 'generated-image');
+        if (total + dataUrl.length > MAX_IMAGE_RESPONSE_BYTES) break;
+        received.push(image); total += dataUrl.length;
+      } catch (e) { if (signal.aborted) throw e; lastError = e; }
+    }
+    if (!received.length && lastError) throw lastError;
+    return imageBatch(received);
   } catch (error) {
     if (signal.aborted) throw new DOMException('已取消', 'AbortError');
     if (error instanceof Error && [...Object.values(IMAGE_REQUEST_ERRORS), '生成图片下载失败。', '图片服务返回的图片地址无效。', '图片服务返回了不安全的图片地址。',
@@ -251,9 +270,13 @@ export async function generateWorkImage(profile: ModelProfile, apiKey: string, p
   }
 }
 
-export async function getAccountModel(signal: AbortSignal): Promise<{ model: string } | null> {
-  const result = await apiClient.get<{ available: boolean; model?: string }>("/private-models/account", { signal, cache: "no-store", redirect: "error" });
-  return result.available && result.model ? { model: result.model } : null;
+export async function getAccountModel(signal: AbortSignal): Promise<{ model: string; visionModel?: string } | null> {
+  const result = await apiClient.get<{ available: boolean; model?: string; vision_model?: string }>("/private-models/account", { signal, cache: "no-store", redirect: "error" });
+  return result.available && result.model ? { model: result.model, ...(result.vision_model ? { visionModel: result.vision_model } : {}) } : null;
+}
+
+export function completeAccountVision(messages: { role: string; content: ModelMessageContent }[], signal: AbortSignal) {
+  return apiClient.post<{ content: string; model: string }>('/private-models/account/vision', { messages }, { signal, cache: 'no-store', redirect: 'error' });
 }
 
 export async function completeAccountModel(

@@ -468,15 +468,45 @@ async def select_document_from_library(
 # 流式提问（SSE）
 # ============================================
 
+def _check_session_source(db: Session, user: User, session: dict) -> None:
+    denied = HTTPException(
+        status_code=404,
+        detail={"error": {"code": "SESSION_NOT_FOUND", "message": "文档会话已失效，请重新选择有权限的文档。"}},
+    )
+    if session.get("user_id") != user.id:
+        raise denied
+    if session.get("source") != "library" and "source_document_id" not in session:
+        return  # Temporary upload, scoped to the owning account.
+    source_id = session.get("source_document_id")
+    if type(source_id) is not int or not db.query(Document.id).filter(
+        Document.id == source_id, Document.is_deleted.is_(False), Document.status == "completed"
+    ).first():
+        raise denied
+    if not permission_service.can_access_document(db, user.id, source_id, user.is_superuser):
+        raise denied
+
+
+def _document_conversation(db: Session, user: User, conversation_id: int | None) -> Conversation | None:
+    if conversation_id is None:
+        return None
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id, Conversation.user_id == user.id,
+        Conversation.is_active.is_(True), Conversation.knowledge_scope == 'all',
+    ).first()
+    if not conversation:
+        raise HTTPException(404, detail={'error': {'code': 'CONVERSATION_NOT_FOUND', 'message': '请在独立对话中重新选择文档。'}})
+    return conversation
+
+
 @router.post(
     "/ask/stream",
     summary="文档对话提问（流式输出）",
     # 限流：每分钟最多 RATE_LIMIT_ASK_PER_MINUTE 次
     dependencies=[
         Depends(rate_limit("ask", per_minute=settings.RATE_LIMIT_ASK_PER_MINUTE)),
-        Depends(concurrency_limit("chat", per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
+        Depends(concurrency_limit("chat", queue=True, per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
                                    global_limit=settings.CHAT_MAX_CONCURRENT_GLOBAL), scope="request"),
-        Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+        Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                    global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
     ],
 )
@@ -538,6 +568,18 @@ def ask_document_stream(
             },
         )
 
+    # The cache is a snapshot, not a grant. Membership and document state can
+    # change while the chat is still open.
+    try:
+        _check_session_source(db, current_user, session_data)
+    except HTTPException:
+        if session_data.get("user_id") == current_user.id:
+            RedisManager.delete(session_key)
+            RedisManager.delete(f"{session_key}:history")
+            if request_data.conversation_id:
+                RedisManager.delete(f"{session_key}:history:{request_data.conversation_id}")
+        raise
+    conversation = _document_conversation(db, current_user, request_data.conversation_id)
     document_text = session_data.get("text", "")
     if not document_text:
         raise HTTPException(
@@ -561,18 +603,18 @@ def ask_document_stream(
 
     # 3. 获取对话历史
     # 作用：从 Redis 读取历史问答，支持多轮追问
-    history_key = f"doc_chat:{request_data.session_id}:history"
-    history_raw = RedisManager.get(history_key)
+    history_key = f"{session_key}:history:{request_data.conversation_id}"
+    history_raw = RedisManager.get(history_key) if conversation else None
     history = history_raw if isinstance(history_raw, list) else []
 
     # 修复上下文丢失：Redis 历史为空时，从数据库 Message 表加载历史作为 fallback
     # 作用：Redis TTL 过期（1 小时）或 session_id 切换导致历史丢失时，
     #       从数据库恢复历史，避免 LLM 看不到之前的对话导致上下文丢失
     # 触发条件：Redis 历史为空 + 前端传入了 conversation_id（说明是已有对话的延续）
-    if not history and request_data.conversation_id:
+    if not history and conversation:
         try:
             db_messages = db.query(Message).filter(
-                Message.conversation_id == request_data.conversation_id,
+                Message.conversation_id == conversation.id,
             ).order_by(Message.created_at.asc()).all()
             for msg in db_messages:
                 history.append({"role": msg.role, "content": msg.content})
@@ -607,15 +649,6 @@ def ask_document_stream(
     # 5. 创建或获取 Conversation + 保存用户问题到数据库
     # 修复问题1：将文档对话持久化到数据库 conversation/message 表，在侧边栏对话历史中显示
     file_name = session_data.get("file_name", "文档对话")
-    conversation = None
-    if request_data.conversation_id:
-        # 尝试获取已有对话（校验归属和活跃状态）
-        conversation = db.query(Conversation).filter(
-            Conversation.id == request_data.conversation_id,
-            Conversation.user_id == current_user.id,
-            Conversation.is_active == True,
-        ).first()
-
     if not conversation:
         # 首次提问，自动创建对话
         conversation = Conversation(
@@ -640,6 +673,7 @@ def ask_document_stream(
     question_text = request_data.question
     session_id_val = request_data.session_id
     conv_id = conversation.id
+    history_key = f"{session_key}:history:{conv_id}"
 
     async def event_stream():
         """

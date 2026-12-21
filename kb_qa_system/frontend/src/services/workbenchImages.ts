@@ -1,7 +1,7 @@
 import type { GeneratedWorkImage, WorkImage } from '@/types/workbench';
 import { validateGeneratedImageAsset } from './generatedImages';
 import { base64ByteLength, decodeBase64, encodeBase64 } from './binaryBase64';
-import { GENERATED_IMAGE_TOO_LARGE, MAX_GENERATED_IMAGE_BYTES } from './workbenchCapacity';
+import { GENERATED_IMAGE_TOO_LARGE, MAX_GENERATED_IMAGE_BYTES, MAX_VAULT_IMAGE_BYTES } from './workbenchCapacity';
 export { MAX_GENERATED_IMAGE_BYTES, MAX_VAULT_IMAGE_BYTES } from './workbenchCapacity';
 
 export const MAX_WORK_IMAGE_BYTES = 1_500_000;
@@ -10,17 +10,19 @@ const MAX_GENERATED_IMAGE_DATA_URL_LENGTH = Math.ceil(MAX_GENERATED_IMAGE_BYTES 
 export const MAX_IMAGES_PER_MESSAGE = 3;
 export const MAX_IMAGES_PER_TASK = 50;
 
-export async function readWorkImages(files: FileList | File[]): Promise<WorkImage[]> {
-  if (files.length > MAX_IMAGES_PER_MESSAGE) throw new Error('每条消息最多附加 3 张图片。');
+export async function readWorkImages(files: FileList | File[], originals = false): Promise<WorkImage[]> {
+  if (originals && files.length > MAX_IMAGES_PER_TASK) throw new Error('一次最多添加 50 张素材。');
+  if (!originals && files.length > MAX_IMAGES_PER_MESSAGE) throw new Error('每条消息最多附加 3 张图片。');
   const images: WorkImage[] = [];
   let total = 0;
   for (const file of Array.from(files)) {
-    if (file.size < 1 || file.size > MAX_WORK_IMAGE_BYTES) throw new Error('每张输入图片不能超过 1.5 MiB。');
+    if (file.size < 1 || file.size > (originals ? MAX_GENERATED_IMAGE_BYTES : MAX_WORK_IMAGE_BYTES)) throw new Error(originals ? '每张原图不能超过 64 MiB。' : '每张输入图片不能超过 1.5 MiB。');
     const bytes = new Uint8Array(await file.arrayBuffer());
     const mimeType = imageType(bytes);
     if (!mimeType || file.type && file.type !== mimeType) throw new Error('仅支持内容有效且类型一致的 PNG、JPEG 或 WebP 图片。');
     total += bytes.byteLength;
-    if (total > MAX_CONVERSATION_IMAGE_BYTES) throw new Error('本次选择的图片总量超过 4 MiB。');
+    if (originals && total > MAX_VAULT_IMAGE_BYTES) throw new Error('原图总量超过 128 MiB。');
+    if (!originals && total > MAX_CONVERSATION_IMAGE_BYTES) throw new Error('本次选择的图片总量超过 4 MiB。');
     images.push({ name: file.name.slice(0, 240) || 'image', mimeType, dataUrl: `data:${mimeType};base64,${encodeBase64(bytes)}`, bytes: bytes.byteLength });
   }
   return images;
@@ -92,4 +94,33 @@ export function workImageFromBase64(encoded: string, name: string): WorkImage {
   const mime = imageType(decodeBase64(encoded.slice(0, 16)));
   if (!mime) throw new Error('生图模型返回的数据格式无效。');
   return workImageFromDataUrl(`data:${mime};base64,${encoded}`, name);
+}
+
+
+/** Only the selected vision inputs are resized; source bytes never change. */
+export async function visionCopies(images: WorkImage[]) {
+  const selected = images.slice(0, MAX_IMAGES_PER_MESSAGE);
+  const budget = Math.min(MAX_WORK_IMAGE_BYTES, Math.floor(MAX_CONVERSATION_IMAGE_BYTES / Math.max(1, selected.length)));
+  const copies: WorkImage[] = [];
+  for (const [index, image] of selected.entries()) {
+    validateGeneratedWorkImage(image);
+    if (image.bytes <= budget) { copies.push(image); continue; }
+    const source = new Image(); source.src = image.dataUrl;
+    try { await source.decode(); } catch { throw new Error(image.name + ' 无法缩放，请换图或选仅文字。'); }
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('无法创建视觉副本，请选择仅文字。');
+    for (const edge of [1600, 1280, 960, 640, 384]) {
+      const scale = Math.min(1, edge / Math.max(source.naturalWidth, source.naturalHeight));
+      canvas.width = Math.max(1, Math.round(source.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(source.naturalHeight * scale));
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+      const copy = workImageFromDataUrl(canvas.toDataURL('image/jpeg', .86), image.name.slice(0, 215) + '-' + canvas.width + 'x' + canvas.height + '.jpg');
+      if (copy.bytes <= budget) { copies.push(copy); break; }
+    }
+    canvas.width = canvas.height = 0;
+    if (copies.length <= index) throw new Error('视觉副本仍过大，请选择仅文字。');
+  }
+  return copies;
 }

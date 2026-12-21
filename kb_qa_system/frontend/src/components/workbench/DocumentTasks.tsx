@@ -1,3 +1,5 @@
+import { StudioLibrary } from './StudioLibrary';
+import { useProject } from './ProjectPicker';
 import { Hint } from './Hint';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ClipboardList, FileUp, Loader2, Play, Plus, RotateCcw, Square, Trash2, XCircle } from 'lucide-react';
@@ -12,7 +14,7 @@ import { finishLabel } from '@/services/modelStream';
 import { GenerationPreview } from './GenerationPreview';
 import { ReferenceLibrary } from './ReferenceLibrary';
 import { useWorkbenchFence } from '@/hooks/useWorkbenchFence';
-import { MAX_CONVERSATION_IMAGE_BYTES, MAX_IMAGES_PER_TASK } from '@/services/workbenchImages';
+import { MAX_VAULT_IMAGE_BYTES, MAX_IMAGES_PER_TASK } from '@/services/workbenchImages';
 
 const statusText: Record<TaskRun['status'], string> = { running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 
@@ -30,6 +32,7 @@ export function DocumentTasks() {
   const latestImages = useRef(referenceImages); latestImages.current = referenceImages;
   const [sourceName, setSourceName] = useState('');
   const [sourceContent, setSourceContent] = useState('');
+  const [textOnly, setTextOnly] = useState(false);
   const [consent, setConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -44,7 +47,7 @@ export function DocumentTasks() {
   const cloud = profileId === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(profile?.mode || '');
   const connectionSignature = JSON.stringify([profile, store.accountModel]);
   useEffect(() => { if (!profileId) setProfileId(store.profiles[0]?.id ?? (store.accountModel ? ACCOUNT_MODEL_ID : '')); }, [profileId, store.profiles, store.accountModel]);
-  useEffect(() => { setConsent(false); }, [profileId, sourceContent, sourceName, instruction, title, outputFormat, referenceImages, connectionSignature]);
+  useEffect(() => { setConsent(false); }, [profileId, sourceContent, sourceName, instruction, title, outputFormat, referenceImages, textOnly, connectionSignature]);
   useEffect(() => {
     if (!store.unlocked) { fileRequest.current++; setTitle(''); setInstruction(''); setSourceName(''); setSourceContent(''); setReferenceImages([]); setWarnings([]); setConsent(false); setError(''); }
   }, [store.unlocked]);
@@ -72,7 +75,7 @@ export function DocumentTasks() {
     event.preventDefault(); const current = capture(); setError(''); setSubmitting(true);
     const navigation = navigationVersion.current;
     const previous = new Set(store.taskRuns.map(item => item.id));
-    const pending = store.startDocumentTask(profileId, { title, instruction, outputFormat, referenceImages, ...(sourceContent ? { sourceName: sourceName || '粘贴材料.txt', sourceContent } : {}) }, consent);
+    const pending = store.startDocumentTask(profileId, { title, instruction, outputFormat, referenceImages, textOnly, ...(sourceContent ? { sourceName: sourceName || '粘贴材料.txt', sourceContent } : {}) }, consent);
     setConsent(false);
     queueMicrotask(() => {
       const created = useWorkbenchStore.getState().taskRuns.find(item => !previous.has(item.id));
@@ -82,7 +85,14 @@ export function DocumentTasks() {
     catch (e) { if (current() && navigation === navigationVersion.current) setError(e instanceof Error ? e.message : '文档任务失败。'); }
     finally { setSubmitting(false); }
   }
+  const project = useProject('document', title, { title, instruction, outputFormat, sourceName, sourceContent, textOnly }, referenceImages, (draft, images) => {
+    if (![draft.title, draft.instruction, draft.sourceName, draft.sourceContent].every(x => typeof x === 'string')) throw new Error();
+    fileRequest.current++; navigationVersion.current++; setSelectedId(''); setTitle(draft.title); setInstruction(draft.instruction);
+    setSourceName(draft.sourceName); setSourceContent(draft.sourceContent); onFormat(draft.outputFormat); setReferenceImages(images);
+    setTextOnly(!!draft.textOnly); setConsent(false); setError(''); setWarnings([]);
+  }, newTask, creating && outputFormat !== 'pptx');
   function reuse(item: TaskRun) {
+    project.fresh();
     fileRequest.current++; navigationVersion.current++;
     if (item.outputFormat === 'pptx' || ['pptx-design.json', 'pptx-layout.json'].includes(item.sourceName ?? '')) {
       setPptSource(item); setPptSession(value => value + 1); setPptVisited(true); onFormat('pptx'); setSelectedId(''); setConsent(false); setError(''); return;
@@ -92,13 +102,16 @@ export function DocumentTasks() {
     setProfileId(item.profileId); setConsent(false); setWarnings([]); setError(''); setSelectedId('');
   }
   function newTask() {
+    project.fresh();
     fileRequest.current++; navigationVersion.current++; setSelectedId(''); setTitle(''); setInstruction(''); setSourceName(''); setSourceContent('');
     setReferenceImages([]); setWarnings([]); setConsent(false); setError(''); setPptSource(undefined); setPptSession(value => value + 1);
   }
   return <section className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[260px_minmax(0,1fr)]" aria-label="文档任务">
     <aside className="flex max-h-52 min-h-0 flex-col border-b border-line md:max-h-none md:border-b-0 md:border-r" aria-label="文档任务列表">
       <div className="shrink-0 border-b border-line p-3"><button className={`work-command w-full justify-center ${creating ? 'bg-brand text-white' : ''}`} aria-current={creating ? 'page' : undefined} onClick={newTask}><Plus size={16} />新建文档任务</button></div>
-      <div className="min-h-0 flex-1 overflow-auto p-3"><div className="mb-2 flex items-center gap-2 px-2"><ClipboardList size={17} /><h2 className="text-sm font-semibold">历史任务</h2></div>
+      <div className="min-h-0 flex-1 overflow-auto p-3">
+      {!!project.saved.length && <details className="mb-3 px-2 text-sm"><summary>未提交草稿 · {project.saved.length}</summary>{project.saved.map(p => <button key={p.id} type="button" className="work-command w-full truncate" onClick={() => project.load(p)}>{p.title}</button>)}</details>}
+      <div className="mb-2 flex items-center gap-2 px-2"><ClipboardList size={17} /><h2 className="text-sm font-semibold">历史任务</h2></div>
       {!documentTasks.length && <p className="px-2 py-6 text-sm text-ink-tertiary">尚无任务记录</p>}
       {documentTasks.map(item => <button key={item.id} aria-current={task?.id === item.id ? 'page' : undefined} className={`mb-1 block w-full rounded p-2 text-left ${task?.id === item.id ? 'bg-muted' : 'hover:bg-muted'}`} onClick={() => { fileRequest.current++; navigationVersion.current++; setSelectedId(item.id); setConsent(false); setError(''); }}>
         <span className="block truncate text-sm font-medium">{item.title}</span><span className="mt-1 flex items-center gap-1 text-xs text-ink-secondary">
@@ -122,10 +135,11 @@ export function DocumentTasks() {
             {tool.outputArtifactId && <p>{tool.previousArtifactId ? `基于版本 ${artifacts.find(item => item.id === tool.previousArtifactId)?.version ?? '未知'} · ` : ''}生成版本 {artifacts.find(item => item.id === tool.outputArtifactId)?.version ?? '未知'}</p>}
             {tool.outputName && <p>{tool.outputName} · SHA-256 {tool.outputSha256?.slice(0, 12)}…</p>}{tool.error && <p>{tool.error}</p>}{tool.warnings?.map(warning => <p key={warning}>{warning}</p>)}</div>)}</details>
           {store.storageError && <button className="work-command mt-3" onClick={() => void store.retryStorage().catch(e => setError(e instanceof Error ? e.message : '保存失败。'))}>重试本机保存</button>}
-          {pptTask ? <p className="mt-4 text-sm text-ink-secondary">此任务保存了逐页设计和生成内容，可继续编辑并导出 PPTX。</p> : !!artifacts.length && <DocumentArtifact key={task.id} versions={artifacts} preferredFormat={task.outputFormat} />}
+          {pptTask ? <p className="mt-4 text-sm text-ink-secondary">{task.status === 'succeeded' ? '逐页文字已校验，可继续编辑并导出 PPTX。' : '原设计已保留，可复用设计后重试。'}</p> : !!artifacts.length && <DocumentArtifact key={task.id} versions={artifacts} preferredFormat={task.outputFormat} />}
         </section>}
       </div>
       <div hidden={!creating}>
+        {outputFormat !== 'pptx' && <div className="mt-4">{project.picker}</div>}
         <label className="work-label mt-5 max-w-md">输出文件类型<select aria-label="输出文件类型" className="work-input" value={outputFormat} onChange={e => { onFormat(e.target.value as DocumentOutputFormat); if (e.target.value === 'pptx') setPptVisited(true); }}><option value="docx">Word 文档 (.docx)</option><option value="pptx">PowerPoint 演示文稿 (.pptx)</option><option value="xlsx">Excel 工作簿 (.xlsx)</option><option value="xls">Excel 兼容工作簿 (.xls)</option><option value="markdown">Markdown</option><option value="html">网页文件 (.html)</option></select></label>
         <div hidden={outputFormat !== 'pptx'} className="mt-5 min-w-0">{pptVisited && <Suspense fallback={<p className="p-4">加载PPT设计器…</p>}><PptxDesigner embedded sourceTask={pptSource} newSession={pptSession} /></Suspense>}</div>
         <div hidden={outputFormat === 'pptx'}>
@@ -146,10 +160,12 @@ export function DocumentTasks() {
             <input ref={input} hidden type="file" accept=".md,.markdown,.txt,.pdf,.docx,.pptx,.xlsx,.csv" aria-label="选择任务参考文件" onChange={e => { void open(e.target.files?.[0]); e.target.value = ''; }} /></div>
           <p className="text-xs text-ink-secondary">参考文件提取可读文本，保留解析提示；图片另行插入。XLS为精简兼容工作簿，复杂公式和多表样式请使用XLSX。</p>
           {warnings.map((w,i) => <p className="text-xs text-ink-secondary" key={i}>{w}</p>)}
-          <label className="work-label">插入图片<input className="work-input" type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={e => { const current=capture(), files=Array.from(e.target.files??[]); e.target.value=''; void readWorkImages(files).then(images => { if (!current()) return; const next=[...latestImages.current,...images]; if (next.length>MAX_IMAGES_PER_TASK || next.reduce((sum,image)=>sum+image.bytes,0)>MAX_CONVERSATION_IMAGE_BYTES) throw new Error('最多50张图片、合计4 MiB。'); setReferenceImages(next); }).catch(e => { if (current()) setError(e instanceof Error?e.message:'图片无效'); }); }} /></label>
+          <label className="work-label">{outputFormat === 'docx' ? '文末插图（附图注）' : '参考图片'}<input className="work-input" type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={e => { const current=capture(), files=Array.from(e.target.files??[]); e.target.value=''; void readWorkImages(files, true).then(images => { if (!current()) return; const next=[...latestImages.current,...images]; if (next.length>MAX_IMAGES_PER_TASK || next.reduce((sum,image)=>sum+image.bytes,0)>MAX_VAULT_IMAGE_BYTES) throw new Error('最多50张原图、合计128 MiB。'); setReferenceImages(next); }).catch(e => { if (current()) setError(e instanceof Error?e.message:'图片无效'); }); }} /></label>
+          <StudioLibrary disabled={submitting || referenceImages.length >= 50} onImage={image => { setReferenceImages([...referenceImages, image]); setConsent(false); }} />
+          {!!referenceImages.length && <label className="text-sm"><input type="checkbox" checked={textOnly} onChange={e => setTextOnly(e.target.checked)} /> 仅发送文字和素材清单，原图留在本机</label>}
           {referenceImages.map((image,index) => <div className="flex items-center gap-2" key={index}><img src={image.dataUrl} alt={image.name} className="h-12 w-16 object-contain" /><span className="text-xs">{image.name}</span><button type="button" className="work-command" onClick={() => setReferenceImages(images => images.filter((_,i) => i !== index))}>移除图片</button></div>)}
           <p className="break-all text-xs text-ink-secondary">目标：{profile?.baseUrl ?? (profileId === ACCOUNT_MODEL_ID ? '账号配置的服务端模型供应商' : '尚未选择')}</p>
-          {cloud && <label className="flex items-start gap-2 text-sm leading-6"><input className="mt-1" type="checkbox" disabled={submitting} checked={consent} onChange={e => setConsent(e.target.checked)} />我允许本次将文档标题、生成要求、参考文本及前3张图片，经应用服务端发送给所选云端模型</label>}
+          {cloud && <label className="flex items-start gap-2 text-sm leading-6"><input className="mt-1" type="checkbox" disabled={submitting} checked={consent} onChange={e => setConsent(e.target.checked)} />我允许本次将文档标题、生成要求、参考文本{!textOnly && referenceImages.length > 0 ? '及前 3 张图片的视觉副本' : ''}，{profile?.mode === 'direct' ? '直接发送给所选模型供应商' : '经应用服务端发送给所选云端模型'}</label>}
           {profile?.mode === 'local' && <p className="text-xs text-ink-secondary">请求发往上述本机接口；接口背后的模型是否完全离线取决于你的服务配置。</p>}
           <div className="flex flex-wrap gap-2"><button className="work-command bg-brand text-white" disabled={submitting || !profileId || !title.trim() || !instruction.trim() || !!cloud && !consent}><Play size={16} />{submitting ? '任务运行中…' : '开始生成'}</button>
             {store.accountModel === null && <button type="button" className="work-command" disabled={store.accountLoading} onClick={() => void store.refreshAccountModel()}>检查账号模型权限</button>}</div>

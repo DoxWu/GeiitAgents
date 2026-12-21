@@ -242,3 +242,19 @@ it('refuses oversized upstream context instead of silently truncating it', async
   await expect(runWorkflow('task', d, { reference: '', csv: '' }, new AbortController().signal, model, async () => {})).rejects.toThrow('超过 100000');
   expect(model).toHaveBeenCalledTimes(1);
 });
+
+it('keeps a table mapping through template re-import, reads structured results and resumes without repeating the upstream call', async () => {
+  const { exportWorkflowDefinition, importWorkflowDefinition } = await import('./portable');
+  const first = newWorkflowNode('agent', 0), chart = newWorkflowNode('render_chart', 1);
+  first.agent = { ...newAgent(), name:'读表', instructions:'提取条目' }; first.bindings = { context: {source:'reference', value:''} };
+  chart.tablePort = { nodeId:first.id, path:'result.rows' };
+  const graph = importWorkflowDefinition(exportWorkflowDefinition({ ...newWorkflow(), nodes:[first,chart], edges:[{ from:first.id, to:chart.id }] }));
+  const model = vi.fn(), events: ToolCheckpoint[] = [];
+  const data = JSON.stringify({ result: JSON.stringify({ rows:[{分类:'甲',费用:23},{费用:11,分类:'乙'}] }) });
+  const run = (output: string) => runWorkflow('task', graph, { reference:'原始', csv:'' }, new AbortController().signal, model, async event => { events.push(event); }, { completedResults:new Map([[graph.nodes[0].id, output]]) });
+  await run(data);
+  expect(model).not.toHaveBeenCalled();
+  expect(events.at(-1)?.artifact?.content).toContain('甲');
+  await expect(run('{"result":{"changed":[]}}')).rejects.toThrow('result.rows');
+  expect(events.at(-1)?.step.status).toBe('failed');
+});

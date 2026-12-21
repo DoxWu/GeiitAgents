@@ -316,6 +316,7 @@ class AccountDeleteRequest(BaseModel):
         max_length=100,
         description="当前账号密码，用于确认删除操作"
     )
+    handover_confirmation: str | None = Field(None, min_length=64, max_length=64)
     refresh_token: Optional[str] = Field(
         None,
         max_length=5000,

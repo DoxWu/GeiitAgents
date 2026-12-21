@@ -1,3 +1,4 @@
+import { readSnapshot, serializeSnapshot } from './vaultAssets';
 import type { VaultData } from '@/types/workbench';
 import { PrivateVault } from './privateVault';
 import { validateVaultBackup } from './vaultBackupSchema';
@@ -10,6 +11,8 @@ const FORMAT = 'geiit-workbench-backup';
 const ITERATIONS = 600000;
 const encoder = new TextEncoder(), aad = encoder.encode(FORMAT + ':1');
 export interface VaultBackupSummary {
+  editorProjects?: number;
+  restoreSteps?: string[];
   localMcpCredentials?: number;
   capabilities?: number; hasImageDraft?: boolean;
   exportedAt: string;
@@ -18,7 +21,16 @@ export interface VaultBackupSummary {
   agents: number; hasPptxDraft: boolean; personalItems: number; personalDrafts: number; reminderDrafts: number; reminderTemplates: number; organizerRuns: number; fileEditVersions: number; fileEditDrafts: number;
 }
 export function summarizeVault(data: VaultData, exportedAt: string): VaultBackupSummary {
-  return { exportedAt, localMcpCredentials: localMcpCredentials(data), capabilities: data.capabilities?.length ?? 0, hasImageDraft: Boolean(data.imageDraft || data.imageTasks?.length), workflows: data.workflows?.length ?? 0, profiles: data.profiles.length, apiKeys: data.profiles.filter(p => p.apiKey).length, conversations: data.conversations.length, messages: data.conversations.reduce((n, c) => n + c.messages.length, 0),
+  const restoreSteps: string[] = [];
+  const missing = data.profiles.filter(profile => profile.mode !== 'local' && !profile.apiKey).length;
+  const interrupted = data.taskRuns?.filter(task => ['running', 'interrupted'].includes(task.status)).length ?? 0;
+  if (missing) restoreSteps.push('在模型连接中补填 ' + missing + ' 个云端连接的密钥。');
+  if (data.capabilities?.some(item => item.transport === 'stdio')) restoreSteps.push('在桌面版重新检查本机 MCP 安装、启动参数和授权。');
+  if (interrupted) restoreSteps.push('在长任务或文档历史中核对 ' + interrupted + ' 个中断任务，确认后再继续。');
+  if (data.organizerRuns?.length || data.fileEditDraft) restoreSteps.push('重新选择本机目录并核对实际文件，历史记录不能恢复目录权限。');
+  if (data.workflowSchedules?.length) restoreSteps.push('复核工作流触发器的修订、账号与待处理事件。');
+  if (data.conversations.some(c => c.kind === 'knowledge-answer')) restoreSteps.push('知识库回答是快照；需要继续检索时，请单独恢复本地知识库。');
+  return { exportedAt, editorProjects: data.editorProjects?.length ?? 0, restoreSteps, localMcpCredentials: localMcpCredentials(data), capabilities: data.capabilities?.length ?? 0, hasImageDraft: Boolean(data.imageDraft || data.imageTasks?.length), workflows: data.workflows?.length ?? 0, profiles: data.profiles.length, apiKeys: data.profiles.filter(p => p.apiKey).length, conversations: data.conversations.length, messages: data.conversations.reduce((n, c) => n + c.messages.length, 0),
     tasks: data.taskRuns?.length ?? 0, artifacts: data.artifacts?.length ?? 0, agents: data.agents?.length ?? 0, hasPptxDraft: Boolean(data.pptxDraft), personalItems: data.personalItems?.length ?? 0, personalDrafts: data.personalDrafts?.length ?? 0,
     reminderDrafts: data.reminderDrafts?.length ?? 0, reminderTemplates: data.reminderTemplates?.length ?? 0, organizerRuns: data.organizerRuns?.length ?? 0, fileEditVersions: data.fileEditVersions?.length ?? 0, fileEditDrafts: data.fileEditDraft ? 1 : 0 };
 }
@@ -49,12 +61,12 @@ async function derive(password: string, salt: Uint8Array<ArrayBuffer>) {
 export async function exportVaultBackup(source: VaultData, password: string, includeKeys = false): Promise<{ file: Blob; summary: VaultBackupSummary }> {
   passwordCheck(password);
   // JSON snapshot precedes awaits: later UI edits cannot mutate this export.
-  const serialized = JSON.stringify(source);
+  const serialized = serializeSnapshot(source);
   if (serialized.length > MAX_VAULT_SNAPSHOT_BYTES) throw new Error('工作台数据超过 192 MiB 备份上限。');
-  const data = JSON.parse(serialized) as VaultData;
+  const data = readSnapshot(serialized) as VaultData;
   if (!includeKeys) { data.profiles = data.profiles.map(p => ({ ...p, apiKey: '' })); localMcpCredentials(data, true); }
   await validateVaultBackup(data);
-  const exportedAt = new Date().toISOString(), payload = encoder.encode(JSON.stringify({ version: 1, exportedAt, data }));
+  const exportedAt = new Date().toISOString(), payload = encoder.encode(serializeSnapshot({ version: 1, exportedAt, data }));
   if (payload.byteLength > MAX_PAYLOAD_BYTES) throw new Error('工作台数据超过 192 MiB 备份上限。');
   const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, await derive(password, salt), payload);
@@ -73,7 +85,7 @@ export async function importVaultBackup(file: Blob, password: string): Promise<{
   try { plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, ciphertext); }
   catch { throw new Error('备份口令不正确或文件已损坏，当前工作台未更改。'); }
   let payload: Record<string, unknown>;
-  try { payload = record(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain))); } catch { return fail(); }
+  try { payload = record(readSnapshot(new TextDecoder('utf-8', { fatal: true }).decode(plain))); } catch { return fail(); }
   if (Object.keys(payload).some(key => !['version', 'exportedAt', 'data'].includes(key)) || payload.version !== 1 || typeof payload.exportedAt !== 'string' || !Number.isFinite(Date.parse(payload.exportedAt))) return fail();
   const data = await validateVaultBackup(payload.data);
   return { data, summary: summarizeVault(data, payload.exportedAt) };

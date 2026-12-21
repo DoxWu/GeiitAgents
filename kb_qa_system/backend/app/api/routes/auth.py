@@ -20,13 +20,14 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 from datetime import datetime, timezone
 import hashlib
 import logging
 import os
 
 from app.core.database import get_db
+from app.services.account_handover import account_impact
 from app.core.config import settings
 from app.core.redis import RedisManager
 from app.core.security import (
@@ -699,6 +700,12 @@ def get_current_user_info(
 # 删除账号（GDPR/PIPL 合规）
 # ============================================
 
+@router.get("/account/impact")
+def deletion_impact(db: Annotated[Session, Depends(get_db)],
+                    current_user: Annotated[User, Depends(get_current_active_user)]):
+    return account_impact(db, current_user)
+
+
 @router.delete(
     "/account",
     summary="删除当前用户账号",
@@ -747,16 +754,20 @@ async def delete_account(
         )
 
     user_id = current_user.id
-    user_documents = db.query(Document).filter(Document.user_id == current_user.id).all()
-    user_conversations = db.query(Conversation).filter(Conversation.user_id == current_user.id).all()
     from app.services.file_cleanup import enqueue_document_cleanup
     from app.services.account_privacy import erase_account_payloads
     try:
+        account_impact(db, current_user, commit_intent=True, confirmation=body.handover_confirmation)
+        user_documents = db.query(Document).filter(Document.user_id == current_user.id).all()
+        user_conversations = db.query(Conversation).filter(Conversation.user_id == current_user.id).all()
         # A04: no filesystem IO before the deleting transaction commits.
         cleanup_job = enqueue_document_cleanup(db, user_documents)
         erase_account_payloads(db, current_user, [d.id for d in user_documents], [c.id for c in user_conversations])
         db.delete(current_user)
         db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         logger.warning("账号删除事务失败")

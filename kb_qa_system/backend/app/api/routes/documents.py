@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import and_, func, or_
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from app.core.database import get_db
 from app.core.config import settings
@@ -171,6 +171,24 @@ def _generate_unique_filename(base_filename: str, user_id: int, db: Session) -> 
         counter += 1
 
 
+def _upload_receipt(db: Session, user: User, upload_id: uuid.UUID):
+    row = db.query(Document).filter(Document.upload_receipt == f"{user.id}:{upload_id.hex}").first()
+    if row is None:
+        return None
+    if row.is_deleted or row.user_id != user.id or not permission_service.can_access_document(db, user.id, row.id, user.is_superuser):
+        raise HTTPException(409, "该上传已受理，但文档已移除或不可访问。")
+    return row
+
+
+@router.get("/uploads/{upload_id}", response_model=DocumentResponse)
+def confirm_upload(upload_id: uuid.UUID, db: Annotated[Session, Depends(get_db)],
+                   current_user: Annotated[User, Depends(get_current_regular_user)]):
+    row = _upload_receipt(db, current_user, upload_id)
+    if not row:
+        raise HTTPException(404, "暂未找到此上传记录。")
+    return permission_service.describe_documents(db, current_user.id, [row], current_user.is_superuser)[0]
+
+
 @router.post(
     "/upload",
     response_model=DocumentResponse,
@@ -181,6 +199,7 @@ def _generate_unique_filename(base_filename: str, user_id: int, db: Session) -> 
     dependencies=[Depends(rate_limit("upload", per_hour=settings.RATE_LIMIT_UPLOAD_PER_HOUR))],
 )
 async def upload_document(
+    upload_id: Annotated[uuid.UUID | None, Form()] = None,
     file: UploadFile = File(..., description="要上传的文件"),
     # M-5 修复：title 长度校验，防止超过 DB String(200) 导致 500 错误
     title: Optional[str] = Form(None, max_length=200, description="文档标题（最多 200 字符）"),
@@ -398,6 +417,15 @@ async def upload_document(
     queue_admission_token = None
     # M-2 修复：try 块覆盖"检查去重 → 创建记录 → DB 插入"全程，finally 释放锁
     try:
+        if upload_id:
+            accepted = _upload_receipt(db, current_user, upload_id)
+            if accepted:
+                org = organization_id if effective_visibility == VISIBILITY_ORGANIZATION else None
+                if (not file_hash or accepted.file_hash != file_hash or accepted.visibility != effective_visibility
+                        or accepted.folder_id != effective_folder_id or accepted.organization_id != org):
+                    raise HTTPException(409, "该回执已用于另一文件或目标，请重新选择。")
+                os.remove(file_path)
+                return permission_service.describe_documents(db, current_user.id, [accepted], current_user.is_superuser)[0]
         # 文档重名/重传修复：仅检查当前用户的活跃文档（is_deleted=False），
         # 软删除的文档不再阻塞重新上传。根据 conflict_resolution 处理冲突。
         existing = None
@@ -470,6 +498,7 @@ async def upload_document(
             file_type=file_type,
             file_size=file_size,
             file_hash=file_hash,
+            upload_receipt=f"{current_user.id}:{upload_id.hex}" if upload_id else None,
             status="pending",
             processing_step="uploaded",
             processing_progress=0,
@@ -520,7 +549,7 @@ async def upload_document(
         db_document.error_message = "任务触发失败，请稍后重试"  # 脱敏：不暴露内部错误
         db.commit()
         db.refresh(db_document)
-        return db_document
+        return permission_service.describe_documents(db, current_user.id, [db_document], current_user.is_superuser)[0]
 
     # Celery 已触发，尝试记录 task_id
     # H-4 修复：commit task_id 失败不标记 failed（任务已在后台运行，会自行更新状态）
@@ -543,7 +572,7 @@ async def upload_document(
         db.rollback()
         db.refresh(db_document)
 
-    return db_document
+    return permission_service.describe_documents(db, current_user.id, [db_document], current_user.is_superuser)[0]
 
 
 # ============================================
@@ -768,7 +797,7 @@ def list_documents(
     next_cursor = documents[-1].id if len(documents) == page_size else None
 
     return {
-        "items": documents,
+        "items": permission_service.describe_documents(db, current_user.id, documents, current_user.is_superuser),
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -837,7 +866,7 @@ def get_document(
             owner_id=document.user_id,
         )
 
-    return document
+    return permission_service.describe_documents(db, current_user.id, [document], current_user.is_superuser)[0]
 
 
 # ============================================
@@ -1083,7 +1112,7 @@ def reprocess_document(
         db.rollback()
         logger.warning("重处理任务已派发但 task_id 记录失败（doc_id=%s）: %s", document_id, e)
     logger.info(f"文档重新处理任务已触发: doc_id={document_id}, task_id={task.id}")
-    return document
+    return permission_service.describe_documents(db, current_user.id, [document], current_user.is_superuser)[0]
 
 
 # ============================================
@@ -1253,7 +1282,7 @@ def move_document(
         f"target_visibility={visibility}, operator={current_user.id}"
     )
 
-    return document
+    return permission_service.describe_documents(db, current_user.id, [document], current_user.is_superuser)[0]
 
 
 # ============================================
@@ -1513,7 +1542,7 @@ def rename_document(
     # 检查标题是否实际变化（避免无意义的写操作）
     if document.title == safe_title:
         # 标题未变化，直接返回当前文档（幂等）
-        return document
+        return permission_service.describe_documents(db, current_user.id, [document], current_user.is_superuser)[0]
 
     # 更新标题
     old_title = document.title
@@ -1526,7 +1555,7 @@ def rename_document(
         f"operator={current_user.id}"
     )
 
-    return document
+    return permission_service.describe_documents(db, current_user.id, [document], current_user.is_superuser)[0]
 
 
 # ============================================
@@ -2099,7 +2128,7 @@ def import_from_url(
         db_document.error_message = "任务触发失败，请稍后重试"  # 脱敏：不暴露内部错误
         db.commit()
         db.refresh(db_document)
-        return db_document
+        return permission_service.describe_documents(db, current_user.id, [db_document], current_user.is_superuser)[0]
 
     try:
         db_document.task_id = task.id
@@ -2109,7 +2138,7 @@ def import_from_url(
         db.rollback()
         logger.warning("URL 导入任务已派发但 task_id 记录失败（doc_id=%s）: %s", db_document.id, e)
 
-    return db_document
+    return permission_service.describe_documents(db, current_user.id, [db_document], current_user.is_superuser)[0]
 
 
 # ============================================

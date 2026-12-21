@@ -26,7 +26,7 @@ const { mockChatApi } = vi.hoisted(() => ({
 
 vi.mock("@/api/chat", () => mockChatApi);
 
-import { useChatStore } from "@/store/chatStore";
+import { resetCloudChat, useChatStore } from "@/store/chatStore";
 import type { Conversation, ConversationListResponse } from "@/types/chat";
 
 /** 创建测试用对话数据 */
@@ -49,6 +49,7 @@ describe("chatStore", () => {
       conversations: [],
       loadingConversations: false,
       currentConversationId: null,
+      knowledgeScope: 'all',
       messages: [],
       loadingMessages: false,
       streaming: false,
@@ -193,6 +194,33 @@ describe("chatStore", () => {
       expect(state.streamingContent).toBe("");
       // 新对话应获取到 conversation_id
       expect(state.currentConversationId).toBe(10);
+    });
+
+    it('ignores a late response from a previous scope and uses the returned ID instead of list order', async () => {
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      mockChatApi.askStream.mockImplementationOnce(async (_, events) => {
+        await pending;
+        events.onChunk('stale text'); events.onDone({ content: 'old reply', conversation_id: 4 });
+      }).mockImplementationOnce(async (_, events) => events.onDone({ content:'new reply', conversation_id: 7 }));
+      mockChatApi.getConversations.mockResolvedValueOnce({items:[createMockConversation({id:8}),createMockConversation({id:7})]});
+      useChatStore.getState().startNewConversation('organization:1');
+      const previous = useChatStore.getState().sendMessage('old');
+      useChatStore.getState().startNewConversation('organization:2');
+      await useChatStore.getState().sendMessage('new');
+      release(); await previous;
+      expect(mockChatApi.askStream.mock.calls[1][0].knowledge_scope).toBe('organization:2');
+      expect(useChatStore.getState().currentConversationId).toBe(7);
+      expect(useChatStore.getState().messages.map(m => m.content)).toEqual(['new', 'new reply']);
+    });
+
+    it('ignores account A history when the chat session has already been cleared', async () => {
+      let release!: (data: {items:Conversation[]}) => void;
+      mockChatApi.getConversations.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      const previous = useChatStore.getState().loadConversations();
+      resetCloudChat();
+      release({items:[createMockConversation()]}); await previous;
+      expect(useChatStore.getState().conversations).toEqual([]);
     });
 
     it("空消息不发送", async () => {

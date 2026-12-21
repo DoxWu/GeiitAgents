@@ -15,10 +15,10 @@ import {
   Eye,
   MoreVertical,
   FolderInput,
-  Globe,
-  Lock,
+
   Check,
 } from "lucide-react";
+import { DocumentScope } from './DocumentScope';
 import { useState } from "react";
 import { Badge } from "@/components/common";
 import { useDocumentStore } from "@/store/documentStore";
@@ -70,7 +70,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
   const isProcessing = document.status === "processing";
 
   /** 是否处理失败（可重新处理） */
-  const isFailed = document.status === "failed";
+  const canRetry = ['failed', 'low_quality'].includes(document.status);
 
   /** 是否为公共文档库文档（修复 Issue 8：视觉区分公用/个人文档库） */
   const isPublic = document.visibility === "public";
@@ -80,7 +80,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
 
   /** 处理点击事件：多选模式下切换选中，非多选模式下打开预览 */
   function handleClick() {
-    if (selectionMode) {
+    if (selectionMode && document.can_manage) {
       toggleSelect(document.id);
     } else {
       openPreview(document);
@@ -138,7 +138,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
       onClick={handleClick}
     >
       {/* 多选复选框（多选模式下显示） */}
-      {selectionMode && (
+      {selectionMode && document.can_manage && (
         <button
           onClick={handleCheckboxClick}
           className={cn(
@@ -182,24 +182,8 @@ export function DocumentItem({ document }: DocumentItemProps) {
           <Badge variant={STATUS_VARIANT_MAP[document.status] || "default"}>
             {getStatusLabel(document.status)}
           </Badge>
-          {/* 修复 Issue 8：公用/个人文档库标识 */}
-          {isPublic ? (
-            <span
-              className="inline-flex items-center gap-0.5 rounded-md bg-blue-50 px-1.5 py-0.5 text-xs font-medium text-blue-600 dark:bg-blue-500/20 dark:text-blue-400"
-              title="公共文档库"
-            >
-              <Globe className="h-3 w-3" />
-              公共
-            </span>
-          ) : (
-            <span
-              className="inline-flex items-center gap-0.5 rounded-md bg-muted px-1.5 py-0.5 text-xs font-medium text-ink-secondary"
-              title="个人文档库"
-            >
-              <Lock className="h-3 w-3" />
-              个人
-            </span>
-          )}
+          <DocumentScope doc={document} />
+          {document.status === 'low_quality' && <span className="text-xs text-danger">解析完成 · 暂不可问答</span>}
         </div>
         <div className="mt-0.5 flex items-center gap-2 text-xs text-ink-tertiary">
           <span>{formatFileSize(document.file_size)}</span>
@@ -247,7 +231,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
         </button>
 
         {/* 更多操作菜单 */}
-        <div className="relative">
+        {document.can_manage && <div className="relative">
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -280,7 +264,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
                   <FolderInput className="h-3 w-3" />
                   移动到分支
                 </button>
-                {isFailed && (
+                {canRetry && (
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -305,7 +289,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
               </div>
             </>
           )}
-        </div>
+        </div>}
       </div>
       )}
 

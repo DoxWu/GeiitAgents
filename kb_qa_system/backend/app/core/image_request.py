@@ -148,20 +148,27 @@ def image_request_options(
     }
 
 
-def image_result(payload: dict) -> dict:
+def image_results(payload: dict) -> list[dict]:
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid image response")
     data = payload.get("data")
-    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
-        return data[0]
-    choices = payload.get("output", {}).get("choices", [])
-    if len(choices) == 1:
-        images = [
-            part["image"]
-            for part in choices[0]["message"]["content"]
-            if isinstance(part.get("image"), str)
-        ]
-        if len(images) == 1:
-            return {"url": images[0]}
-    raise ValueError("Invalid image response")
+    if isinstance(data, list):
+        candidates = [item for item in data[:8] if isinstance(item, dict)]
+    else:
+        output = payload.get("output") or {}
+        choices = output.get("choices") if isinstance(output, dict) else None
+        candidates = []
+        for choice in choices if isinstance(choices, list) else []:
+            message = choice.get("message") if isinstance(choice, dict) else None
+            parts = message.get("content") if isinstance(message, dict) else None
+            for part in parts if isinstance(parts, list) else []:
+                if isinstance(part, dict) and isinstance(part.get("image"), str):
+                    candidates.append({"url": part["image"]})
+                    if len(candidates) == 8:
+                        return candidates
+    if not candidates:
+        raise ValueError("Invalid image response")
+    return candidates
 
 
 def image_error_message(status: int, payload: object, references: bool) -> str:

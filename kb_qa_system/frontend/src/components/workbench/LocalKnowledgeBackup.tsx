@@ -4,8 +4,8 @@ import { exportBackup, importBackup } from '@/localKnowledge/backup';
 import { commitIndex, loadIndex, SESSION_LOCK } from '@/localKnowledge/storage';
 import type { LocalIndex } from '@/localKnowledge/core';
 
-interface Props { disabled: boolean; onRestore: (index: LocalIndex) => void }
-export default function LocalKnowledgeBackup({ disabled, onRestore }: Props) {
+interface Props { indexPassword?: () => string | undefined; onBusy?: (value: boolean) => void; disabled: boolean; onRestore: (index: LocalIndex) => void }
+export default function LocalKnowledgeBackup({ disabled, onRestore, indexPassword, onBusy }: Props) {
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false);
@@ -22,17 +22,17 @@ export default function LocalKnowledgeBackup({ disabled, onRestore }: Props) {
     });
   }
   async function run(action: () => Promise<void>) {
-    setBusy(true); setError(''); setMessage('');
+    onBusy?.(true); setBusy(true); setError(''); setMessage('');
     try { await action(); }
     catch (e) { setError(e instanceof Error ? e.message : '备份操作失败，原知识库未更改。'); }
-    finally { setBusy(false); setPassword(''); setConfirmation(''); }
+    finally { onBusy?.(false); setBusy(false); setPassword(''); setConfirmation(''); }
   }
   async function download() {
     setPreview(null);
     await run(async () => {
       if (password !== confirmation) throw new Error('两次备份口令不一致。');
       const blob = await locked(async () => {
-        const current = await loadIndex();
+        const current = await loadIndex(indexPassword?.());
         if (!current) throw new Error('当前没有可导出的本地知识库。');
         return exportBackup(current, password);
       });
@@ -48,7 +48,7 @@ export default function LocalKnowledgeBackup({ disabled, onRestore }: Props) {
     setPreview(null);
     await run(async () => {
       const result = await locked(async () => {
-        const current = await loadIndex();
+        const current = await loadIndex(indexPassword?.());
         return { index: await importBackup(file, password), expected: current?.revision ?? null };
       });
       if (token !== sequence.current) return;
@@ -59,7 +59,7 @@ export default function LocalKnowledgeBackup({ disabled, onRestore }: Props) {
     if (!preview) return;
     const target = preview;
     await run(async () => {
-      await locked(() => commitIndex(target.index, target.expected));
+      await locked(() => indexPassword?.() ? commitIndex(target.index, target.expected, indexPassword()) : commitIndex(target.index, target.expected));
       onRestore(target.index); setPreview(null);
       setMessage('本地知识库已恢复。模型保持关闭，需手动启用；模型缓存单独管理。');
     });

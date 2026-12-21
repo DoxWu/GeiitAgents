@@ -34,7 +34,7 @@ export function BatchActionBar() {
   const [batchMoveOpen, setBatchMoveOpen] = useState(false);
 
   const selectedCount = selectedDocIds.size;
-  const allSelected = documents.length > 0 && selectedCount === documents.length;
+  const allSelected = selectedCount > 0 && selectedCount === documents.filter(doc => doc.can_manage).length;
 
   /** 处理批量删除 */
   async function handleBatchDelete() {

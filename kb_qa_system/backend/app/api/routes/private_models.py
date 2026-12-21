@@ -2,23 +2,49 @@
 
 import json
 from contextlib import aclosing
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from app.api.deps import get_current_active_user
-from app.core.rate_limit import rate_limit
 from app.core.config import settings
-from app.services.request_concurrency import concurrency_limit
-from app.schemas.private_model import AccountCompletion, PrivateCompletion, PrivateImageGeneration, PrivateModelList
-from app.services.private_model import PrivateModelError, complete_private, stream_private, list_private_models, generate_private_image
-from app.services.account_model import account_model_status, can_use_account_model, complete_account, stream_account
+from app.core.rate_limit import rate_limit
+from app.models.user import User
+from app.schemas.image_generation import ImageRecoveryRequest, ServerImageRequest
 from app.schemas.office_tools import AccountToolCompletion, PrivateToolCompletion
+from app.schemas.private_model import (
+    AccountCompletion,
+    PrivateCompletion,
+    PrivateImageGeneration,
+    PrivateModelList,
+)
+from app.services.account_model import (
+    account_model_status,
+    account_vision_name,
+    can_use_account_model,
+    complete_account,
+    complete_account_vision,
+    stream_account,
+)
 from app.services.office_tools import complete_account_tools, complete_private_tools
-from app.schemas.image_generation import ServerImageRequest
-from app.services.server_image_generation import ImageGenerationError, configured_image_endpoints, generate_server_image
+from app.services.private_model import (
+    PrivateModelError,
+    complete_private,
+    generate_private_image,
+    list_private_models,
+    stream_private,
+)
+from app.services.request_concurrency import concurrency_limit
+from app.services.server_image_generation import (
+    ImageGenerationError,
+    configured_image_endpoints,
+    generate_server_image,
+    recover_server_image,
+)
 
+ActiveUser = Annotated[User, Depends(get_current_active_user)]
 router = APIRouter(prefix="/private-models", tags=["个人模型"])
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 STREAM_HEADERS = {**NO_STORE, "X-Accel-Buffering": "no"}
@@ -43,7 +69,7 @@ async def read_payload(request: Request, schema, max_bytes: int = 1024 * 1024):
 
 @router.post("/tools/complete", dependencies=[
     Depends(get_current_active_user), Depends(rate_limit("private_model_tools", per_minute=20)),
-    Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
 async def private_tools(request: Request):
@@ -56,10 +82,10 @@ async def private_tools(request: Request):
 
 @router.post("/account/tools/complete", dependencies=[
     Depends(rate_limit("account_model_tools", per_minute=20)),
-    Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
-async def account_tools(request: Request, user=Depends(get_current_active_user)):
+async def account_tools(request: Request, user: ActiveUser):
     if not can_use_account_model(user):
         raise HTTPException(403, "当前账号无权使用云端模型。", headers=NO_STORE)
     data = await read_payload(request, AccountToolCompletion)
@@ -71,7 +97,7 @@ async def account_tools(request: Request, user=Depends(get_current_active_user))
 
 @router.post("/models", dependencies=[
     Depends(get_current_active_user), Depends(rate_limit("private_model_list", per_minute=20)),
-    Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
 async def model_list(request: Request):
@@ -88,7 +114,7 @@ async def model_list(request: Request):
 
 @router.post("/images/generate", dependencies=[
     Depends(get_current_active_user), Depends(rate_limit("private_model_image", per_minute=5)),
-    Depends(concurrency_limit("image", per_user=settings.IMAGE_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("image", queue=True, per_user=settings.IMAGE_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.IMAGE_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
 async def generate_image(request: Request):
@@ -107,24 +133,37 @@ async def server_image_models():
 
 @router.post("/server-images/generate", dependencies=[
     Depends(get_current_active_user), Depends(rate_limit("server_image_generate", per_minute=5)),
-    Depends(concurrency_limit("image", per_user=settings.IMAGE_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("image", queue=True, per_user=settings.IMAGE_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.IMAGE_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
-async def generate_server_configured_image(request: Request):
+async def generate_server_configured_image(request: Request, user: ActiveUser):
     data = await read_payload(request, ServerImageRequest, 5 * 1024 * 1024)
     if not data.consent:
         raise HTTPException(400, "发送图片描述及参考图到服务端模型前需要明确授权。", headers=NO_STORE)
     try:
         output = {key: getattr(data, key) for key in ('output_format', 'frame_count', 'frame_duration_ms') if getattr(data, key) is not None}
-        result = await generate_server_image(data.endpoint_id, data.prompt, data.size, data.reference_images, **output)
+        result = await generate_server_image(data.endpoint_id, data.prompt, data.size, data.reference_images, user_id=user.id, fallback_id=data.fallback_id, **output)
         return JSONResponse(result, headers=NO_STORE)
+    except ImageGenerationError as exc:
+        raise HTTPException(502, str(exc), headers=NO_STORE) from None
+
+
+@router.post("/server-images/recover", dependencies=[
+    Depends(rate_limit("server_image_recover", per_minute=10)),
+    Depends(concurrency_limit("image", queue=True, per_user=settings.IMAGE_MAX_CONCURRENT_PER_USER,
+                               global_limit=settings.IMAGE_MAX_CONCURRENT_GLOBAL), scope="request"),
+])
+async def recover_image(request: Request, user: ActiveUser):
+    data = await read_payload(request, ImageRecoveryRequest, 1024)
+    try:
+        return JSONResponse(await recover_server_image(user.id, data.ticket), headers=NO_STORE)
     except ImageGenerationError as exc:
         raise HTTPException(502, str(exc), headers=NO_STORE) from None
 
 
 @router.post("/complete", dependencies=[
     Depends(get_current_active_user), Depends(rate_limit("private_model", per_minute=20)),
-    Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
 async def complete(request: Request):
@@ -139,7 +178,7 @@ async def complete(request: Request):
 
 @router.post("/complete/stream", dependencies=[
     Depends(get_current_active_user), Depends(rate_limit("private_model", per_minute=20)),
-    Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
 async def complete_stream(request: Request):
@@ -162,17 +201,34 @@ async def complete_stream(request: Request):
 
 
 @router.get("/account", dependencies=[Depends(rate_limit("account_model_status", per_minute=60))])
-async def account_status(user=Depends(get_current_active_user)):
+async def account_status(user: ActiveUser):
     result = await account_model_status() if can_use_account_model(user) else {"available": False}
+    if result.get('available') and (vision := account_vision_name()):
+        result = {**result, 'vision_model': vision}
     return JSONResponse(result, headers=NO_STORE)
+
+
+@router.post("/account/vision", dependencies=[
+    Depends(rate_limit("account_model", per_minute=20)),
+    Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+                               global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
+])
+async def account_vision(request: Request, user: ActiveUser):
+    if not can_use_account_model(user):
+        raise HTTPException(403, "当前账号无权使用云端模型。")
+    data = await read_payload(request, AccountCompletion, 6 * 1024 * 1024)
+    try:
+        return JSONResponse(await complete_account_vision(data), headers=NO_STORE)
+    except PrivateModelError as exc:
+        raise HTTPException(exc.status, str(exc), headers=NO_STORE) from None
 
 
 @router.post("/account/complete", dependencies=[
     Depends(rate_limit("account_model", per_minute=20)),
-    Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
-async def account_complete(request: Request, user=Depends(get_current_active_user)):
+async def account_complete(request: Request, user: ActiveUser):
     if not can_use_account_model(user):
         raise HTTPException(403, "当前账号无权使用云端模型。")
     data = await read_payload(request, AccountCompletion, 6 * 1024 * 1024)
@@ -184,10 +240,10 @@ async def account_complete(request: Request, user=Depends(get_current_active_use
 
 @router.post("/account/complete/stream", dependencies=[
     Depends(rate_limit("account_model", per_minute=20)),
-    Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+    Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
 ])
-async def account_complete_stream(request: Request, user=Depends(get_current_active_user)):
+async def account_complete_stream(request: Request, user: ActiveUser):
     if not can_use_account_model(user):
         raise HTTPException(403, "当前账号无权使用云端模型。")
     data = await read_payload(request, AccountCompletion, 6 * 1024 * 1024)

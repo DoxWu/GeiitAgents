@@ -297,3 +297,23 @@ it('aborts an authorized account workflow on logout and rejects late completion'
   finish({ content: 'late', model: 'fixture' }); await rejected;
   expect(store.getState().artifacts).toHaveLength(0); expect(store.getState().taskRuns[0].status).toBe('cancelled');
 });
+
+it('maps future CSV events, rejects stale approvals and ignores replay after another result and restart', async () => {
+  const w = await definition();
+  await store.getState().saveWorkflowSchedule({ id: 'inbox', workflowId: w.id, workflowRevision: w.revision,
+    kind: 'event', eventName: 'reference.added', eventInput: 'csv', input: { reference: '', csv: '' },
+    enabled: true, status: 'enabled', profileId: '', updatedAt: new Date().toISOString() });
+  const a = await store.getState().saveReferenceDocument('a.csv', input.csv);
+  await vi.waitFor(() => expect(store.getState().workflowSchedules[0].lastEventId).toBeTruthy());
+  await store.getState().saveReferenceDocument('broken.csv', 'not csv');
+  await vi.waitFor(() => expect(store.getState().workflowSchedules[0].status).toBe('error'));
+  await store.getState().saveReferenceDocument('b.csv', 'month,sales\nFeb,25');
+  const [bad, next] = store.getState().workflowSchedules[0].pendingEvents!;
+  await expect(store.getState().runWorkflowSchedule('inbox', true, next.id)).rejects.toThrow('已改变');
+  await store.getState().skipWorkflowEvent('inbox', bad.id);
+  await vi.waitFor(() => expect(store.getState().workflowSchedules[0].pendingEvents).toEqual([]), { timeout: 3000 });
+  expect(store.getState().taskRuns.map(t => t.workflow?.input.csv)).toEqual(['month,sales\nFeb,25', input.csv]);
+  await store.getState().lock(); await store.getState().unlock('1234');
+  await store.getState().triggerWorkflowEvent('reference.added', { sourceId: a });
+  expect(store.getState().taskRuns).toHaveLength(2);
+});

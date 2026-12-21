@@ -246,15 +246,29 @@ class PermissionService:
         if document is None:
             return False
 
-        # 只有上传者能管理自己的文档
-        if document.visibility == VISIBILITY_ORGANIZATION and document.organization_id is not None:
-            member = db.query(OrganizationMembership).join(
-                Organization, Organization.id == OrganizationMembership.organization_id
-            ).filter(OrganizationMembership.organization_id == document.organization_id,
-                     OrganizationMembership.user_id == user_id,
-                     OrganizationMembership.status == "active", Organization.is_active.is_(True)).first()
-            return bool(member and (document.user_id == user_id or member.role == "org_admin"))
-        return document.user_id == user_id
+        return self.describe_documents(db, user_id, [document])[0].can_manage
+
+    def describe_documents(self, db: Session, user_id: int, documents: list[Document], is_superuser: bool = False) -> list[Document]:
+        """Use the same management rule for action endpoints and list/detail views."""
+        org_ids = {doc.organization_id for doc in documents if doc.visibility == VISIBILITY_ORGANIZATION}
+        scopes = {}
+        if org_ids:
+            rows = db.query(Organization.id, Organization.name, OrganizationMembership.role).outerjoin(
+                OrganizationMembership,
+                (OrganizationMembership.organization_id == Organization.id)
+                & (OrganizationMembership.user_id == user_id)
+                & (OrganizationMembership.status == "active")
+                & Organization.is_active.is_(True),
+            ).filter(Organization.id.in_(org_ids)).all()
+            scopes = {key: (name, role) for key, name, role in rows}
+        for doc in documents:
+            is_org = doc.visibility == VISIBILITY_ORGANIZATION
+            name, role = scopes.get(doc.organization_id, (None, None)) if is_org else (None, None)
+            doc.organization_name = name
+            doc.can_manage = bool(is_superuser or (
+                (role == "org_admin" or (role and doc.user_id == user_id)) if is_org else doc.user_id == user_id
+            ))
+        return documents
 
     # ============================================
     # 公共文档库管理权限

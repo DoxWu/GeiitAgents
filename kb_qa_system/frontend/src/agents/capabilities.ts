@@ -9,16 +9,18 @@ export interface CapabilityResource {
   localPackage?: { id: string; ecosystem: 'npm' | 'python'; name: string; version: string; entryPoints: string[] };
   localConnectionId?: string; localEntryPoint?: string; localArgs?: string[]; localEnv?: Record<string, string>;
   localInputMode?: 'fields' | 'json';
+  localSchemaHash?: string;
   sharedId?: string;
 }
 export function validateCapability(value: unknown): CapabilityResource {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('能力资源格式无效。');
   const r = value as CapabilityResource;
-  if (Object.keys(r).some(k => !['id', 'name', 'kind', 'version', 'description', 'content', 'fn', 'endpoint', 'toolName', 'inputFields', 'outputFields', 'transport', 'localPackage', 'localConnectionId', 'localEntryPoint', 'localArgs', 'localEnv', 'localInputMode', 'sharedId'].includes(k))
+  if (Object.keys(r).some(k => !['id', 'name', 'kind', 'version', 'description', 'content', 'fn', 'endpoint', 'toolName', 'inputFields', 'outputFields', 'transport', 'localPackage', 'localConnectionId', 'localEntryPoint', 'localArgs', 'localEnv', 'localInputMode', 'localSchemaHash', 'sharedId'].includes(k))
     || typeof r.id !== 'string' || !/^[\da-f-]{36}$/i.test(r.id) || typeof r.name !== 'string' || !r.name.trim() || r.name.length > 100
     || !['tool', 'skill', 'mcp'].includes(r.kind) || !Number.isSafeInteger(r.version) || r.version < 1 || r.version > 1000000
     || typeof r.description !== 'string' || r.description.length > 300 || typeof r.content !== 'string' || r.content.length > 5000
     || r.sharedId !== undefined && (typeof r.sharedId !== 'string' || !/^[\da-f-]{36}$/i.test(r.sharedId))) throw new Error('能力资源字段无效。');
+  if (r.localSchemaHash !== undefined && (r.kind !== 'mcp' || r.transport !== 'stdio' || typeof r.localSchemaHash !== 'string' || !/^[a-f0-9]{64}$/.test(r.localSchemaHash))) throw new Error('本机 MCP 字段快照无效。');
   if (r.kind === 'tool') validateFunction(r.fn);
   else if (r.fn !== undefined) throw new Error('只有工具资源可包含函数。');
   if (r.kind === 'mcp') {

@@ -1,8 +1,9 @@
 """Capability approval, visibility and per-call authorization."""
 import asyncio
 import json
+from typing import Annotated
 from uuid import uuid4
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -54,7 +55,9 @@ def output(item):
 
 
 @router.get("")
-def list_resources(db: Session = Depends(get_db), user=Depends(get_current_active_user)):
+def list_resources(db: Session = Depends(get_db), user=Depends(get_current_active_user), *, offset: Annotated[int, Query(ge=0)] = 0,
+        q: Annotated[str, Query(max_length=100)] = "", limit: Annotated[int, Query(ge=1, le=100)] = 100,
+        organization_id: Annotated[int | None, Query(ge=0)] = None):
     # Visibility is checked before the bounded response, including owners who left an organization.
     orgs = [row[0] for row in db.query(OrganizationMembership.organization_id).join(Organization).filter(
         OrganizationMembership.user_id == user.id, OrganizationMembership.status == "active", Organization.is_active.is_(True)).all()]
@@ -64,7 +67,12 @@ def list_resources(db: Session = Depends(get_db), user=Depends(get_current_activ
         query = query.join(User, User.id == SharedCapability.owner_id).filter(User.is_active.is_(True))
         admin_orgs = [oid for oid in orgs if can_review(db, user, oid)]
         query = query.filter(or_(SharedCapability.status == "published", SharedCapability.owner_id == user.id, SharedCapability.organization_id.in_(admin_orgs)))
-    return [output(item) for item in query.order_by(SharedCapability.created_at.desc()).limit(100).all()]
+    if organization_id is not None:
+        query = query.filter(SharedCapability.organization_id == (organization_id or None))
+    if q.strip():
+        query = query.filter(SharedCapability.definition.icontains(q.strip(), autoescape=True))
+    rows = query.order_by(SharedCapability.created_at.desc(), SharedCapability.id).offset(offset).limit(limit).all()
+    return [output(item) for item in rows]
 
 
 @router.post("", status_code=201)

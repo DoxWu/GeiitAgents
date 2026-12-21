@@ -138,13 +138,13 @@ async def test_server_fallback_keeps_references_when_protocol_changes(monkeypatc
         if len(calls) == 1:
             assert request.url.path == IMAGE_EDIT_PATH
             assert json.loads(request.content)['input']['messages'][0]['content'][0]['image'] == REFERENCE
-            return httpx.Response(503)
+            return httpx.Response(429)
         assert request.url.path == '/v1/images/edits' and PNG in request.content
         return httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(PNG).decode()}]})
 
     original = httpx.AsyncClient
     monkeypatch.setattr(server_image_generation.httpx, 'AsyncClient', lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs))
-    result = await server_image_generation.generate_server_image('primary', 'edit', reference_images=[REFERENCE])
+    result = await server_image_generation.generate_server_image('primary', 'edit', reference_images=[REFERENCE], fallback_id='fallback')
     assert result['data_url'] == REFERENCE and len(calls) == 2
 
 

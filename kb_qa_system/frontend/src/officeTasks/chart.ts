@@ -29,7 +29,8 @@ function hasControl(value: string): boolean {
 
 // Small bounded RFC-style CSV reader. Never execute spreadsheet expressions or
 // guess separators, numeric locales, missing values or aggregations.
-export function parseChartCsv(source: string): ChartData {
+export const MAX_SOURCE_ROWS = 2000;
+export function parseChartCsv(source: string, forImport = false): ChartData {
   if (!source.trim() || source.length > 100000 || hasControl(source)) throw new Error('CSV 需要非空 UTF-8 文本，最多 100000 个字符，不含控制字符。');
   const csv = source.replace(/^\uFEFF/, '');
   const records: string[][] = [];
@@ -41,7 +42,7 @@ export function parseChartCsv(source: string): ChartData {
   }
   function endRow() {
     endField(); records.push(row); row = [];
-    if (records.length > 51) throw new Error('图表最多 50 条数据，请先筛选后导入。');
+    if (records.length > (forImport ? MAX_SOURCE_ROWS : 50) + 1) throw new Error(forImport ? '原表最多 2000 条数据，请缩小选区。' : '图表最多 50 条数据，请先筛选或汇总原表。');
   }
   for (let i = 0; i < csv.length; i++) {
     const char = csv[i];
@@ -68,11 +69,11 @@ export function parseChartCsv(source: string): ChartData {
   return { headers, rows };
 }
 
-export function checkChart(input: ChartInput): CheckedChart {
+export function checkChart(input: ChartInput, forImport = false): CheckedChart {
   const clean: ChartInput = { ...input, title: input.title.trim(), unit: input.unit.trim() };
   if (!clean.title || clean.title.length > 80 || clean.unit.length > 20 || /[\r\n\t]/.test(clean.title + clean.unit) || hasControl(clean.title + clean.unit)) throw new Error('图表标题需要 1–80 字符，单位最多 20 字符，不能包含换行或控制字符。');
   if (!['bar', 'horizontal_bar', 'line', 'pie', 'scatter'].includes(clean.chartType)) throw new Error('请选择有效的图表类型。');
-  const data = parseChartCsv(clean.csv);
+  const data = parseChartCsv(clean.csv, forImport);
   const requestedColumns = clean.valueColumns === undefined ? [clean.valueColumn] : clean.valueColumns;
   if (!Array.isArray(requestedColumns) || requestedColumns.length < 1 || requestedColumns.length > MAX_CHART_SERIES) throw new Error(`请选择 1–${MAX_CHART_SERIES} 个数值系列。`);
   const valueColumns = [...requestedColumns];

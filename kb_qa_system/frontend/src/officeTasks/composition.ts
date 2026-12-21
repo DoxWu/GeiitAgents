@@ -10,22 +10,30 @@ export const LEGACY_IMAGE_CANVAS: ImageCanvas = { width: 1536, height: 864, back
 export interface AnimationBrief { action: string; motion: string; loop: 'seamless' | 'pingpong' | 'once' }
 export const DEFAULT_ANIMATION: AnimationBrief = { action: '主体轻轻上下漂浮，完成一次自然眨眼后回到起始姿态', motion: '缓慢、平滑，固定镜头和背景', loop: 'seamless' };
 export interface ImageStudioDraft { prompt: string; finalPrompt?: string; shapes: CompositionShape[]; references: WorkImage[]; canvas?: ImageCanvas; result?: GeneratedWorkImage; output?: ImageOutputOptions; animation?: AnimationBrief }
-export interface ImageStudioTask { id: string; name: string; updatedAt: string; draft: ImageStudioDraft }
+export interface ImageReceipt { model: string; prompt: string; createdAt: string }
+export interface ImageStudioTask { receipt?: ImageReceipt; versions?: Array<ImageReceipt & { image: GeneratedWorkImage }>; id: string; name: string; updatedAt: string; draft: ImageStudioDraft }
 export function validateImageTasks(value: unknown): ImageStudioTask[] {
   if (!Array.isArray(value) || value.length > 50) throw new Error('最多保存50个图片任务。');
   const ids = new Set<string>();
   for (const task of value) {
-    if (!task || typeof task !== 'object' || Object.keys(task).some(k => !['id', 'name', 'updatedAt', 'draft'].includes(k))
+    if (!task || typeof task !== 'object' || Object.keys(task).some(k => !['id', 'name', 'updatedAt', 'draft', 'versions', 'receipt'].includes(k))
       || typeof task.id !== 'string' || !task.id || task.id.length > 100 || ids.has(task.id)
       || typeof task.name !== 'string' || !task.name.trim() || task.name.length > 100
       || typeof task.updatedAt !== 'string' || !Number.isFinite(Date.parse(task.updatedAt))) throw new Error('图片任务无效。');
+    if (task.versions !== undefined && (!Array.isArray(task.versions) || task.versions.length > 10)) throw new Error('历史图片版本无效。');
+    for (const item of [...(task.versions ?? []), ...(task.receipt ? [task.receipt] : [])]) {
+      if (!item || Object.keys(item).some(k => !['image','model','prompt','createdAt'].includes(k)) || typeof item.model !== 'string' || item.model.length > 300 || typeof item.prompt !== 'string' || item.prompt.length > 6000 || typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) throw new Error('生图历史信息无效。');
+      if (item !== task.receipt) validateGeneratedImageAsset(item.image);
+      else if ('image' in item) throw new Error('生图记录无效。');
+    }
     validateImageStudio(task.draft); ids.add(task.id);
   }
   return structuredClone(value);
 }
 export function imageStudioBytes(data: { imageDraft?: ImageStudioDraft | null; imageTasks?: ImageStudioTask[] }): number {
   return [...(data.imageDraft ? [data.imageDraft] : []), ...(data.imageTasks ?? []).map(task => task.draft)]
-    .flatMap(draft => [...draft.references, ...(draft.result ? [draft.result] : [])]).reduce((sum, image) => sum + image.bytes, 0);
+    .flatMap(draft => [...draft.references, ...(draft.result ? [draft.result] : [])]).reduce((sum, image) => sum + image.bytes, 0)
+    + (data.imageTasks ?? []).flatMap(task => task.versions ?? []).reduce((n, v) => n + v.image.bytes, 0);
 }
 export function imageCanvas(value?: ImageCanvas): ImageCanvas {
   const canvas = value ?? LEGACY_IMAGE_CANVAS;

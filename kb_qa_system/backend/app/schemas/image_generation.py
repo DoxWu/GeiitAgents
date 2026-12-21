@@ -48,7 +48,13 @@ class ImageGenerationOptions(BaseModel):
 class ServerImageRequest(ImageGenerationOptions):
     model_config = ConfigDict(extra="forbid")
     endpoint_id: str = Field(min_length=1, max_length=40)
-    consent: bool
+    consent: bool = Field(strict=True)
+    fallback_id: str | None = Field(None, min_length=1, max_length=40)
+
+
+class ImageRecoveryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ticket: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
 
 
 class ServerImageEndpoint(BaseModel):

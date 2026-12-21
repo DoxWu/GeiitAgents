@@ -36,13 +36,20 @@ export function imageRequest(baseUrl: string, model: string, prompt: string, siz
   return { url: `${baseUrl}/images/edits`, body, json: false };
 }
 
-export function imageResult(payload: unknown): { b64_json?: unknown; url?: unknown } {
+export function imageResults(payload: unknown): { b64_json?: unknown; url?: unknown }[] {
   const value = payload as { data?: { b64_json?: unknown; url?: unknown }[]; output?: { choices?: { message?: { content?: { image?: unknown }[] } }[] } };
-  if (Array.isArray(value?.data) && value.data.length === 1 && value.data[0]) return value.data[0];
+  if (Array.isArray(value?.data)) return value.data.slice(0, 8).filter(item => !!item && typeof item === 'object');
   const choices = value?.output?.choices;
-  const images = choices?.length === 1 ? choices[0].message?.content?.filter(part => typeof part.image === 'string') : undefined;
-  if (images?.length === 1) return { url: images[0].image };
-  throw new Error('图片服务没有返回可用图片。');
+  if (!Array.isArray(choices)) return [];
+  const images = [];
+  for (const choice of choices) {
+    const parts = choice?.message?.content;
+    if (Array.isArray(parts)) for (const part of parts) if (typeof part?.image === 'string') {
+      images.push({ url: part.image });
+      if (images.length === 8) return images;
+    }
+  }
+  return images;
 }
 
 export const IMAGE_REQUEST_ERRORS: Record<string, string> = {

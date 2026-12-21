@@ -78,6 +78,7 @@ function ReminderWorkspace({ email, owner }: { email: string; owner: string }) {
   const [draft, setDraft] = useState<ReminderDraft>(() => useWorkbenchStore.getState().reminderDrafts.find(item => item.owner === owner) || { owner, form: reminderForm(), updatedAt: new Date().toISOString() });
   const editing = draft.original ? { original: draft.original, resume: draft.form.reactivate } : undefined, conflict = Boolean(draft.conflict);
   const [filters, setFilters] = useState<ReminderFilters>({}), [filterInput, setFilterInput] = useState<ReminderFilters>({});
+  const [refreshedAt, setRefreshedAt] = useState<Date>();
   const [capabilities, setCapabilities] = useState<PersonalCapabilities | null>(null);
   const [reminders, setReminders] = useState<ServerReminder[]>([]);
   const [reminderPage, setReminderPage] = useState<PageInfo | null>(null), [reminderCursors, setReminderCursors] = useState<(number | undefined)[]>([undefined]);
@@ -112,8 +113,8 @@ function ReminderWorkspace({ email, owner }: { email: string; owner: string }) {
       if (!mounted.current || epoch !== token.current) return;
       const failures: string[] = [];
       if (capsResult.status === 'fulfilled') setCapabilities(capsResult.value);
-      else failures.push(`提醒能力查询失败：${messageFor(capsResult.reason)}`);
-      if (rowsResult.status === 'fulfilled') { setReminders(rowsResult.value.items); setReminderPage(rowsResult.value); }
+      else { setCapabilities(null); failures.push(`提醒能力查询失败：${messageFor(capsResult.reason)}`); }
+      if (rowsResult.status === 'fulfilled') { setReminders(rowsResult.value.items); setReminderPage(rowsResult.value); setRefreshedAt(new Date()); }
       else failures.push(`提醒列表查询失败：${messageFor(rowsResult.reason)}`);
       setError(failures.join('；'));
     })
@@ -142,7 +143,7 @@ function ReminderWorkspace({ email, owner }: { email: string; owner: string }) {
     setExpanded(null); setDeliveryPage(null);
   }
   function firstPage(page: PersonalPage<ServerReminder>) {
-    setReminders(page.items); setReminderPage(page); setReminderCursors([undefined]);
+    setReminders(page.items); setReminderPage(page); setRefreshedAt(new Date()); setReminderCursors([undefined]);
     setDeliveries({}); setDeliveryPage(null); setExpanded(null);
   }
   function edit(item: ServerReminder, resume = false) {
@@ -156,7 +157,7 @@ function ReminderWorkspace({ email, owner }: { email: string; owner: string }) {
       if (!live()) return;
       const failures: string[] = [];
       if (capsResult.status === 'fulfilled') setCapabilities(capsResult.value);
-      else failures.push(`提醒能力查询失败：${messageFor(capsResult.reason)}`);
+      else { setCapabilities(null); failures.push(`提醒能力查询失败：${messageFor(capsResult.reason)}`); }
       if (rowsResult.status === 'fulfilled') firstPage(rowsResult.value);
       else failures.push(`提醒列表查询失败：${messageFor(rowsResult.reason)}`);
       if (failures.length) throw new Error(failures.join('；'));
@@ -180,7 +181,7 @@ function ReminderWorkspace({ email, owner }: { email: string; owner: string }) {
     const cursors = direction === 1 ? [...reminderCursors, reminderPage.next_cursor!] : reminderCursors.slice(0, -1);
     await perform(async live => {
       const page = await listServerReminders(cursors.at(-1), reminderPage.snapshot_id, filters);
-      if (live()) { setReminders(page.items); setReminderPage(page); setReminderCursors(cursors); setDeliveries({}); setDeliveryPage(null); setExpanded(null); }
+      if (live()) { setReminders(page.items); setReminderPage(page); setRefreshedAt(new Date()); setReminderCursors(cursors); setDeliveries({}); setDeliveryPage(null); setExpanded(null); }
     });
   }
   function blank() { setDraft({ owner, form: reminderForm(), updatedAt: new Date().toISOString() }); setDraftDirty(false); setEditorVersion(value => value + 1); }
@@ -300,14 +301,15 @@ function ReminderWorkspace({ email, owner }: { email: string; owner: string }) {
       <div>
         <p className="mb-3 break-words text-xs text-ink-secondary">收件人固定为当前账号邮箱：{email}。时间按表单所选时区输入；本机笔记和待办不会自动上传。</p>
         {capabilities && !capabilities.email_reminders_enabled && <p className="mb-3 border border-line p-3 text-sm text-ink-secondary">邮件提醒功能当前未启用。管理员需同时开启邮件和提醒配置。</p>}
+        {!busy && !capabilities?.email_reminders_enabled && <p className="mb-3 text-xs text-ink-secondary">当前仅可编辑本机草稿，刷新确认服务可用后再提交。</p>}
         <ReminderTemplates owner={owner} form={draft.form} disabled={busy || Boolean(draft.attempt)} onApply={changeForm} />
         <p className="mb-3 text-xs text-ink-secondary" aria-label="提醒草稿保存状态">{storageError ? '本机草稿尚未确认保存，请重试保存后再提交。' : draftSaving ? '正在保存本机草稿…' : draftDirty ? '草稿已加密保存在本机，可刷新或锁库后继续。' : '输入会自动保存为本机加密草稿；提交才会发送到服务器。'}</p>
         {(draftSaving || storageError) && <button className="work-command mb-3" disabled={busy} onClick={() => void perform(async () => { await useWorkbenchStore.getState().flushReminderDraft(); })}>保存本机草稿</button>}
         {draft.attempt && <section aria-label="待核查提交" className="mb-4 border border-line p-3 text-sm"><p>上次提交尚未确认。先核查或重试原提交，避免重复创建或覆盖；不会自动重发。</p><div className="mt-2 flex flex-wrap gap-2"><button className="work-command" disabled={busy} onClick={() => void inspectAttempt()}>核查上次提交</button><button className="work-command" disabled={busy} onClick={() => void inspectAttempt(true)}>重试同一提交</button></div></section>}
-        <ReminderEditor key={editorVersion} original={editing?.original} form={draft.form} onChange={changeForm} disabled={busy || Boolean(draft.attempt) || (!editing && !capabilities?.email_reminders_enabled)} conflict={conflict} onSave={save} onReload={() => void reloadEditor()} onCancel={() => void discardDraft()} />
+        <ReminderEditor key={editorVersion} original={editing?.original} form={draft.form} onChange={changeForm} disabled={busy || Boolean(draft.attempt)} submitDisabled={!capabilities?.email_reminders_enabled} conflict={conflict} onSave={save} onReload={() => void reloadEditor()} onCancel={() => void discardDraft()} />
         {draftDirty && <button className="work-command mt-3" disabled={busy} onClick={() => void discardDraft()}>放弃本机草稿</button>}
       </div>
-      <div><h2 className="font-semibold">已安排提醒</h2><p className="mt-2 text-xs text-ink-secondary">按创建顺序从新到旧，每页最多 20 条。刷新查看新记录；已打开的编辑草稿会保留。</p>
+      <div><h2 className="font-semibold">已安排提醒</h2><p className="mt-2 text-xs text-ink-secondary">服务器列表 · {refreshedAt ? `上次刷新 ${refreshedAt.toLocaleString()}` : '暂未同步'}。按创建顺序从新到旧，每页最多 20 条。刷新查看新记录；已打开的编辑草稿会保留。</p>
         <form className="mt-3 grid gap-2" onSubmit={event => { event.preventDefault(); void perform(async live => { const page = await listServerReminders(undefined, undefined, filterInput); if (live()) { firstPage(page); setFilters({ ...filterInput }); } }); }}><fieldset disabled={busy} className="grid min-w-0 gap-2">
           <label className="work-label">搜索提醒<input className="work-input" maxLength={200} placeholder="搜索主题或正文" value={filterInput.q || ''} onChange={event => setFilterInput({ ...filterInput, q: event.target.value })} /></label>
           <div className="grid grid-cols-2 gap-2"><label className="work-label">筛选状态<select className="work-input" value={filterInput.status || ''} onChange={event => setFilterInput({ ...filterInput, status: event.target.value as ReminderFilters['status'] || undefined })}><option value="">全部状态</option>{Object.entries(statusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="work-label">筛选重复规则<select className="work-input" value={filterInput.recurrence || ''} onChange={event => setFilterInput({ ...filterInput, recurrence: event.target.value as ReminderFilters['recurrence'] || undefined })}><option value="">全部规则</option>{Object.entries(recurrenceLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>

@@ -42,8 +42,8 @@ it('rejects merged cells, unsafe relationships, damaged XML and invalid shared-s
 
 it('enforces row, column, archive and compressed-expansion limits', async () => {
   const base = '<sheet name="数据" sheetId="1" r:id="rId1"/>';
-  const rows = Array.from({ length: 52 }, (_, index) => `<row r="${index + 1}"><c r="A${index + 1}" t="inlineStr"><is><t>${index ? '甲' : '分类'}</t></is></c><c r="B${index + 1}"><v>${index}</v></c></row>`).join('');
-  await expect(parseFirstXlsxSheet(await workbook(base, sheet(rows)))).rejects.toThrow('50');
+  const rows = Array.from({ length: 2002 }, (_, index) => `<row r="${index + 1}"><c r="A${index + 1}" t="inlineStr"><is><t>${index ? '甲' : '分类'}</t></is></c><c r="B${index + 1}"><v>${index}</v></c></row>`).join('');
+  await expect(parseFirstXlsxSheet(await workbook(base, sheet(rows)))).rejects.toThrow('2000');
   const columns = '<row r="1"><c r="A1" t="inlineStr"><is><t>分类</t></is></c><c r="M1" t="inlineStr"><is><t>值</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>甲</t></is></c><c r="M2"><v>1</v></c></row>';
   await expect(parseFirstXlsxSheet(await workbook(base, sheet(columns)))).rejects.toThrow('12 列');
   const tooLarge = new JSZip();

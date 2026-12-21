@@ -57,6 +57,7 @@ export default function DocumentsPage() {
   const { user } = useAuthStore();
   const isGuest = user?.user_type === "guest";
   const organizations = useOrganizationOptions();
+  const [dropTarget, setDropTarget] = useState<HTMLDivElement | null>(null);
   const [uploadOrganizationId, setUploadOrganizationId] = useState("");
   const targetOrganizationId = uploadOrganizationId ? Number(uploadOrganizationId) : undefined;
 
@@ -229,9 +230,12 @@ export default function DocumentsPage() {
               </span>
             ) : (
               <UploadZone
+                key={user?.id}
                 folderId={currentFolderId}
                 scope={currentScope}
                 organizationId={targetOrganizationId}
+                organizationName={organizations.find(o => o.id === targetOrganizationId)?.name}
+                dropTarget={dropTarget}
                 compact
               />
             )}
@@ -280,13 +284,7 @@ export default function DocumentsPage() {
                 </div>
               </div>
             ) : (
-              <div className="mx-auto max-w-2xl">
-                <UploadZone
-                  folderId={currentFolderId}
-                  scope={currentScope}
-                  organizationId={targetOrganizationId}
-                />
-              </div>
+              <div className="mx-auto max-w-2xl" ref={setDropTarget} />
             )
           ) : (
             <div className="mx-auto max-w-4xl space-y-4">

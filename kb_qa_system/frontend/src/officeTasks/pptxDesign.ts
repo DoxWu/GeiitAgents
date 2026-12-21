@@ -11,12 +11,17 @@ export interface PptxDesignSlide {
   content: string;
   topic: string;
   image?: WorkImage;
+  extraImages?: WorkImage[];
   regions?: CompositionShape[];
 }
 export interface PptxDesignDeck {
   title: string;
   theme: { primary: string; secondary: string; background: string; surface: string; text: string };
   slides: PptxDesignSlide[];
+}
+
+export function pageImages(slide: PptxDesignSlide): WorkImage[] {
+  return slide.image ? [slide.image, ...(slide.extraImages ?? [])] : [];
 }
 
 const layouts: PptxSlideLayout[] = ['title', 'bullets', 'split', 'quote', 'image', 'custom'];
@@ -32,23 +37,26 @@ export function validatePptxDesign(value: unknown): PptxDesignDeck {
     || !['primary', 'secondary', 'background', 'surface', 'text'].every(key => hex(colors[key as keyof typeof colors] ?? ''))) throw new Error('主题颜色无效。');
   if (!Array.isArray(deck.slides) || deck.slides.length < 1 || deck.slides.length > 50) throw new Error('演示文稿需要 1–50 页。');
   const ids = new Set<string>();
-  let imageBytes = 0;
+  let imageBytes = 0, imageCount = 0;
   for (const slide of deck.slides) {
-    if (!slide || Object.keys(slide).some(key => !['id', 'title', 'layout', 'content', 'topic', 'image', 'regions'].includes(key))
+    if (!slide || Object.keys(slide).some(key => !['id', 'title', 'layout', 'content', 'topic', 'image', 'extraImages', 'regions'].includes(key))
       || typeof slide.id !== 'string' || !slide.id || ids.has(slide.id) || typeof slide.title !== 'string' || !slide.title.trim() || slide.title.length > 120
       || typeof slide.content !== 'string' || slide.content.length > 12000 || slide.content.includes('\0')
       || typeof slide.topic !== 'string' || slide.topic.length > 2000 || !layouts.includes(slide.layout)) throw new Error('PPT 页面内容或版式无效。');
     ids.add(slide.id);
+    if (slide.extraImages !== undefined && (!Array.isArray(slide.extraImages) || !slide.image || slide.extraImages.length > 49)) throw new Error('本页附加图片无效。');
+    const pictures = pageImages(slide);
+    imageCount += pictures.length;
     if (slide.regions !== undefined) {
       validateShapes(slide.regions);
-      if (slide.regions.some(r => r.imageIndex !== undefined && r.imageIndex !== 0)) throw new Error('本页图片区域只能引用本页素材。');
+      if (slide.regions.some(r => r.imageIndex !== undefined && r.imageIndex >= pictures.length)) throw new Error('本页图片区域只能引用本页素材。');
     }
-    if (slide.image) {
-      if (Object.keys(slide.image).some(key => !['name', 'mimeType', 'dataUrl', 'bytes'].includes(key))) throw new Error('PPT 图片字段无效。');
-      validateGeneratedWorkImage(slide.image); imageBytes += slide.image.bytes;
+    for (const image of pictures) {
+      if (Object.keys(image).some(key => !['name', 'mimeType', 'dataUrl', 'bytes'].includes(key))) throw new Error('PPT 图片字段无效。');
+      validateGeneratedWorkImage(image); imageBytes += image.bytes;
     }
   }
-  if (deck.slides.filter(slide => slide.image).length > 50 || imageBytes > MAX_VAULT_IMAGE_BYTES) throw new Error('PPT 最多附加 50 张图片，图片总量不能超过 128 MiB。');
+  if (imageCount > 50 || imageBytes > MAX_VAULT_IMAGE_BYTES) throw new Error('PPT 最多附加 50 张图片，图片总量不能超过 128 MiB。');
   return structuredClone(deck as PptxDesignDeck);
 }
 
@@ -65,7 +73,11 @@ export async function exportDesignedPptx(value: PptxDesignDeck): Promise<Uint8Ar
     if (item.layout === 'custom') {
       for (const region of [...(item.regions ?? [])].sort((a,b) => a.layer-b.layer)) {
         const box = { x: region.x*13.333333/100, y: region.y*7.5/100, w: region.w*13.333333/100, h: region.h*7.5/100, rotate: (region.rotation+360)%360 };
-        if (region.kind === 'image' && item.image) slide.addImage({ ...box, data: item.image.dataUrl });
+        if (region.kind === 'image') {
+          const image = region.imageIndex === undefined ? undefined : pageImages(item)[region.imageIndex];
+          if (!image) throw new Error(item.title + '：请为图片区绑定素材后再导出。');
+          slide.addImage({ ...box, data: image.dataUrl });
+        }
         else if (region.kind !== 'text') slide.addShape(region.kind === 'ellipse' ? pptx.ShapeType.ellipse : region.kind === 'triangle' ? pptx.ShapeType.triangle : pptx.ShapeType.rect, { ...box, fill: { color: region.color.slice(1) }, line: { transparency: 100 } });
         if (region.text) slide.addText(region.text, { ...box, color: region.kind === 'text' ? region.color.slice(1) : deck.theme.text.slice(1), fontSize: 18, margin: 0.08, fit: 'shrink', valign: 'middle' });
       }

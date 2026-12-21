@@ -66,6 +66,7 @@ function createMockDoc(
     file_size: 1024,
     status: "completed",
     visibility: "private",
+    can_manage: true,
     folder_id: null,
     processing_step: null,
     processing_progress: 100,
@@ -237,4 +238,11 @@ describe("DocumentItem 组件", () => {
     fireEvent.click(overlay as Element);
     expect(screen.queryByText("删除")).not.toBeInTheDocument();
   });
+});
+
+
+it('向只读成员展示组织名称并隐藏管理按钮', () => {
+  render(<DocumentItem document={createMockDoc({ visibility: 'organization', organization_name: '供应支持', can_manage: false })} />);
+  expect(screen.getByText('组织 · 供应支持')).toBeInTheDocument();
+  expect(screen.queryByLabelText('更多操作')).toBeNull();
 });

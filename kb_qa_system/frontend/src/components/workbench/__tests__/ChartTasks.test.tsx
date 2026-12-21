@@ -7,10 +7,10 @@ import { checkChart } from '@/officeTasks/chart';
 import { ChartTasks } from '../ChartTasks';
 
 const { state, getState } = vi.hoisted(() => {
-  const value = { taskRuns: [] as TaskRun[], artifacts: [] as { id: string; taskId: string; kind: string; content: string; name: string; sha256?: string }[], toolRuns: [], profiles: [] as { id: string; name: string; mode: 'local' | 'relay'; capabilities?: { vision?: { state: string } } }[], startChartTask: vi.fn(), reviewChartImage: vi.fn(), extractChartImage: vi.fn(), storageError: null as string | null, unlocked: true };
+  const value = { editorProjects: [], updateProject: vi.fn(), taskRuns: [] as TaskRun[], artifacts: [] as { id: string; taskId: string; kind: string; content: string; name: string; sha256?: string }[], toolRuns: [], profiles: [] as { id: string; name: string; mode: 'local' | 'relay'; capabilities?: { vision?: { state: string } } }[], startChartTask: vi.fn(), reviewChartImage: vi.fn(), extractChartImage: vi.fn(), storageError: null as string | null, unlocked: true };
   return { state: value, getState: () => value };
 });
-vi.mock('@/store/workbenchStore', () => { const hook = () => state; Object.assign(hook, { getState }); return { useWorkbenchStore: hook }; });
+vi.mock('@/store/workbenchStore', () => { const hook = () => state; Object.assign(hook, { getState }); return { useWorkbenchStore: hook, ACCOUNT_MODEL_ID: 'account' }; });
 vi.mock('@/hooks/useWorkbenchFence', () => ({ useWorkbenchFence: () => () => () => state.unlocked }));
 vi.mock('@/officeTasks/chartImage', () => ({ chartSvgToPng: vi.fn(async () => ({ name: 'chart.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,iVBORw0KGgo=', bytes: 8 })) }));
 beforeEach(() => { state.unlocked = true; state.taskRuns = []; state.artifacts = []; state.profiles = []; state.startChartTask.mockReset().mockResolvedValue('chart:fixture'); state.reviewChartImage.mockReset().mockResolvedValue(undefined); state.extractChartImage.mockReset(); vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:fixture'); vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {}); });

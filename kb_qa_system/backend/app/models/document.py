@@ -106,6 +106,7 @@ class Document(Base):
     file_hash: Mapped[Optional[str]] = mapped_column(
         String(64), index=True, nullable=True
     )
+    upload_receipt: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True, unique=True)
     supersedes_document_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, unique=True
     )

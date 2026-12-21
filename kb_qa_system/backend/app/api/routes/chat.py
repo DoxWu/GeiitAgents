@@ -31,6 +31,8 @@ from app.services.request_concurrency import concurrency_limit
 from app.core.redis import RedisManager, RedisKeys
 from app.api.deps import get_current_active_user
 from app.models.user import User
+from app.models.document import Document
+from app.services.permission import permission_service
 from app.models.conversation import Conversation, Message
 from app.schemas.chat import (
     QuestionRequest, AnswerResponse, ConversationResponse,
@@ -46,6 +48,24 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/chat", tags=["对话问答"])
 
 
+def _scoped_documents(db: Session, user: User, scope: str) -> list[int] | None:
+    """A scope only narrows RAG's own live permission check; empty never means unrestricted."""
+    if scope == 'all':
+        return None
+    rows = db.query(Document.id).filter(Document.is_deleted.is_(False), Document.status == 'completed')
+    org_id = scope.removeprefix('organization:')
+    if scope == 'public':
+        rows = rows.filter(Document.visibility == 'public')
+    elif scope == 'private' and user.user_type != 'guest':
+        rows = rows.filter(Document.visibility == 'private', Document.user_id == user.id)
+    elif (scope.startswith('organization:') and user.user_type != 'guest' and org_id.isdigit()
+          and int(org_id) in permission_service.get_active_organization_ids(db, user.id)):
+        rows = rows.filter(Document.visibility == 'organization', Document.organization_id == int(org_id))
+    else:
+        raise HTTPException(403, detail={'error': {'code': 'SCOPE_DENIED', 'message': '问答范围已不可用，请切换范围并新建对话。'}})
+    return [row[0] for row in rows]
+
+
 # ============================================
 # 提问（非流式）
 # ============================================
@@ -58,9 +78,9 @@ router = APIRouter(prefix="/chat", tags=["对话问答"])
     # 作用：防止单用户高频调用 LLM，控制成本和资源消耗
     dependencies=[
         Depends(rate_limit("ask", per_minute=settings.RATE_LIMIT_ASK_PER_MINUTE)),
-        Depends(concurrency_limit("chat", per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
+        Depends(concurrency_limit("chat", queue=True, per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
                                    global_limit=settings.CHAT_MAX_CONCURRENT_GLOBAL), scope="request"),
-        Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+        Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                    global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
     ],
 )
@@ -115,7 +135,9 @@ def ask_question(
     # 0. 幂等性检查（P0-7：防止重复提交导致重复 LLM 调用）
     # 作用：前端因网络抖动/用户连点重复提交时，返回首次结果而非重复调用 LLM
     # 实现：Redis 锁 + 结果缓存，key 按 user_id 隔离
-    idempotency_key = question_data.idempotency_key
+    scope = question_data.knowledge_scope
+    document_ids = _scoped_documents(db, current_user, scope)
+    idempotency_key = f'{scope}:{question_data.conversation_id or 0}:{question_data.idempotency_key}' if question_data.idempotency_key else None
     idempotency_lock_key = None
     idempotency_lock_token = None  # H-2: 锁唯一标识，释放时比对防误删
     idempotency_result_key = None
@@ -164,6 +186,7 @@ def ask_question(
             db=db,
             user_id=current_user.id,
             conversation_id=question_data.conversation_id,
+            knowledge_scope=scope,
             title=question_data.question[:20]  # 用问题前20字作为标题
         )
 
@@ -221,6 +244,7 @@ def ask_question(
             user_type=getattr(current_user, "user_type", "regular"),  # 任务5：透传用户类型，guest 仅检索公共库
             summary=effective_summary,
             intent_switched=intent_result.switched,
+            document_ids=document_ids,
             rerank_mode=question_data.rerank_mode,
         )
 
@@ -333,9 +357,9 @@ def ask_question(
     # 作用：与非流式接口共享限流配额，防止单用户高频调用 LLM
     dependencies=[
         Depends(rate_limit("ask", per_minute=settings.RATE_LIMIT_ASK_PER_MINUTE)),
-        Depends(concurrency_limit("chat", per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
+        Depends(concurrency_limit("chat", queue=True, per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
                                    global_limit=settings.CHAT_MAX_CONCURRENT_GLOBAL), scope="request"),
-        Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+        Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                    global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
     ],
 )
@@ -389,7 +413,9 @@ def ask_question_stream(
 
     # 0. 幂等性检查（P0-7：流式接口仅防止并发重复，不支持返回缓存）
     # 作用：防止前端重复提交导致并发的流式 LLM 调用
-    idempotency_key = question_data.idempotency_key
+    scope = question_data.knowledge_scope
+    document_ids = _scoped_documents(db, current_user, scope)
+    idempotency_key = f'{scope}:{question_data.conversation_id or 0}:{question_data.idempotency_key}' if question_data.idempotency_key else None
     idempotency_lock_key = None
     idempotency_lock_token = None  # H-2: 锁唯一标识
     if idempotency_key:
@@ -432,6 +458,7 @@ def ask_question_stream(
             db=db,
             user_id=current_user.id,
             conversation_id=question_data.conversation_id,
+            knowledge_scope=scope,
             title=question_data.question[:20]
         )
 
@@ -532,10 +559,13 @@ def ask_question_stream(
                 user_type=user_type_val,  # 任务5：透传用户类型，guest 仅检索公共库
                 summary=effective_summary,
                 intent_switched=intent_result.switched,
+                document_ids=document_ids,
                 rerank_mode=rerank_mode,
             ):
                 # 转为 SSE 格式
                 # 格式：data: {json}\n\n
+                if chunk.get("type") == "done":
+                    chunk = {**chunk, "conversation_id": conv_id}
                 sse_data = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                 yield sse_data
 
@@ -684,9 +714,9 @@ def ask_question_stream(
     # 限流：复用 ask 限流配额
     dependencies=[
         Depends(rate_limit("ask", per_minute=settings.RATE_LIMIT_ASK_PER_MINUTE)),
-        Depends(concurrency_limit("chat", per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
+        Depends(concurrency_limit("chat", queue=True, per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
                                    global_limit=settings.CHAT_MAX_CONCURRENT_GLOBAL), scope="request"),
-        Depends(concurrency_limit("provider", per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
+        Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
                                    global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
     ],
 )
@@ -776,6 +806,8 @@ def regenerate_answer_stream(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": {"code": "CONVERSATION_NOT_FOUND", "message": "对话不存在"}},
             )
+
+        document_ids = _scoped_documents(db, current_user, conversation.knowledge_scope)
 
         # 2. 定位要重新生成的 assistant 消息
         if request_data.message_id:
@@ -877,8 +909,11 @@ def regenerate_answer_stream(
                 user_type=user_type_val,
                 summary=effective_summary,
                 intent_switched=intent_result.switched,
+                document_ids=document_ids,
                 rerank_mode=rerank_mode,
             ):
+                if chunk.get("type") == "done":
+                    chunk = {**chunk, "conversation_id": conv_id}
                 sse_data = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                 yield sse_data
 
@@ -1047,7 +1082,8 @@ def _get_or_create_conversation(
     db: Session,
     user_id: int,
     conversation_id: Optional[int],
-    title: str
+    title: str,
+    knowledge_scope: str = 'all',
 ) -> Conversation:
     """
     获取或创建对话
@@ -1078,12 +1114,15 @@ def _get_or_create_conversation(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": {"code": "CONVERSATION_NOT_FOUND", "message": "对话不存在"}}
             )
+        if conversation.knowledge_scope != knowledge_scope:
+            raise HTTPException(409, detail={'error': {'code': 'SCOPE_CHANGED', 'message': '变更问答范围需要新建对话。'}})
         return conversation
     else:
         # 创建新对话
         conversation = Conversation(
             user_id=user_id,
             title=title,
+            knowledge_scope=knowledge_scope,
         )
         db.add(conversation)
         db.commit()

@@ -634,7 +634,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
 
   selectAll: () => {
     const { documents } = get();
-    const newSet = new Set<number>(documents.map((d) => d.id));
+    const newSet = new Set<number>(documents.filter(d => d.can_manage).map((d) => d.id));
     set({ selectedDocIds: newSet, selectionMode: true });
   },
 

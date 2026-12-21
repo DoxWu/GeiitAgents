@@ -85,12 +85,16 @@ describe('local knowledge opt-in UI', () => {
     expect(await screen.findByText('图片不会保留')).toBeInTheDocument();
     expect(mock.init).toHaveBeenCalledTimes(1);
   });
-  it('preserves the original index when a later file fails to parse', async () => {
+  it('keeps the original and commits valid documents when a later file fails to parse', async () => {
     mock.load.mockResolvedValue(original); mount(); await enable(); await screen.findByText('本地 CPU 模型已就绪');
-    mock.read.mockResolvedValueOnce({ ...original.documents[0], id: 'new' }).mockRejectedValueOnce(new Error('PDF 受密码保护'));
+    const ok = { ...original.documents[0], id: 'new', name: 'ok.txt' };
+    mock.build.mockResolvedValueOnce({ ...original, documents: [...original.documents, ok], revision: 'new' });
+    mock.read.mockResolvedValueOnce(ok).mockRejectedValueOnce(new Error('PDF 受密码保护'));
     fireEvent.change(screen.getByLabelText('选择本地文档'), { target: { files: [new File(['x'], 'ok.txt'), new File(['x'], 'locked.pdf')] } });
-    expect(await screen.findByRole('alert')).toHaveTextContent('密码保护');
-    expect(mock.build).not.toHaveBeenCalled(); expect(mock.commit).not.toHaveBeenCalled();
+    expect(await screen.findByRole('alert')).toHaveTextContent('locked.pdf：PDF 受密码保护');
+    expect(mock.build).toHaveBeenCalledWith([...original.documents, ok], original);
+    await waitFor(() => expect(mock.commit).toHaveBeenCalledWith(expect.objectContaining({ revision: 'new' }), 'old'));
+    expect(await screen.findByTitle('ok.txt')).toBeInTheDocument();
     expect(screen.getByTitle('private.txt')).toBeInTheDocument();
   });
   it('stops a cancelled batch before the next file and ignores late parser completion', async () => {

@@ -1,3 +1,4 @@
+import { stableJson } from '@/utils/stableJson';
 import { isDesktop } from './workbenchModel';
 import type { CapabilityResource } from '@/agents/capabilities';
 import type { AgentField } from '@/agents/definition';
@@ -45,6 +46,21 @@ export const cancelLocalMcp = (requestId: string) => invoke<void>('mcp_cancel', 
 export const disconnectLocalMcpSession = (sessionId: string) => isLocalMcpDesktop() ? invoke<void>('mcp_disconnect', { sessionId }) : Promise.resolve();
 export const lockLocalMcp = () => isLocalMcpDesktop() ? invoke<void>('mcp_lock') : Promise.resolve();
 
+export async function schemaHash(tool: LocalMcpTool) {
+  const bytes = new TextEncoder().encode(stableJson(tool.inputSchema));
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function checkSchema(resource: CapabilityResource, tool: LocalMcpTool) {
+  const signature = (fields: AgentField[] = []) => fields.map(f => f.key + ':' + f.type + (f.required ? '*' : '')).sort().join(', ');
+  const actual = localMcpInputContract(tool);
+  const before = signature(resource.inputFields), after = signature(actual.fields);
+  if (before !== after || resource.localInputMode !== actual.mode || (resource.localSchemaHash && resource.localSchemaHash !== await schemaHash(tool))) {
+    throw new Error(tool.name + ' 输入结构已变化，未调用。' + (before !== after ? '原字段：' + before + '；当前字段：' + after + '。' : '嵌套结构或约束发生变化。') + '请从能力仓库重新发现工具，复核映射并授权。');
+  }
+}
+
 export async function ensureLocalMcpConnected(resources: CapabilityResource[], sessionId: string, signal: AbortSignal) {
   const groups = new Map<string, CapabilityResource[]>();
   for (const resource of resources) if (resource.kind === 'mcp' && resource.transport === 'stdio') groups.set(resource.localConnectionId!, [...(groups.get(resource.localConnectionId!) ?? []), resource]);
@@ -75,6 +91,8 @@ export async function ensureLocalMcpConnected(resources: CapabilityResource[], s
     const discovered = await discoverLocalMcp(sessionId, config, env, signal);
     const tools = [...new Set(group.map(item => item.toolName!))];
     if (!tools.every(tool => discovered.some(item => item.name === tool))) throw new Error('重新连接后发现的工具与已保存快照不匹配。');
+    for (const resource of group) await checkSchema(resource, discovered.find(item => item.name === resource.toolName)!);
+    signal.throwIfAborted();
     await approveLocalMcp(sessionId, config, tools);
   }
 }

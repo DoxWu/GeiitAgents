@@ -25,3 +25,15 @@ it('rejects unknown fields and malformed input', () => {
   expect(() => validateWorkflowSchedule({ ...base(), extra: true })).toThrow();
   expect(() => validateWorkflowSchedule({ ...base(), input: { reference: '', csv: '\0' } })).toThrow();
 });
+
+
+it('queues separate authorizations and never replaces an event already being approved', () => {
+  const schedule = validateWorkflowSchedule({ ...base(), kind: 'event', intervalMinutes: undefined, eventName: 'task.completed', coalesce: true });
+  const event = (id: string) => ({ id, sourceId: id, artifactId: 'v1', createdAt: new Date().toISOString() });
+  const next = scheduleEvent(schedule, 'task.completed', new Date(), event('first'));
+  const waiting = scheduleEvent({ ...next, status: 'awaiting-authorization' }, 'task.completed', new Date(), event('second'));
+  const updated = scheduleEvent(waiting, 'task.completed', new Date(), event('third'));
+  expect(updated.pendingEvents?.map(e => e.id)).toEqual(['first', 'third']);
+  expect(scheduleEvent(updated, 'task.completed', new Date(), event('third'))).toBe(updated);
+  expect(validateWorkflowSchedule(updated)).toEqual(updated);
+});

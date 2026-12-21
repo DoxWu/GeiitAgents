@@ -29,6 +29,7 @@ class QuestionRequest(BaseModel):
             "idempotency_key": "req-abc-123"
         }
     """
+    knowledge_scope: str = Field(default='all', pattern=r'^(all|public|private|organization:[1-9][0-9]{0,9})$')
     rerank_mode: Literal["current", "qwen3.7-text-rerank"] = "current"
     question: str = Field(
         ...,
@@ -246,6 +247,7 @@ class ConversationResponse(BaseModel):
     """
     id: int
     title: str
+    knowledge_scope: str = 'all'
     is_active: bool
     created_at: datetime
     updated_at: datetime

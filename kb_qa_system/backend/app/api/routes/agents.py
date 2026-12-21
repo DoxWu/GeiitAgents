@@ -1,5 +1,6 @@
 """Authenticated public agent library with owner-only mutation."""
 import json
+from typing import Annotated
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -85,7 +86,10 @@ def _validate_capability_snapshot(db, user, resource, organization_id):
 
 
 @router.get("/public")
-def list_public_agents(limit: int = Query(50, ge=1, le=100), db: Session = Depends(get_db), _user=Depends(get_current_active_user)):
+def list_public_agents(
+        limit: Annotated[int, Query(ge=1, le=100)] = 50, db: Session = Depends(get_db),
+        _user=Depends(get_current_active_user), *, offset: Annotated[int, Query(ge=0)] = 0,
+        q: Annotated[str, Query(max_length=100)] = "", organization_id: Annotated[int | None, Query(ge=0)] = None):
     organization_ids = [row[0] for row in db.query(OrganizationMembership.organization_id).join(
             Organization, Organization.id == OrganizationMembership.organization_id
         ).filter(OrganizationMembership.user_id == _user.id,
@@ -93,8 +97,13 @@ def list_public_agents(limit: int = Query(50, ge=1, le=100), db: Session = Depen
     scope_filter = True if _user.is_superuser else SharedAgent.organization_id.is_(None)
     if organization_ids:
         scope_filter = or_(scope_filter, SharedAgent.organization_id.in_(organization_ids))
-    rows = db.query(SharedAgent, User).join(User, User.id == SharedAgent.owner_id).filter(User.is_active.is_(True), scope_filter) \
-        .order_by(SharedAgent.updated_at.desc(), SharedAgent.id).limit(limit).all()
+    query = db.query(SharedAgent, User).join(User, User.id == SharedAgent.owner_id).filter(User.is_active.is_(True), scope_filter)
+    if organization_id is not None:
+        query = query.filter(SharedAgent.organization_id == (organization_id or None))
+    if q.strip():
+        query = query.filter(or_(SharedAgent.name.icontains(q.strip(), autoescape=True),
+                                 SharedAgent.summary.icontains(q.strip(), autoescape=True)))
+    rows = query.order_by(SharedAgent.updated_at.desc(), SharedAgent.id).offset(offset).limit(limit).all()
     return [agent_output(item, owner) for item, owner in rows]
 
 

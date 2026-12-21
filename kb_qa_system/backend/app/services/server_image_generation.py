@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
+from hashlib import sha256
 from urllib.parse import urlsplit
 
 import httpx
@@ -11,7 +13,6 @@ import httpx
 from app.core.image_request import (
     image_error_message,
     image_request_options,
-    image_result,
     image_target,
     validate_reference_images,
 )
@@ -21,6 +22,7 @@ from app.core.provider_image import (
     MAX_IMAGE_DOWNLOAD_SECONDS,
     MAX_IMAGE_RESPONSE_BYTES,
     download_provider_image_url,
+    receive_images,
 )
 from app.core.provider_image import (
     ProviderImageError as ImageGenerationError,
@@ -29,6 +31,7 @@ from app.core.provider_image import (
     image_data_url as _image_data_url,
 )
 from app.core.public_http import public_get
+from app.core.redis import RedisManager
 from app.schemas.image_generation import validate_image_size
 
 MAX_RESPONSE_BYTES = MAX_IMAGE_RESPONSE_BYTES
@@ -75,6 +78,20 @@ async def _image_data_url_from_provider_url(image_url: str) -> str:
         raise ImageGenerationError("图片下载失败。") from None
 
 
+def _recovery_key(user_id: int, ticket: str) -> str:
+    return f"image-recovery:{user_id}:{sha256(ticket.encode()).hexdigest()}"
+
+
+async def recover_server_image(user_id: int, ticket: str) -> dict[str, str]:
+    key = _recovery_key(user_id, ticket)
+    saved = RedisManager.get(key)
+    if not isinstance(saved, dict) or not saved.get('url'):
+        raise ImageGenerationError('图片取回凭据已失效。请先在供应商控制台核对结果。')
+    data_url = await _image_data_url_from_provider_url(saved['url'])
+    RedisManager.delete(key)
+    return {'data_url': data_url, 'model': saved['model']}
+
+
 async def generate_server_image(
     endpoint_id: str,
     prompt: str,
@@ -83,6 +100,7 @@ async def generate_server_image(
     output_format: str | None = None,
     frame_count: int | None = None,
     frame_duration_ms: int | None = None,
+    *, user_id: int | None = None, fallback_id: str | None = None,
 ) -> dict[str, str]:
     if len(prompt.strip()) == 0 or len(prompt) > 6000:
         raise ImageGenerationError("最终生图提示词需要1–6000个字符。")
@@ -106,7 +124,13 @@ async def generate_server_image(
         raise ImageGenerationError("所选服务端生图模型不可用。")
 
     failure = "生图请求失败，请检查模型配置或稍后重试。"
-    for endpoint in endpoints[start:]:
+    authorized = [endpoints[start]]
+    if fallback_id:
+        backup = next((e for e in endpoints[start + 1:] if e.name == fallback_id), None)
+        if backup is None:
+            raise ImageGenerationError('备用生图连接已变化，请重新选择。')
+        authorized.append(backup)
+    for endpoint in authorized:
         try:
             base, resource, dashscope = image_target(endpoint.api_base, reference_images)
             url = _generation_url(base, resource)
@@ -145,27 +169,35 @@ async def generate_server_image(
                 payload = {}
             if response.status_code < 200 or response.status_code >= 300:
                 failure = image_error_message(response.status_code, payload, bool(reference_images))
-                continue
-            data = image_result(payload)
-            encoded = data.get("b64_json")
-            if isinstance(encoded, str):
+                if response.status_code in {400, 401, 403, 404, 405, 415, 422, 429}:
+                    continue  # Explicit refusal, and only to a separately authorized endpoint.
+                raise ImageGenerationError(f"{endpoint.model}：请求结果不明，未再次生成。请先核对供应商记录。")
+            retry_urls = []
+
+            async def download(url, failures=retry_urls):
                 try:
-                    data_url = _image_data_url(encoded, max_image_bytes=MAX_IMAGE_BYTES)
-                except ImageGenerationError as exc:
-                    failure = str(exc)
-                    continue
-            elif isinstance(data.get("url"), str):
-                try:
-                    data_url = await _image_data_url_from_provider_url(data["url"])
-                except ImageGenerationError as exc:
-                    failure = str(exc)
-                    continue
-            else:
-                continue
-            return {"data_url": data_url, "model": endpoint.model}
-        except ImageGenerationError as exc:
-            failure = str(exc)
-            continue
+                    return await _image_data_url_from_provider_url(url)
+                except ImageGenerationError:
+                    if len(url) <= 16384:
+                        failures.append(url)
+                    raise
+
+            try:
+                results = await receive_images(payload, download, _image_data_url)
+            except ImageGenerationError:
+                ticket = secrets.token_urlsafe(32)
+                if user_id and retry_urls and RedisManager.set(
+                    _recovery_key(user_id, ticket), {"url": retry_urls[0], "model": endpoint.model}, ttl=600
+                ):
+                    return {"recovery_ticket": ticket, "model": endpoint.model}
+                if retry_urls:
+                    raise ImageGenerationError("供应商已返回图片，但未能下载。请核对供应商记录，未重复生成。") from None
+                raise
+            return {**results, "model": endpoint.model}
+        except ImageGenerationError:
+            raise
         except Exception:
-            continue
+            raise ImageGenerationError(
+                f"{endpoint.model}：请求可能已受理，未再次生成。请先核对供应商记录或异步任务。"
+            ) from None
     raise ImageGenerationError(failure)

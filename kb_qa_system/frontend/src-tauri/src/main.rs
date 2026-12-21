@@ -194,7 +194,7 @@ fn cancel_local_model(request_id: String, state: State<'_, Requests>) {
 }
 
 #[tauri::command]
-async fn generate_local_image(request_id: String, base_url: String, api_key: String, model: String, prompt: String, direct: Option<bool>, size: Option<String>, reference_images: Option<Vec<String>>, output: Option<local_images::ImageOutput>, state: State<'_, Requests>) -> Result<String, String> {
+async fn generate_local_image(request_id: String, base_url: String, api_key: String, model: String, prompt: String, direct: Option<bool>, size: Option<String>, reference_images: Option<Vec<String>>, output: Option<local_images::ImageOutput>, state: State<'_, Requests>) -> Result<serde_json::Value, String> {
     let url = model_endpoint(&base_url, "images/generations", direct.unwrap_or(false))?;
     let size = size.unwrap_or_else(|| "1024x1024".into());
     local_images::validate_size(&size)?;

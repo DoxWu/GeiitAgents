@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { apiClient } from '@/api/client';
 import { generateServerImage } from '@/api/serverImages';
 import { compositionPrompt, validateImageStudio } from '@/officeTasks/composition';
-import { generatedImageFromBase64, generatedImageFromDataUrl } from '../generatedImages';
+import { generatedImageFromBase64, generatedImageFromDataUrl, otherResults } from '../generatedImages';
 import { downloadGeneratedWorkImage, validateWorkImage } from '../workbenchImages';
 import { imageOutputFields, type ImageOutputOptions } from '../imageGeneration';
 import { imageRequest } from '../imageRequest';
@@ -89,4 +89,20 @@ it.each([['svg', svgEncoded], ['gif', gifEncoded]])('downloads original %s bytes
   const image = generatedImageFromBase64(encoded, 'result.png');
   downloadGeneratedWorkImage(image);
   expect(filename).toBe(`result.${format}`); expect(saved?.size).toBe(image.bytes); expect(saved?.type).toBe(image.mimeType);
+});
+
+it('receives valid siblings individually without issuing a second generation request', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [{b64_json:'invalid'},{b64_json:gifEncoded},{b64_json:svgEncoded}] })));
+  vi.stubGlobal('fetch', fetcher);
+  const first = await generateWorkImage(profile, 'synthetic', 'subject', signal);
+  expect(first.mimeType).toBe('image/gif');
+  expect(otherResults(first).map(item => item.mimeType)).toEqual(['image/svg+xml']);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  vi.stubGlobal('__TAURI_INTERNALS__', {}); vi.mocked(invoke).mockResolvedValue(['bad', gifEncoded, svgEncoded]);
+  const native = await generateWorkImage(profile, 'synthetic', 'subject', signal);
+  expect(otherResults(native)).toEqual(otherResults(first));
+  vi.unstubAllGlobals();
+  vi.mocked(apiClient.post).mockResolvedValue({ data_url:first.dataUrl, additional_images:otherResults(first).map(item => item.dataUrl) });
+  const server = await generateServerImage('primary','subject',true,signal);
+  expect(otherResults(server)[0].mimeType).toBe('image/svg+xml');
 });

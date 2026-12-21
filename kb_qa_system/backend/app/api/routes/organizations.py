@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -93,12 +93,13 @@ def _protect_last_admin(db: Session, organization_id: int, membership: Organizat
     # Serialize membership removals for one organization so concurrent reviews
     # cannot both observe two admins and remove both of them.
     db.query(Organization.id).filter(Organization.id == organization_id).with_for_update().first()
-    count = db.query(func.count(OrganizationMembership.id)).filter(
+    count = db.query(func.count(OrganizationMembership.id)).join(User, User.id == OrganizationMembership.user_id).filter(
         OrganizationMembership.organization_id == organization_id,
+        User.is_active.is_(True), OrganizationMembership.user_id != membership.user_id,
         OrganizationMembership.role == "org_admin",
         OrganizationMembership.status == "active",
     ).scalar() or 0
-    if count <= 1:
+    if not count:
         raise HTTPException(status_code=409, detail="organization_requires_an_admin")
 
 
@@ -114,7 +115,14 @@ def my_organizations(db: Session = Depends(get_db), user: User = Depends(get_cur
         Organization, Organization.id == OrganizationMembership.organization_id
     ).filter(OrganizationMembership.user_id == user.id,
              OrganizationMembership.status.in_(["active", "pending"])).order_by(Organization.name).all()
-    return [{**_membership(member, org), "role": member.role} for member, org in rows]
+    counts = dict(db.query(OrganizationMembership.organization_id, func.count(OrganizationMembership.id))
+                  .join(User, User.id == OrganizationMembership.user_id)
+                  .filter(User.is_active.is_(True), OrganizationMembership.organization_id.in_([org.id for _, org in rows]),
+                          OrganizationMembership.role == "org_admin", OrganizationMembership.status == "active")
+                  .group_by(OrganizationMembership.organization_id).all())
+    return [{**_membership(member, org), "role": member.role,
+             "canLeave": member.status == "active" and member.pending_action != "leave" and
+             (member.role != "org_admin" or counts.get(org.id, 0) > 1)} for member, org in rows]
 
 
 @router.get("/admin")
@@ -257,6 +265,8 @@ def set_membership(organization_id: int, user_id: int, body: DirectMembershipUpd
         _protect_last_admin(db, organization_id, row)
         row.status, row.pending_action = "removed", None
     else:
+        if body.role != "org_admin":
+            _protect_last_admin(db, organization_id, row)
         row.role, row.status, row.pending_action = body.role, "active", None
     row.reviewed_at = datetime.now(timezone.utc).replace(tzinfo=None)
     row.reviewed_by = admin.id
@@ -303,13 +313,14 @@ def _validate_workflow_definition(definition: dict) -> str:
     if not isinstance(workflow, dict) or set(workflow) != {"name", "nodes", "edges"}:
         raise HTTPException(status_code=422, detail="invalid_workflow_template")
     nodes, edges = workflow.get("nodes"), workflow.get("edges")
-    if not isinstance(nodes, list) or not 1 <= len(nodes) <= 12 or not isinstance(edges, list) or len(edges) > 32:
+    if not isinstance(nodes, list) or not 1 <= len(nodes) <= 12 or not isinstance(edges, list) or len(edges) > 66:
         raise HTTPException(status_code=422, detail="workflow_template_limit_exceeded")
-    forbidden = {"apikey", "password", "secret", "authorization", "credential", "profileid", "accesstoken", "refreshtoken"}
+    forbidden = {"apikey", "password", "secret", "authorization", "credential", "profileid", "accesstoken", "refreshtoken",
+                 "localenv", "localargs", "localentrypoint", "localpackage", "localconnectionid", "localinputmode", "localschemahash"}
 
     def scan(value: Any) -> None:
         if isinstance(value, dict):
-            if any(str(key).replace("_", "").lower() in forbidden for key in value):
+            if value.get("transport") == "stdio" or any(str(key).replace("_", "").lower() in forbidden for key in value):
                 raise HTTPException(status_code=422, detail="workflow_template_contains_connection_data")
             for child in value.values():
                 scan(child)
@@ -348,11 +359,13 @@ def _workflow_capabilities(db, user, definition, organization_id):
 
 @router.get("/{organization_id}/workflows")
 def list_organization_workflows(organization_id: int, db: Session = Depends(get_db),
-                               user: User = Depends(get_current_active_user)):
+                               user: User = Depends(get_current_active_user), *, offset: Annotated[int, Query(ge=0)] = 0,
+        q: Annotated[str, Query(max_length=100)] = "", limit: Annotated[int, Query(ge=1, le=100)] = 100):
     _require_org_access(db, organization_id, user)
-    rows = db.query(OrganizationWorkflow).filter(
-        OrganizationWorkflow.organization_id == organization_id
-    ).order_by(OrganizationWorkflow.updated_at.desc()).limit(100).all()
+    query = db.query(OrganizationWorkflow).filter(OrganizationWorkflow.organization_id == organization_id)
+    if q.strip():
+        query = query.filter(OrganizationWorkflow.name.icontains(q.strip(), autoescape=True))
+    rows = query.order_by(OrganizationWorkflow.updated_at.desc(), OrganizationWorkflow.id).offset(offset).limit(limit).all()
     return [{"id": row.id, "organizationId": row.organization_id, "name": row.name,
              "definition": json.loads(row.definition), "ownerId": row.owner_id,
              "updatedAt": row.updated_at.isoformat()} for row in rows]

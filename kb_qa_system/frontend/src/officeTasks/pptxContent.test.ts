@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { applyPptxContent, pptxContentTargets } from './pptxContent';
+import { applyPptxContent, pptxContentTargets, reviewPptxContent } from './pptxContent';
 import { newCompositionShape } from './composition';
 import type { PptxDesignDeck } from './pptxDesign';
 
@@ -20,4 +20,12 @@ it('fills mixed preset and custom pages without changing fixed text or geometry'
     expect(() => applyPptxContent(deck, invalid)).toThrow();
   }
   expect(deck.slides[1].content).toBe('');
+});
+
+it('separates valid keyed changes from malformed or unrequested responses for partial approval', () => {
+  const targets = [{key:'slide:a',page:'A'}, {key:'slide:b',page:'B'}, {key:'region:c:z',page:'C'}];
+  const { changes, invalid, extra } = reviewPptxContent(targets, JSON.stringify({'slide:a':'OK','slide:b':42, other:'unknown'}));
+  expect(changes).toEqual([{key:'slide:a',page:'A',value:'OK'}]);
+  expect(invalid).toEqual(targets.slice(1));
+  expect(extra).toBe(true);
 });

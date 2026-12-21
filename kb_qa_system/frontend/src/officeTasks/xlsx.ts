@@ -1,11 +1,12 @@
 import type JSZip from 'jszip';
-import { checkChart, parseChartCsv, type ChartInput } from './chart';
+import { MAX_SOURCE_ROWS, checkChart, parseChartCsv, type ChartInput } from './chart';
 
 const MAX_ARCHIVE_BYTES = 2_000_000;
 const MAX_ENTRY_COUNT = 256;
 const MAX_UNCOMPRESSED_BYTES = 12_000_000;
 const MAX_XML_BYTES = 8_000_000;
 const MAX_ROWS = 51;
+const MAX_INPUT_ROWS = MAX_SOURCE_ROWS + 1;
 const MAX_COLUMNS = 12;
 const MAX_CELL_CHARS = 2000;
 const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -94,12 +95,14 @@ function columnIndex(reference: string): { row: number; column: number } {
 
 function readSharedStrings(doc: XMLDocument): string[] {
   const items = descendants(doc, 'si');
-  if (items.length > MAX_ROWS * MAX_COLUMNS * 4) fail('XLSX 共享字符串数量超过限制。');
+  if (items.length > MAX_INPUT_ROWS * MAX_COLUMNS * 4) fail('XLSX 共享字符串数量超过限制。');
   return items.map(item => descendants(item, 't').map(text => text.textContent ?? '').join(''));
 }
 
-function cellValue(cell: Element, sharedStrings: string[]): string {
-  if (Array.from(cell.children).some(child => child.localName === 'f')) fail('XLSX 包含公式单元格；为避免使用未更新的公式缓存，请先在表格软件中另存为纯数值。');
+function cellValue(cell: Element, sharedStrings: string[], cached = false): string {
+  const formula = Array.from(cell.children).some(child => child.localName === 'f');
+  if (formula && cached && !Array.from(cell.children).some(child => child.localName === 'v' && child.textContent?.trim())) fail('公式没有缓存值，请先在表格软件中重新计算并保存。');
+  if (formula && !cached) fail('XLSX 包含公式单元格；为避免使用未更新的公式缓存，请先在表格软件中另存为纯数值。');
   const type = cell.getAttribute('t') ?? '';
   if (type === 'inlineStr') return descendants(cell, 't').map(text => text.textContent ?? '').join('');
   const value = Array.from(cell.children).find(child => child.localName === 'v')?.textContent ?? '';
@@ -113,7 +116,8 @@ function cellValue(cell: Element, sharedStrings: string[]): string {
   return value;
 }
 
-export async function parseFirstXlsxSheet(data: ArrayBuffer | Uint8Array): Promise<ParsedWorkbookSheet> {
+export interface SheetSelection { sheetName?: string; range?: string; cached?: boolean; onSheets?: (names: string[]) => void }
+export async function parseFirstXlsxSheet(data: ArrayBuffer | Uint8Array, options: SheetSelection = {}): Promise<ParsedWorkbookSheet> {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   if (!bytes.length || bytes.byteLength > MAX_ARCHIVE_BYTES) fail('请选择不超过 2 MB 的非空 XLSX 文件。');
   const { default: JSZip } = await import('jszip');
@@ -143,7 +147,14 @@ export async function parseFirstXlsxSheet(data: ArrayBuffer | Uint8Array): Promi
     rels.set(id, { type, target: relationshipTarget(target) });
   }
   const sheets = descendants(workbook, 'sheet');
-  const selected = sheets.find(sheet => sheet.getAttribute('state') !== 'hidden' && sheet.getAttribute('state') !== 'veryHidden');
+  const visible = sheets.filter(sheet => !['hidden', 'veryHidden'].includes(sheet.getAttribute('state') ?? ''));
+  options.onSheets?.(visible.map(sheet => sheet.getAttribute('name') ?? ''));
+  const selected = options.sheetName ? visible.find(sheet => sheet.getAttribute('name') === options.sheetName) : visible[0];
+  const range = options.range?.trim().split(':');
+  if (range && options.range?.trim() && range.length !== 2) fail('请输入包含表头的矩形区域，例如 B4:D25。');
+  const a = range?.[0] ? columnIndex(range[0]) : { row: 1, column: 0 };
+  const b = range?.[1] ? columnIndex(range[1]) : undefined;
+  if (b && (b.row <= a.row || b.column <= a.column || b.row - a.row >= MAX_INPUT_ROWS || b.column - a.column >= MAX_COLUMNS || b.column >= 16384 || b.row > 1048576)) fail('选区应含表头和数据，最多 2000 条数据、12 列。');
   if (!selected) fail('XLSX 工作簿没有工作表。');
   const sheetRel = rels.get(relationshipId(selected));
   if (!sheetRel?.type.endsWith('/worksheet')) fail('XLSX 第一个可见工作表关系无效。');
@@ -157,18 +168,23 @@ export async function parseFirstXlsxSheet(data: ArrayBuffer | Uint8Array): Promi
   if (!sheetData) fail('XLSX 工作表没有表格数据。');
   const rows = new Map<number, string[]>(); let nextRow = 0, maxColumn = 0;
   for (const row of descendants(sheetData, 'row')) {
-    const rowNumber = row.hasAttribute('r') ? Number(row.getAttribute('r')) : nextRow + 1;
-    if (!Number.isInteger(rowNumber) || rowNumber < 1 || rowNumber > MAX_ROWS || rows.has(rowNumber)) fail('XLSX 最多支持 50 条数据和 12 列，且不能包含重复行。');
-    nextRow = rowNumber;
+    const absoluteRow = row.hasAttribute('r') ? Number(row.getAttribute('r')) : nextRow + 1;
+    nextRow = absoluteRow;
+    if (absoluteRow < a.row || (b && absoluteRow > b.row)) continue;
+    const rowNumber = absoluteRow - a.row + 1;
+    if (!Number.isInteger(rowNumber) || rowNumber < 1 || rowNumber > MAX_INPUT_ROWS || rows.has(rowNumber)) fail('XLSX 最多支持 2000 条数据和 12 列，且不能包含重复行。');
     const values: string[] = [];
     let nextColumn = 0;
     for (const cell of Array.from(row.children).filter(child => child.localName === 'c')) {
-      const address = cell.hasAttribute('r') ? columnIndex(cell.getAttribute('r')!) : { row: rowNumber, column: nextColumn };
-      if (address.row !== rowNumber || address.column < 0 || address.column >= MAX_COLUMNS) fail('XLSX 最多支持 12 列。');
+      const address = cell.hasAttribute('r') ? columnIndex(cell.getAttribute('r')!) : { row: absoluteRow, column: nextColumn };
+      nextColumn = address.column + 1;
+      if (address.column < a.column || (b && address.column > b.column)) continue;
+      address.column -= a.column;
+      if (address.row !== absoluteRow || address.column < 0 || address.column >= MAX_COLUMNS) fail('XLSX 最多支持 12 列。');
       if (values[address.column] !== undefined) fail('XLSX 单元格地址重复。');
-      const value = cellValue(cell, sharedStrings);
+      const value = cellValue(cell, sharedStrings, options.cached);
       if (value.length > MAX_CELL_CHARS) fail('XLSX 单元格最多 2000 个字符。');
-      values[address.column] = value; nextColumn = address.column + 1; maxColumn = Math.max(maxColumn, nextColumn);
+      values[address.column] = value; maxColumn = Math.max(maxColumn, address.column + 1);
     }
     rows.set(rowNumber, values);
   }
@@ -179,7 +195,7 @@ export async function parseFirstXlsxSheet(data: ArrayBuffer | Uint8Array): Promi
     return Array.from({ length: maxColumn }, (_, column) => csvField(values[column] ?? '')).join(',');
   }).join('\n');
   if (csv.length > 100_000) fail('XLSX 转换后的表格超过 100000 个字符。');
-  parseChartCsv(csv);
+  parseChartCsv(csv, true);
   return { csv, sheetName: selected.getAttribute('name')?.slice(0, 100) || 'Sheet1' };
 }
 
@@ -260,18 +276,27 @@ function workbookStyles(): string {
     + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
 }
 
-function addMarkdownWorkbook(zip: JSZip, rows: string[][], title: string): void {
-  const lastColumn = columnName(rows[0].length - 1), lastRow = rows.length;
-  const columns = rows[0].map((_, index) => {
-    const width = Math.max(10, Math.min(42, ...rows.map(row => displayWidth(row[index] ?? '') + 2)));
-    return `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`;
+function addMarkdownWorkbook(zip: JSZip, tables: string[][][], title: string): void {
+  const overrides = tables.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('');
+  const entries = tables.map((_, i) => {
+    const suffix = i ? ' ' + (i + 1) : '';
+    const name = Array.from(normalizeSheetName(title)).slice(0, 31 - suffix.length).join('') + suffix;
+    return `<sheet name="${xmlText(name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`;
   }).join('');
-  zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>');
+  const links = tables.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('');
+  zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + overrides + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>');
   zip.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
-  zip.file('xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${xmlText(normalizeSheetName(title))}" sheetId="1" r:id="rId1"/></sheets></workbook>`);
-  zip.file('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
+  zip.file('xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${entries}</sheets></workbook>`);
+  zip.file('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + links + '<Relationship Id="styles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
   zip.file('xl/styles.xml', workbookStyles());
-  zip.file('xl/worksheets/sheet1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${lastColumn}${lastRow}"/><sheetViews><sheetView workbookViewId="0"><pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/><selection pane="bottomRight" activeCell="B2" sqref="B2"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="20"/><cols>${columns}</cols><sheetData>${worksheetRows(rows)}</sheetData><autoFilter ref="A1:${lastColumn}${lastRow}"/><pageMargins left="0.3" right="0.3" top="0.5" bottom="0.5" header="0.2" footer="0.2"/></worksheet>`);
+  tables.forEach((rows, i) => {
+    const lastColumn = columnName(rows[0].length - 1), lastRow = rows.length;
+    const columns = rows[0].map((_, index) => {
+      const width = Math.max(10, Math.min(42, ...rows.map(row => displayWidth(row[index] ?? '') + 2)));
+      return `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`;
+    }).join('');
+    zip.file(`xl/worksheets/sheet${i+1}.xml`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${lastColumn}${lastRow}"/><sheetViews><sheetView workbookViewId="0"><pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/><selection pane="bottomRight" activeCell="B2" sqref="B2"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="20"/><cols>${columns}</cols><sheetData>${worksheetRows(rows)}</sheetData><autoFilter ref="A1:${lastColumn}${lastRow}"/><pageMargins left="0.3" right="0.3" top="0.5" bottom="0.5" header="0.2" footer="0.2"/></worksheet>`);
+  });
 }
 
 export function markdownTableRows(content: string): string[][] {
@@ -286,7 +311,7 @@ export function markdownTableRows(content: string): string[][] {
   }
   if (start < 0 || end <= start) fail('Markdown 中没有可导出的表格；请让模型至少生成一张含表头和数据行的表格。');
   const rows = lines.slice(start, end + 1).flatMap(line => {
-    const cells = line.trim().replace(/^\||\|$/g, '').split('|').map(cell => cell.trim().replace(/\\\|/g, '|').replace(/<br\s*\/?\s*>/gi, '\n'));
+    const cells = line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|').replace(/<br\s*\/?\s*>/gi, '\n'));
     if (cells.every(cell => /^:?-{3,}:?$/.test(cell))) return [];
     return [cells];
   });
@@ -296,8 +321,11 @@ export function markdownTableRows(content: string): string[][] {
 }
 
 export async function exportMarkdownTableXlsx(content: string, title: string): Promise<Uint8Array> {
-  const rows = markdownTableRows(content);
+  if (content.length > 1_000_000) fail('工作簿内容超过限制。');
+  const blocks = content.match(/(?:^[ \t]*\|[^\n]*\|[ \t]*\r?(?:\n|$))+/gm) ?? [];
+  if (blocks.length > 20) fail('工作簿最多支持 20 张工作表，请分批导出。');
+  const tables = (blocks.length ? blocks : [content]).map(markdownTableRows);
   const zipModule = await import('jszip'), zip = new zipModule.default();
-  addMarkdownWorkbook(zip, rows, title);
+  addMarkdownWorkbook(zip, tables, title);
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
 }

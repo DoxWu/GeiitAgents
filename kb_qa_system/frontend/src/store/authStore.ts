@@ -26,6 +26,7 @@ import {
 import { USER_STORAGE_KEY } from "@/utils/constants";
 import { safeStorage } from "@/utils/safeStorage";
 import type { TokenResponse, UserResponse, LoginRequest } from "@/types/user";
+import { resetCloudChat } from '@/store/chatStore';
 import { useDocumentStore } from "@/store/documentStore";
 import { useToastStore } from "@/store/toastStore";
 
@@ -50,7 +51,7 @@ interface AuthState {
   /** 登出 */
   logout: () => Promise<void>;
   /** 删除账号（GDPR/PIPL 合规） */
-  deleteAccount: (password: string) => Promise<void>;
+  deleteAccount: (password: string, handover?: string) => Promise<void>;
   /** 从 localStorage 恢复会话 */
   restoreSession: () => void;
   /** 清除错误 */
@@ -191,7 +192,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
 
-  deleteAccount: async (password: string) => {
+  deleteAccount: async (password: string, handover?: string) => {
     const generation = getAccountGeneration();
     set({ loading: true, error: null });
     try {
@@ -200,7 +201,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       const refreshToken = tokens?.refresh_token;
 
       // 调用删除账号 API（后端会删除数据并吊销 Token）
-      await authApi.deleteAccount(password, refreshToken);
+      await authApi.deleteAccount(password, refreshToken, handover);
       if (generation !== getAccountGeneration()) throw new DOMException('账号服务器已切换', 'AbortError');
 
       // 清除本地状态（不调用 logout API，避免重复黑名单请求）
@@ -237,6 +238,10 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   clearError: () => set({ error: null }),
 }));
+
+useAuthStore.subscribe((state, previous) => {
+  if (state.user?.id !== previous.user?.id || state.isAuthenticated !== previous.isAuthenticated) resetCloudChat();
+});
 
 /**
  * 注册 Token 过期回调

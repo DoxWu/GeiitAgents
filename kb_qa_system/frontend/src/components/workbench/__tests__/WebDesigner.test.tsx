@@ -20,3 +20,8 @@ it('bounds repeated image expansion before building the preview string', () => {
   expect(htmlFromArtifact('```html\n' + '<img src="asset://image-1">'.repeat(9) + '\n```', [image])).toBeNull();
   expect(htmlFromArtifact('```html\n<img src="asset://image-1">\n```', [image])).toContain(image.dataUrl);
 });
+
+it('keeps a large original available for offline HTML delivery', () => {
+  const image = {name:'hero.png', mimeType:'image/png' as const, dataUrl:'data:image/png;base64,' + 'A'.repeat(8500000), bytes:6375000};
+  expect(htmlFromArtifact('```html\n<img src="asset://image-1">\n```', [image])?.length).toBeGreaterThan(image.dataUrl.length);
+});

@@ -24,8 +24,7 @@ import {
   AlertTriangle,
   FileWarning,
   Loader2,
-  Globe,
-  Lock,
+  Library,
 } from "lucide-react";
 import { useState, useEffect } from "react";
 import { Badge, Button } from "@/components/common";
@@ -41,6 +40,7 @@ import {
 import { apiClient } from "@/api/client";
 import { API_PATHS } from "@/utils/constants";
 import { cn } from "@/lib/utils";
+import { documentScope } from './DocumentScope';
 import type { DocumentResponse } from "@/types/document";
 
 /** 信息行属性 */
@@ -242,6 +242,7 @@ export function DocumentPreview() {
           )}
 
           {/* 错误信息 */}
+          {doc.status === 'low_quality' && <p className="mb-3 text-sm text-danger">文件已解析，质量未达问答要求。{doc.can_manage ? '核对提取内容后，可更换清晰的源文件或重新处理。' : '请联系上传人或管理员处理。'}</p>}
           {isFailed && doc.error_message && (
             <div className="mt-4 flex gap-2 rounded-lg border border-danger/30 bg-danger/10 p-3 dark:border-danger/40 dark:bg-danger/20">
               <AlertTriangle className="h-4 w-4 shrink-0 text-danger" />
@@ -366,15 +367,9 @@ export function DocumentPreview() {
               />
               {/* 修复 Issue 8：显示文档库归属 */}
               <InfoRow
-                icon={
-                  doc.visibility === "public" ? (
-                    <Globe className="h-3.5 w-3.5" />
-                  ) : (
-                    <Lock className="h-3.5 w-3.5" />
-                  )
-                }
+                icon={<Library className="h-3.5 w-3.5" />}
                 label="文档库"
-                value={doc.visibility === "public" ? "公共文档库" : "个人文档库"}
+                value={documentScope(doc)}
               />
               <InfoRow
                 icon={<Calendar className="h-3.5 w-3.5" />}
@@ -415,7 +410,7 @@ export function DocumentPreview() {
 
         {/* 底部操作区 */}
         <div className="flex gap-2 border-t border-line px-4 py-3">
-          {isFailed && (
+          {doc.can_manage && (isFailed || doc.status === "low_quality") && (
             <Button
               variant="secondary"
               size="sm"
@@ -425,7 +420,7 @@ export function DocumentPreview() {
               重新处理
             </Button>
           )}
-          <Button
+          {doc.can_manage && <Button
             variant="danger"
             size="sm"
             className="ml-auto"
@@ -433,7 +428,7 @@ export function DocumentPreview() {
             onClick={() => handleDelete(doc)}
           >
             删除文档
-          </Button>
+          </Button>}
         </div>
       </aside>
     </>

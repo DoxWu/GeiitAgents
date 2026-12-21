@@ -36,7 +36,7 @@ async def test_server_image_fails_over_to_independently_configured_endpoint(monk
         calls.append(request)
         assert json.loads(request.content)["size"] == "1536x864"
         if request.headers["Authorization"] == "Bearer main-key":
-            return httpx.Response(503)
+            return httpx.Response(429)
         assert request.headers["Authorization"] == "Bearer backup-key"
         body = json.loads(request.content)
         assert body["model"] == "image-backup"
@@ -50,7 +50,7 @@ async def test_server_image_fails_over_to_independently_configured_endpoint(monk
         lambda **kwargs: original_client(transport=transport, **kwargs),
     )
 
-    result = await image_generation.generate_server_image("primary", "A test illustration", "1536x864")
+    result = await image_generation.generate_server_image("primary", "A test illustration", "1536x864", fallback_id="fallback")
 
     assert len(calls) == 2
     assert calls[0].url.host == "image-main.example"
@@ -344,3 +344,51 @@ def test_provider_image_url_obeys_total_download_deadline(monkeypatch):
         image_generation._download_provider_image_url("https://images.example/slow")
 
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [200, 503, 202])
+async def test_no_second_image_post_after_uncertain_or_accepted_result(monkeypatch, status):
+    endpoints = [ProviderEndpointConfig(name=n, type='openai_images', model=n, api_key='test',
+                                        api_base='https://example.test/v1', enabled=True)
+                 for n in ['main', 'backup']]
+    config = ModelProviderConfig(providers={'image_generation': endpoints})
+    monkeypatch.setattr(image_generation.ConfigLoader, 'load', lambda: config)
+    posts, cache = [], {}
+    def handler(request):
+        posts.append(request.method)
+        return httpx.Response(status, json={'data': [{'url': 'https://assets.example.test/signed'}]} if status == 200 else {})
+    client = httpx.AsyncClient
+    monkeypatch.setattr(image_generation.httpx, 'AsyncClient', lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
+    download = AsyncMock(side_effect=[image_generation.ImageGenerationError('network'), 'image-data'])
+    monkeypatch.setattr(image_generation, '_image_data_url_from_provider_url', download)
+    monkeypatch.setattr(image_generation.RedisManager, 'set', lambda k, v, ttl: cache.setdefault(k, v) and ttl == 600)
+    monkeypatch.setattr(image_generation.RedisManager, 'get', cache.get)
+    monkeypatch.setattr(image_generation.RedisManager, 'delete', cache.pop)
+    generate = image_generation.generate_server_image('main', 'test', user_id=2, fallback_id='backup')
+    if status == 200:
+        result = await generate
+        assert 'signed' not in str(result)
+        ticket = result['recovery_ticket']
+        with pytest.raises(image_generation.ImageGenerationError):
+            await image_generation.recover_server_image(3, ticket)
+        assert (await image_generation.recover_server_image(2, ticket))['data_url'] == 'image-data'
+        assert download.await_count == 2 and not cache
+    else:
+        with pytest.raises(image_generation.ImageGenerationError):
+            await generate
+    assert posts == ['POST']
+
+
+@pytest.mark.asyncio
+async def test_multiple_results_keep_valid_images_when_a_sibling_is_broken():
+    from app.core.provider_image import ProviderImageError, receive_images
+
+    async def download(_url):
+        raise ProviderImageError('unavailable')
+
+    png = 'iVBORw0KGgo='
+    payload = {"data": [{"url": "https://cdn.example/broken"}, {"b64_json": png}, {"b64_json": "invalid"}, {"b64_json": png}]}
+    result = await receive_images(payload, download)
+    assert result['data_url'].startswith('data:image/png;')
+    assert result['additional_images'] == [result['data_url']]

@@ -1,6 +1,6 @@
 """Exercise the actual router with isolated auth/rate-limit dependencies."""
-import importlib.util
 import base64
+import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -11,9 +11,11 @@ from fastapi.testclient import TestClient
 
 
 def test_authenticated_route_validation_no_cache_and_key_header(monkeypatch):
-    from app.services import request_concurrency
     from test_concurrency_controls import FakeAsyncRedis
+
+    from app.services import request_concurrency
     monkeypatch.setattr(request_concurrency, 'async_redis_client', FakeAsyncRedis())
+    monkeypatch.setattr(request_concurrency.settings, 'REQUEST_QUEUE_WAIT_SECONDS', 0)
     def auth():
         raise HTTPException(401, "Authentication required")
     def rate_limit(*args, **kwargs):
@@ -114,9 +116,13 @@ def test_authenticated_route_validation_no_cache_and_key_header(monkeypatch):
         app.dependency_overrides[auth] = lambda: types.SimpleNamespace(id=7, is_active=True, is_superuser=False, user_type="guest")
         assert client.get(account_url).json() == {"available": False}
         assert client.post(account_url + "/complete", json={"messages": body["messages"]}).status_code == 403
-        status.assert_not_called(); account_completion.assert_not_called()
+        status.assert_not_called()
+        account_completion.assert_not_called()
         app.dependency_overrides[auth] = lambda: types.SimpleNamespace(id=7, is_active=True, is_superuser=False, user_type="regular")
-        assert client.get(account_url).json() == {"available": True, "model": "server-model"}
+        with patch.object(module, 'account_vision_name', return_value=None):
+            assert client.get(account_url).json() == {"available": True, "model": "server-model"}
+        with patch.object(module, 'account_vision_name', return_value='fixture-vision'):
+            assert client.get(account_url).json()['vision_model'] == 'fixture-vision'
         response = client.post(account_url + "/complete", json={"messages": body["messages"]})
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
@@ -125,6 +131,11 @@ def test_authenticated_route_validation_no_cache_and_key_header(monkeypatch):
         response = client.post(account_url + "/complete", json={"messages": [{"role": "user", "content": image_content}]})
         assert response.status_code == 200
         assert account_completion.await_args.args[0].messages[0].content == image_content
+        vision = AsyncMock(return_value={'content': 'draft', 'model': 'vision'})
+        with patch.object(module, 'complete_account_vision', vision):
+            result = client.post(account_url + '/vision', json={'messages': [{'role': 'user', 'content': image_content}]})
+            assert result.json()['model'] == 'vision'
+            assert vision.await_args.args[0].messages[0].content == image_content
         assert client.post(account_url + "/complete", json=body).status_code == 422
         assert account_completion.await_count == 2
 

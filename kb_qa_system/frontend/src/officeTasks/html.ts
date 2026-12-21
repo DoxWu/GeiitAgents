@@ -101,6 +101,9 @@ export function generatedHtmlDocument(content: string, images: import('@/types/w
   const html = (fenced?.[1] ?? value).trim();
   if (!html || html.length > 1_000_000 || !/<html(?:\s[^>]*)?>/i.test(html) || /<\/?(?:iframe|object|embed|base)\b/i.test(html)
     || /<meta\b[^>]*http-equiv\s*=\s*["']?refresh\b/i.test(html)) throw new Error('HTML 成果无效或超过限制。');
+  for (const [, index] of html.matchAll(/asset:\/\/image-(\d+)/g)) {
+    if (!images[Number(index) - 1]) throw new Error('网页缺少素材 image-' + index + '，请修复图片引用后再导出。');
+  }
   const safe = htmlFromArtifact(`\`\`\`html\n${html}\n\`\`\``, images);
   if (!safe) throw new Error('HTML 成果无法安全导出。');
   return safe;

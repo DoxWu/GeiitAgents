@@ -141,7 +141,10 @@ export interface WorkArtifact {
   createdAt: string;
 }
 
+export type ProjectKind = 'document' | 'web' | 'chart' | 'slides' | 'chat';
+export interface EditorProject { id: string; kind: ProjectKind; title: string; updatedAt: string; content: string; images: WorkImage[] }
 export interface VaultData {
+  editorProjects?: EditorProject[];
   imageDraft?: import('@/officeTasks/composition').ImageStudioDraft | null;
   imageTasks?: import('@/officeTasks/composition').ImageStudioTask[];
   capabilities?: import('@/agents/capabilities').CapabilityResource[];

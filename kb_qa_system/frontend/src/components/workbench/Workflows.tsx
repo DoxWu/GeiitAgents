@@ -1,3 +1,5 @@
+import { firstPage, pageSize } from '@/api/library';
+import { LibrarySearch } from './LibrarySearch';
 import { TaskNavigation } from './TaskNavigation';
 import { useTaskNavigation } from '@/hooks/useTaskNavigation';
 import { useEffect, useRef, useState } from 'react';
@@ -24,7 +26,7 @@ const statuses: Record<TaskStatus, string> = { running: '运行中', succeeded: 
 const scheduleStatuses = { enabled: '已启用', paused: '已暂停', 'awaiting-device': '待设备', 'awaiting-authorization': '待授权', error: '需处理' } as const;
 const RUNS_PER_PAGE = 10;
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-export function Workflows() {
+export function Workflows({ focus }: {focus?: { id: string }} = {}) {
   const store = useWorkbenchStore();
   const organizations = useOrganizationOptions();
   const currentUser = useAuthStore(state => state.user);
@@ -42,8 +44,11 @@ export function Workflows() {
   const [scheduleKind, setScheduleKind] = useState<WorkflowScheduleKind>('interval');
   const [scheduleMinutes, setScheduleMinutes] = useState('60');
   const [scheduleEvent, setScheduleEvent] = useState('manual.event');
+  const [eventInput, setEventInput] = useState<'fixed' | 'reference' | 'csv'>('fixed');
+  const [coalesce, setCoalesce] = useState(false);
   const [scheduleConsent, setScheduleConsent] = useState<Record<string, boolean>>({});
   const [organizationId, setOrganizationId] = useState('');
+  const [libraryPage, setLibraryPage] = useState(firstPage);
   const [organizationTemplates, setOrganizationTemplates] = useState<OrganizationWorkflowTemplate[]>([]);
   const [selectedOrganizationTemplateId, setSelectedOrganizationTemplateId] = useState('');
   const [selectedRun, setSelectedRun] = useState(''), [artifactId, setArtifactId] = useState(''), [runsPage, setRunsPage] = useState(1);
@@ -54,13 +59,13 @@ export function Workflows() {
     setOrganizationTemplates([]);
     setSelectedOrganizationTemplateId('');
     if (!organizationId || !userId) return () => { current = false; };
-    void listOrganizationWorkflows(Number(organizationId)).then(items => {
+    void listOrganizationWorkflows(Number(organizationId), libraryPage).then(items => {
       if (current) setOrganizationTemplates(items);
     }).catch(() => {
-      if (current) setOrganizationTemplates([]);
+      if (current) { setOrganizationTemplates([]); setError('无法读取组织模板，请检查成员资格或重新搜索。'); }
     });
     return () => { current = false; };
-  }, [organizationId, userId]);
+  }, [organizationId, userId, libraryPage]);
   dirtyRef.current = dirty && (draftPending || store.workflowDraftSaving || Boolean(store.storageError));
   useEffect(() => {
     mounted.current = true;
@@ -78,6 +83,12 @@ export function Workflows() {
   useEffect(() => { setConsent(false); setScheduleConsent({}); }, [signature]);
   const node = draft.nodes.find(n => n.id === selected);
   const runs = store.taskRuns.filter(t => t.type === 'workflow.run');
+  useEffect(() => {
+    if (!focus) return;
+    const index = useWorkbenchStore.getState().taskRuns.filter(t => t.type === 'workflow.run').findIndex(t => t.id === focus.id);
+    if (index < 0) return;
+    setRunsPage(Math.floor(index / RUNS_PER_PAGE) + 1); setSelectedRun(focus.id); setArtifactId('');
+  }, [focus]);
   const runsPageCount = Math.max(1, Math.ceil(runs.length / RUNS_PER_PAGE));
   const currentRunsPage = Math.min(runsPage, runsPageCount);
   const pageRuns = runs.slice((currentRunsPage - 1) * RUNS_PER_PAGE, currentRunsPage * RUNS_PER_PAGE);
@@ -255,7 +266,7 @@ export function Workflows() {
     try {
       const minutes = Number(scheduleMinutes);
       await store.saveWorkflowSchedule({ id: crypto.randomUUID(), workflowId: draft.id, workflowRevision: draft.revision,
-        kind: scheduleKind, ...(scheduleKind === 'interval' ? { intervalMinutes: minutes } : { eventName: scheduleEvent.trim() }),
+        kind: scheduleKind, ...(scheduleKind === 'interval' ? { intervalMinutes: minutes } : { eventName: scheduleEvent.trim(), eventInput, coalesce }),
         input: clone(input), profileId: chosen, enabled: true, status: 'enabled', updatedAt: new Date().toISOString() });
       setNotice(scheduleKind === 'interval' ? '定时触发已保存；仅在客户端开启且密钥库解锁时执行。' : '事件触发已保存；事件到达后仍需客户端开启且密钥库解锁。'); setError('');
     } catch (e) { setError(e instanceof Error ? e.message : '无法保存触发器。'); }
@@ -297,8 +308,9 @@ export function Workflows() {
       <button className="work-command" disabled={busy || !draft.revision} onClick={() => { if (window.confirm('删除此工作流定义？已运行任务与成果会保留。')) { setBusy(true); void store.removeWorkflow(draft.id, draft.revision).then(() => { if (mounted.current) { setDraft(newWorkflow()); setDirty(false); } }).catch(e => { if (mounted.current) setError(String(e.message)); }).finally(() => { if (mounted.current) setBusy(false); }); } }}>删除定义</button>
     </div>
     {organizations.length > 0 && <section className="grid gap-3 border-t border-line pt-4 sm:grid-cols-[minmax(180px,1fr)_minmax(200px,1fr)_auto_auto]" aria-label="组织工作流共享">
-      <label className="work-label">组织<select aria-label="工作流共享组织" className="work-input" value={organizationId} onChange={event => setOrganizationId(event.target.value)}><option value="">选择组织</option>{organizations.map(org => <option key={org.id} value={org.id}>{org.name}</option>)}</select></label>
-      <label className="work-label">组织模板<select aria-label="组织工作流模板" className="work-input" value={selectedOrganizationTemplateId} onChange={event => setSelectedOrganizationTemplateId(event.target.value)} disabled={!organizationId}><option value="">新模板</option>{organizationTemplates.map(item => <option key={item.id} value={item.id}>{item.name}{item.ownerId === userId ? ' · 我创建' : ''}</option>)}</select></label>
+      {organizationId && <div className="sm:col-span-full"><LibrarySearch key={organizationId} page={libraryPage} count={organizationTemplates.length} disabled={busy} onLoad={setLibraryPage} /></div>}
+      <label className="work-label">组织<select aria-label="工作流共享组织" className="work-input" value={organizationId} disabled={busy} onChange={event => { setLibraryPage(firstPage); setOrganizationId(event.target.value); }}><option value="">选择组织</option>{organizations.map(org => <option key={org.id} value={org.id}>{org.name}</option>)}</select></label>
+      <label className="work-label">组织模板<select aria-label="组织工作流模板" className="work-input" value={selectedOrganizationTemplateId} onChange={event => setSelectedOrganizationTemplateId(event.target.value)} disabled={!organizationId}><option value="">新模板</option>{organizationTemplates.slice(0, pageSize).map(item => <option key={item.id} value={item.id}>{item.name}{item.ownerId === userId ? ' · 我创建' : ''}</option>)}</select></label>
       <button className="work-command self-end" disabled={busy || !organizationId || !draft.revision || dirty || Boolean(selectedOrganizationTemplateId && !canManageSelectedTemplate)} onClick={() => void publishToOrganization()}>{selectedOrganizationTemplateId ? '更新组织模板' : '发布到组织'}</button>
       <div className="flex gap-2 self-end"><button className="work-command" disabled={busy || !selectedOrganizationTemplateId} onClick={loadOrganizationTemplate}>载入组织模板</button>{selectedOrganizationTemplateId && canManageSelectedTemplate && <button className="work-command" disabled={busy} onClick={() => void deleteOrganizationTemplate()}>删除</button>}</div>
     </section>}
@@ -309,6 +321,12 @@ export function Workflows() {
       {node && <section className="grid min-w-0 gap-3 rounded border border-line p-4 sm:grid-cols-2" aria-label="步骤配置">
         <label className="work-label">步骤标题<input className="work-input" value={node.title} maxLength={80} onChange={e => patchNode(node.id, { title: e.target.value })} /></label>
         <button className="work-command justify-self-start self-end" onClick={() => removeNode(node.id)}>删除步骤及连线</button>
+        {['inspect_csv','render_chart'].includes(node.kind) && <>
+          <label className="work-label">表格来源<select className="work-input" value={node.tablePort?.nodeId ?? ''} onChange={e => patchNode(node.id, { tablePort: e.target.value ? { nodeId:e.target.value, path:'' } : undefined })}>
+            <option value="">任务输入 CSV</option>{draft.nodes.filter(n => draft.edges.some(edge => edge.from === n.id && edge.to === node.id)).map(n => <option key={n.id} value={n.id}>{n.title}</option>)}
+          </select></label>
+          {node.tablePort && <label className="work-label">CSV 或明细数组路径<input className="work-input" value={node.tablePort.path} placeholder="例如 result.rows，留空使用整个结果" maxLength={240} onChange={e => patchNode(node.id, { tablePort: { nodeId:node.tablePort!.nodeId, path:e.target.value } })} /></label>}
+        </>}
         {node.kind === 'create_document' || node.kind === 'function' || isWorkflowModelNode(node) ? <>
           {isWorkflowModelNode(node) && <label className="work-label sm:col-span-2">此步骤模型连接<select aria-label="此步骤模型连接" className="work-input" value={node.profileId || ''} onChange={e => patchNode(node.id, { profileId: e.target.value || undefined })}><option value="">使用工作流默认模型 · {store.profiles.find(p => p.id === chosen)?.name || (chosen === ACCOUNT_MODEL_ID ? '账号云端模型' : '未选择')}</option>{store.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>}
           {node.kind === 'function' && <FunctionNodeFields key={node.id} node={node} onChange={patch => patchNode(node.id, patch)} />}
@@ -355,12 +373,16 @@ export function Workflows() {
       <p className="text-xs text-ink-secondary">CSV 最多 50 行、12 列；输入随运行快照加密保存。节点不会读取其他文件。执行中可离开页签；锁库/关闭会中断，不自动重放。</p>
       {usesModel && <label className="work-label">工作流默认模型<select aria-label="工作流默认模型" className="work-input" value={chosen} onChange={e => { setProfileId(e.target.value); setConsent(false); }}><option value="">选择模型</option>{store.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>}
       {draft.nodes.flatMap(node => [...(node.agent?.capabilities ?? []), ...(node.capability ? [node.capability] : [])]).filter(resource => resource.kind === 'mcp').map((resource,index) => <span key={resource.id+index} className="inline-flex items-center"><Hint label={'MCP 工具 ' + resource.name}>{hasLocalMcp(resource) ? `本机 stdio · ${resource.localPackage?.name}@${resource.localPackage?.version} · 工具 ${resource.toolName}。运行时按任务启动，并以本机用户权限执行。` : `远程 HTTPS · ${resource.endpoint} · 工具 ${resource.toolName}。执行会发送映射输入并可能产生外部操作。`}</Hint></span>)}
+      <p className="text-sm text-ink-secondary">{draft.nodes.length} 个节点 · {draft.edges.length} 条连线 · 至多 {maxWorkflowModelRequests(draft.nodes)} 次模型请求 · {cloud ? '需逐次授权' : '需保持工作台解锁'}</p>
       {workflowHasLocalMcp(draft) && <p className="text-sm text-ink-secondary">此工作流包含本机 MCP，仅可手动运行；触发器不可用。</p>}
       {cloud && <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} />允许本次按已保存工作流向所选云端模型发送节点要求、所选输入与前置结果，并允许绑定 MCP 按映射输入执行（最多 {maxWorkflowModelRequests(draft.nodes)} 次模型请求，可能计费）</label>}
       <button className="work-command bg-brand text-white" disabled={busy || dirty || !draft.revision || Boolean(store.storageError) || needsDefault && !chosen || Boolean(cloud && !consent) || runs.some(r => r.status === 'running' && r.workflow?.definition.id === draft.id)} onClick={() => void start()}>手动运行工作流</button>
     </section>
     <section aria-label="工作流触发器" className="space-y-3 border-t border-line pt-4"><h2 className="font-semibold">触发器</h2>
       <div><Hint label="触发器说明">触发器只在应用开启且密钥库解锁时运行。包括 reference.added、task.completed 和 todo.completed。关闭客户端期间不会后台执行，错过的工作不会自动重放。云端步骤需要本次授权；含本机 MCP 的工作流不能使用触发器。</Hint></div>
+      {scheduleKind === 'event' && <div className="flex flex-wrap items-end gap-3 text-sm"><label className="work-label">事件内容
+        <select className="work-input" value={eventInput} onChange={e => setEventInput(e.target.value as typeof eventInput)}><option value="fixed">仅触发，沿用固定输入</option><option value="reference">将成果 / 资料正文 / 待办标题填入参考材料</option><option value="csv">将事件内容作为 CSV</option></select></label>
+        <label><input type="checkbox" checked={coalesce} onChange={e => setCoalesce(e.target.checked)} /> 待处理事件只保留最新一条</label></div>}
       <div className="grid gap-3 sm:grid-cols-[auto_1fr_auto]"><select aria-label="触发器类型" disabled={workflowHasLocalMcp(draft)} className="work-input" value={scheduleKind} onChange={e => setScheduleKind(e.target.value as WorkflowScheduleKind)}><option value="interval">定时</option><option value="event">事件</option></select>
         {scheduleKind === 'interval' ? <label className="work-label">间隔（分钟）<input aria-label="触发间隔分钟" className="work-input" type="number" min={5} max={43200} value={scheduleMinutes} onChange={e => setScheduleMinutes(e.target.value)} /></label> : <label className="work-label">事件名称<input aria-label="触发事件名称" className="work-input" maxLength={100} value={scheduleEvent} onChange={e => setScheduleEvent(e.target.value)} /></label>}
         <button className="work-command self-end" disabled={!draft.revision || busy || workflowHasLocalMcp(draft)} onClick={() => void addSchedule()}>添加触发器</button></div>
@@ -372,10 +394,19 @@ export function Workflows() {
           const routeId = node.profileId || item.profileId;
           return routeId === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(store.profiles.find(profile => profile.id === routeId)?.mode || '');
         });
-        const needsManual = item.status === 'awaiting-device' || item.status === 'awaiting-authorization' || item.status === 'error';
+        const needsManual = item.enabled && ['awaiting-device','awaiting-authorization','error'].includes(item.status);
+        const head = item.pendingEvents?.[0];
+        const consentId = JSON.stringify([item.id, item.workflowRevision, head?.id, item.profileId, item.nextRunAt]);
+        const sourceName = head && (item.eventName === 'task.completed' ? store.artifacts.find(a => a.id === head.artifactId)?.name
+          : item.eventName === 'reference.added' ? store.referenceDocuments.find(a => a.id === head.sourceId)?.name
+          : item.eventName === 'todo.completed' ? store.personalItems.find(a => a.id === head.sourceId)?.title : undefined);
         return <li key={item.id} className="flex flex-wrap items-center gap-2 rounded border border-line p-3 text-sm"><span>{item.kind === 'interval' ? `每 ${item.intervalMinutes} 分钟` : `事件：${item.eventName}`} · {scheduleStatuses[item.status]}{item.nextRunAt ? ` · 下次 ${new Date(item.nextRunAt).toLocaleString()}` : ''}</span>
-          {itemCloud && (item.status === 'awaiting-authorization' || item.status === 'error') && <label className="flex items-center gap-1"><input type="checkbox" checked={Boolean(scheduleConsent[item.id])} onChange={e => setScheduleConsent({ ...scheduleConsent, [item.id]: e.target.checked })} />本次云端模型/MCP执行授权</label>}
-          {needsManual && <button className="work-command" disabled={itemCloud && !scheduleConsent[item.id]} onClick={() => { const allowed=Boolean(scheduleConsent[item.id]); setScheduleConsent(current => ({...current,[item.id]:false})); void store.runWorkflowSchedule(item.id, allowed).then(() => setNotice('已按当前触发器创建运行记录。')).catch(e => setError(e instanceof Error ? e.message : '无法执行触发器。')); }}>现在运行</button>}
+          {item.pendingEvents?.length ? <span>待处理 {item.pendingEvents.length} 条 · {item.eventInput === 'reference' ? '发送事件正文' : item.eventInput === 'csv' ? '发送事件 CSV' : '固定输入'} · {new Date(item.pendingEvents[0].createdAt).toLocaleString()}</span> : null}
+          {item.lastError && <span className="text-xs text-ink-secondary">{item.lastError}</span>}
+          {needsManual && head && <><span className="truncate">{sourceName || (head.sourceId === 'manual' ? '手动事件' : '来源不可用')}</span>
+            <button className="work-command" onClick={() => void store.skipWorkflowEvent(item.id, head.id).catch(e => setError(e.message))}>跳过本条</button></>}
+          {itemCloud && needsManual && <label className="flex items-center gap-1"><input type="checkbox" checked={Boolean(scheduleConsent[consentId])} onChange={e => setScheduleConsent({ ...scheduleConsent, [consentId]: e.target.checked })} />本次云端模型/MCP执行授权</label>}
+          {needsManual && <button className="work-command" disabled={itemCloud && !scheduleConsent[consentId]} onClick={() => { const allowed=Boolean(scheduleConsent[consentId]); setScheduleConsent(current => ({...current,[consentId]:false})); void store.runWorkflowSchedule(item.id, allowed, head?.id).then(() => setNotice('已按当前触发器创建运行记录。')).catch(e => setError(e instanceof Error ? e.message : '无法执行触发器。')); }}>现在运行</button>}
           {item.status === 'enabled' || item.status === 'paused' ? <button className="work-command" onClick={() => void store.toggleWorkflowSchedule(item.id, item.status === 'paused').catch(e => setError(e instanceof Error ? e.message : '无法修改触发器。'))}>{item.status === 'enabled' ? '暂停' : '恢复'}</button> : null}
           <button className="work-command" onClick={() => void store.removeWorkflowSchedule(item.id).catch(e => setError(e instanceof Error ? e.message : '无法删除触发器。'))}>删除</button></li>;
       })}</ul>

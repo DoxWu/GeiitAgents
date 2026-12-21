@@ -19,6 +19,7 @@ export interface WorkflowNode {
   condition?: WorkflowCondition; loop?: WorkflowLoop;
   fn?: WorkflowFunction; functionBranch?: boolean;
   capability?: CapabilityResource;
+  tablePort?: import('./tablePort').TablePort;
   trigger?: { kind: 'manual' | 'interval' | 'event'; intervalMinutes?: number; eventName?: string };
   agent?: AgentDefinition; bindings?: Record<string, AgentInputBinding>;
 }
@@ -28,6 +29,7 @@ export interface WorkflowDefinition {
 }
 export function pruneAgentStepBindings(definition: WorkflowDefinition): WorkflowDefinition {
   return { ...definition, nodes: definition.nodes.map(node => {
+    if (node.tablePort && !definition.edges.some(e => e.from === node.tablePort!.nodeId && e.to === node.id)) return { ...node, tablePort: undefined };
     if (!nodeContract(node) || !node.bindings) return node;
     const bindings = Object.fromEntries(Object.entries(node.bindings).filter(([, binding]) =>
       binding.source !== 'step' || definition.edges.some(edge => edge.from === binding.nodeId && edge.to === node.id)));
@@ -74,8 +76,13 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
   if (!Array.isArray(d.nodes) || (!allowEmpty && !d.nodes.length) || d.nodes.length > 12) fail('工作流需要 1–12 个步骤。');
   if (!Array.isArray(d.edges) || d.edges.length > 66) fail();
   for (const value of d.nodes) {
-    const n = record(value, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability']);
+    const n = record(value, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability', 'tablePort']);
     text(n.id, 200, 1); text(n.title, 80, allowEmpty ? 0 : 1); text(n.text, isWorkflowModelNode({ kind: n.kind as WorkflowNodeKind }) ? 10000 : 50000);
+    if (n.tablePort !== undefined) {
+      if (n.kind !== 'inspect_csv' && n.kind !== 'render_chart') fail('只有表格和图表步骤可以指定表格来源。');
+      const port = record(n.tablePort, ['nodeId','path']);
+      text(port.nodeId, 200, 1); text(port.path, 240);
+    }
     text(n.unit, 20); integer(n.x, 0, 2000); integer(n.y, 0, 2000); integer(n.categoryColumn, 0, 11);
     if (typeof n.kind !== 'string' || !Object.prototype.hasOwnProperty.call(NODE_LABELS, n.kind) || typeof n.includeInputs !== 'boolean'
       || !['bar', 'horizontal_bar', 'line', 'pie', 'scatter'].includes(String(n.chartType)) || !Array.isArray(n.valueColumns) || !n.valueColumns.length || n.valueColumns.length > 6
@@ -154,6 +161,9 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
     const pair = JSON.stringify([e.from, e.to, e.when ?? null]);
     if (!ids.has(e.from) || !ids.has(e.to) || e.from === e.to || pairs.has(pair)) fail('连线包含缺失步骤、自连接或重复连接。');
     pairs.add(pair);
+  }
+  for (const node of definition.nodes) {
+    if (node.tablePort && !definition.edges.some(edge => edge.from === node.tablePort!.nodeId && edge.to === node.id)) fail(node.title + '：请连接所选表格来源。');
   }
   for (const node of definition.nodes.filter(n => ['agent', 'agent_condition', 'function'].includes(n.kind))) {
     for (const [key, binding] of Object.entries(node.bindings ?? {})) {

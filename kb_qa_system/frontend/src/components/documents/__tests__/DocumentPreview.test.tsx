@@ -62,6 +62,7 @@ function createMockDoc(
     file_size: 1024,
     status: "completed",
     visibility: "private",
+    can_manage: true,
     folder_id: null,
     processing_step: null,
     processing_progress: 100,

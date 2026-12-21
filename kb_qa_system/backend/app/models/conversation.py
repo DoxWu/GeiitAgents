@@ -49,6 +49,8 @@ class Conversation(Base):
     # 主键 ID
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
 
+    knowledge_scope: Mapped[str] = mapped_column(String(40), default='all', server_default='all')
+
     # 对话标题（默认取第一条消息的前20个字）
     title: Mapped[str] = mapped_column(String(200), default="新对话", server_default="新对话")
 

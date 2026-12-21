@@ -7,14 +7,17 @@ const WebDesigner = lazy(() => import('./WebDesigner').then(module => ({ default
 const AgentStudio = lazy(() => import('./AgentStudio').then(module => ({ default: module.AgentStudio })));
 const CapabilityStudio = lazy(() => import('./CapabilityStudio').then(m => ({ default: m.CapabilityStudio })));
 const ImageStudio = lazy(() => import('./ImageStudio').then(m => ({ default: m.ImageStudio })));
+const LongTaskRuns = lazy(() => import('./LongTaskRuns').then(m => ({ default: m.LongTaskRuns })));
 const tabs = { document: '文档生成', long: '长任务', image: '图片生成', chart: '图表工具', web: '网页设计', agents: '智能体仓库', resources: '资源仓库' };
 type Tab = keyof typeof tabs;
 function LongTasks() {
-  const [view, setView] = useState<'workflow' | 'tools'>('workflow'), [visited, setVisited] = useState(false);
+  const [view, setView] = useState<'workflow' | 'tools' | 'runs'>('workflow'), [visited, setVisited] = useState(false);
+  const [focus, setFocus] = useState<{ id: string }>();
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col"><div className="flex flex-wrap gap-2 border-b border-line px-4 py-2" role="tablist" aria-label="长任务模式">
     <button className="work-command" role="tab" aria-selected={view === 'workflow'} onClick={() => setView('workflow')}>流程编排</button>
     <button className="work-command" role="tab" aria-selected={view === 'tools'} onClick={() => { setView('tools'); setVisited(true); }}>自主多步骤与历史</button>
-  </div><div className={`${view === 'workflow' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><Workflows /></div>{visited && <div className={`${view === 'tools' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><OfficeToolTasks /></div>}</div>;
+    <button className="work-command" role="tab" aria-selected={view === 'runs'} onClick={() => setView('runs')}>运行中心</button>
+  </div>{view === 'runs' && <LongTaskRuns open={run => { setFocus({ id:run.id }); if (run.type === 'office.tools') { setVisited(true); setView('tools'); } else setView('workflow'); }} />}<div className={`${view === 'workflow' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><Workflows focus={focus} /></div>{visited && <div className={`${view === 'tools' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><OfficeToolTasks focus={focus} /></div>}</div>;
 }
 
 export function OfficeTasks() {

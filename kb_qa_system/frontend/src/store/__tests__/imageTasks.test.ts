@@ -85,11 +85,66 @@ it('counts images across every task before admitting more materials', async () =
   vi.spyOn(PrivateVault.prototype, 'save').mockResolvedValue(undefined);
   const bytes = new Uint8Array(1_500_000); bytes.set([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]);
   const image = { name: 'synthetic.png', mimeType: 'image/png' as const, dataUrl: `data:image/png;base64,${Buffer.from(bytes).toString('base64')}`, bytes: bytes.length };
-  const withImage = (id: string) => { const value = task(id); value.draft.result = image; return value; };
+  const withImage = (id: string, variant: number) => {
+    bytes[10] = variant;
+    const value = task(id);
+    value.draft.result = { ...image, dataUrl: 'data:image/png;base64,' + Buffer.from(bytes).toString('base64') };
+    return value;
+  };
   // Synthetic existing accounting at the boundary, without allocating 128 MB
   // in every ordinary store test. The new image still receives full validation.
   store.setState({ conversations: [{ id: 'budget', profileId: '', title: '', updatedAt: new Date().toISOString(), messages: [{ id: 'budget', role: 'user', content: '', createdAt: new Date().toISOString(), images: [{ ...image, bytes: MAX_VAULT_IMAGE_BYTES - image.bytes * 5 }] }] }] });
-  for (let i = 0; i < 5; i++) await store.getState().saveImageTask(withImage(`image-${i}`));
-  await expect(store.getState().saveImageTask(withImage('overflow'))).rejects.toThrow('128 MiB');
-  expect(store.getState().imageTasks).toHaveLength(5);
+  for (let i = 0; i < 5; i++) await store.getState().saveImageTask(withImage(`image-${i}`, i + 1));
+  await store.getState().saveImageTask(withImage('duplicate', 1));
+  await expect(store.getState().saveImageTask(withImage('overflow', 6))).rejects.toThrow('128 MiB');
+  expect(store.getState().imageTasks).toHaveLength(6);
+});
+
+
+it('finishes on the original task after switching, preserves versions and fences lock', async () => {
+  const { runStudioImage } = await import('../imageJobs');
+  const a = task('a'), b = task('b');
+  const img = generatedImageFromBase64('iVBORw0KGgo=');
+  await store.getState().saveImageTask(a);
+  function deferredImage() {
+    let resolve!: (img: ReturnType<typeof generatedImageFromBase64>) => void;
+    const promise = new Promise<typeof img>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const deferred = deferredImage();
+  const first = runStudioImage('a', 'request A', 'primary', () => deferred.promise);
+  await store.getState().saveImageTask(b);
+  deferred.resolve(img); await first;
+  expect(store.getState().imageTasks.find(t => t.id === 'b')).toEqual(b);
+  await runStudioImage('a', 'request B', 'primary', async () => img);
+  await store.getState().saveImageTask({ ...a, name: 'renamed' });
+  const saved = store.getState().imageTasks.find(t => t.id === 'a');
+  expect(saved?.receipt?.prompt).toBe('request B');
+  expect(saved?.versions?.[0].prompt).toBe('request A');
+  const next = deferredImage();
+  const pending = runStudioImage('b', 'request C', 'main', () => next.promise);
+  await store.getState().lock(); await store.getState().unlock(password);
+  next.resolve(img); await pending;
+  expect(store.getState().imageTasks.find(t => t.id === 'b')).toEqual(b);
+});
+
+it('exports a pending edit without losing the completed result shared across encrypted projects', async () => {
+  const { importVaultBackup } = await import('@/services/vaultBackup');
+  const { vaultImageBytes } = await import('@/services/vaultAssets');
+  const { Blob: NativeBlob } = await import('node:buffer');
+  vi.stubGlobal('Blob', NativeBlob);
+  const image = { ...generatedImageFromBase64('iVBORw0KGgo='), mimeType: 'image/png' as const };
+  const saved = task('pending');
+  const receipt = { prompt: 'original', model: 'model', createdAt: saved.updatedAt };
+  await store.getState().saveImageTask({ ...saved, receipt, draft: { ...saved.draft, result: image } });
+  for (const id of ['web-a', 'web-b']) store.getState().updateProject(id, { id, kind: 'web', title: id, updatedAt: saved.updatedAt, images: [image], content: JSON.stringify({ text: id }) });
+  store.getState().queueImageTask({ ...saved, name: 'edited' });
+  const { file } = await store.getState().exportWorkbenchBackup(password, false);
+  const { data } = await importVaultBackup(file, password);
+  expect(data.imageTasks?.[0]).toMatchObject({ name: 'edited', receipt, draft: { result: image } });
+  expect(vaultImageBytes(data)).toBe(image.bytes);
+  await store.getState().lock(); expect(store.getState().editorProjects).toEqual([]);
+  await store.getState().unlock(password);
+  expect(store.getState().editorProjects).toEqual(data.editorProjects);
+  expect(store.getState().editorProjects.map(p => p.images[0])).toEqual([image, image]);
 });

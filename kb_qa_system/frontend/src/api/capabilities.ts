@@ -1,9 +1,10 @@
+import { pageQuery, type LibraryPage } from './library';
 import { apiClient } from './client';
 import { hasLocalMcp, validateCapability, type CapabilityResource } from '@/agents/capabilities';
 import { stableJson } from '@/utils/stableJson';
 import { callLocalMcp, cancelLocalMcp, isLocalMcpDesktop as isDesktop, localMcpConfig, statusLocalMcp } from '@/services/localMcp';
 export interface SharedCapability { id: string; organizationId: number | null; ownerId: number; status: 'pending' | 'published' | 'disabled'; resource: CapabilityResource }
-export const listCapabilities = () => apiClient.get<SharedCapability[]>('/capabilities', { cache: 'no-store' });
+export const listCapabilities = (page?: LibraryPage) => apiClient.get<SharedCapability[]>('/capabilities' + (page ? pageQuery(page) : ''), { cache: 'no-store' });
 export const publishCapability = (resource: CapabilityResource, organizationId: number | null) => {
   if (hasLocalMcp(resource)) throw new Error('本机 MCP 只能保存在私有能力仓库。');
   return apiClient.post<SharedCapability>('/capabilities', { resource, organizationId });

@@ -4,6 +4,7 @@ import { DEFAULT_IMAGE_CANVAS, compositionPrompt, imageCanvas, newCompositionSha
 import { downloadGeneratedWorkImage, readWorkImages, workImageFromDataUrl } from '@/services/workbenchImages';
 import { CompositionCanvas } from './CompositionCanvas';
 import { ImageCanvasSettings } from './ImageCanvasSettings';
+import { useImageJobs } from '@/store/imageJobs';
 import { ImageGenerator } from './ImageGenerator';
 import { ImageOutputSettings } from './ImageOutputSettings';
 import { useWorkbenchFence } from '@/hooks/useWorkbenchFence';
@@ -26,10 +27,13 @@ export function ImageStudio() {
   const previousUnlocked = useRef(store.unlocked);
   const mounted = useRef(true), capture = useWorkbenchFence();
   const canvas = imageCanvas(draft.canvas);
+  const jobs = useImageJobs();
+  const saved = store.imageTasks.find(task => task.id === taskId);
+  const result = saved?.draft.result ?? draft.result;
   function downloadResult() {
-    if (!draft.result) return;
+    if (!result) return;
     try {
-      downloadGeneratedWorkImage(draft.result);
+      downloadGeneratedWorkImage(result);
       setNotice('图片下载已开始。');
     } catch {
       setNotice('图片下载失败，请重试。');
@@ -114,7 +118,7 @@ export function ImageStudio() {
         <div className="grid min-w-0 gap-3 sm:grid-cols-2">
           <label className="work-label">图片任务<select aria-label="图片任务" className="work-input" value={taskId} onChange={event => void changeTask('select', event.target.value)}>
             {!store.imageTasks.some(task => task.id === taskId) && <option value={taskId}>{name}</option>}
-            {store.imageTasks.map(task => <option key={task.id} value={task.id}>{task.id === taskId ? name : task.name}</option>)}
+            {store.imageTasks.map(task => <option key={task.id} value={task.id}>{task.id === taskId ? name : task.name}{jobs[task.id]?.controller ? ' · 生成中' : jobs[task.id]?.recovery ? ' · 待下载' : jobs[task.id]?.unsaved ? ' · 未保存' : ''}</option>)}
           </select></label>
           <label className="work-label">图片任务名称<input className="work-input" maxLength={100} value={name} onChange={event => setName(event.target.value)} /></label>
         </div>
@@ -124,7 +128,7 @@ export function ImageStudio() {
           <button type="button" className="work-command" onClick={() => setDeleting(true)}>删除图片任务</button>
           {deleting && <><span className="self-center text-sm">确认删除当前任务及图片？</span><button type="button" className="work-command text-danger" onClick={() => void changeTask('delete')}>确认删除图片任务</button><button type="button" className="work-command" onClick={() => setDeleting(false)}>取消删除</button></>}
         </div>
-        <Hint label="图片任务">每个任务独立保存构图、提示词、参考图及生成结果；切换时取消当前生图。最多 50 个任务，所有任务共用本机图片容量。</Hint>
+        <Hint label="图片任务">每个任务独立保存构图、提示词、参考图及生成结果；切换后继续生成，锁库后停止等待。最多 50 个任务，所有任务共用本机图片容量。</Hint>
       </div>
       <div><Hint label="构图与参考图">设置画布尺寸、背景和区域构图。生图会携带当前区域的坐标、大小、旋转与层级，并直接发送上传的参考原图；视觉整理提示词为可选步骤。参考图需要模型支持图片编辑，构图仍可能产生位置偏差。</Hint></div>
       <div className="grid min-w-0 items-start gap-6 xl:grid-cols-2">
@@ -154,7 +158,13 @@ export function ImageStudio() {
             if (taskEpoch.current !== currentEpoch || activeTask.current !== taskId) return;
             setDraft(validateImageStudio({ ...latest.current, result: image })); setNotice('图片已生成，草稿正在加密保存。');
           }} />
-          {draft.result && <figure className="min-w-0 max-w-full"><img className="max-h-96 w-full max-w-full object-contain" src={draft.result.dataUrl} alt="模型生成结果" /><button type="button" className="work-command mt-2 inline-flex" onClick={downloadResult}>下载图片</button></figure>}
+          {result && <figure className="min-w-0 max-w-full"><img className="max-h-96 w-full max-w-full object-contain" src={result.dataUrl} alt="模型生成结果" /><button type="button" className="work-command mt-2 inline-flex" onClick={downloadResult}>下载图片</button></figure>}
+          {saved?.receipt && <details className="text-sm"><summary>实际模型 · {saved.receipt.model} · 查看提示词</summary><p className="whitespace-pre-wrap break-words">{saved.receipt.prompt}</p></details>}
+          {!!saved?.versions?.length && <details><summary>历史版本（{saved.versions.length}）</summary>{saved.versions.map((v, i) => <div className="my-2 grid gap-2 text-xs" key={v.createdAt}>
+            <img className="h-28 max-w-full object-contain" src={v.image.dataUrl} alt="历史版本" />{v.model} · {new Date(v.createdAt).toLocaleString()}
+            <p className="break-words">{v.prompt}</p><div className="flex gap-2"><button type="button" className="work-command" onClick={() => downloadGeneratedWorkImage(v.image)}>下载此版</button>
+            <button type="button" className="work-command" onClick={() => { if (window.confirm('删除这张历史图片？')) void store.saveImageTask({ ...saved, draft: { ...draft, result }, versions: saved.versions?.filter((_, n) => n !== i) }, false, true).catch(e => setNotice(e.message)); }}>移除此版</button></div>
+          </div>)}</details>}
         </div>
       </div>
     </fieldset>

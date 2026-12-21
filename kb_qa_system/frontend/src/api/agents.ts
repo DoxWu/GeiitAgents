@@ -1,9 +1,10 @@
+import { pageQuery, type LibraryPage } from './library';
 import { apiClient } from '@/api/client';
 import type { AgentDefinition, PublicAgent } from '@/agents/definition';
 import { hasLocalMcp } from '@/agents/capabilities';
 
-export async function listPublicAgents(): Promise<PublicAgent[]> {
-  return apiClient.get('/agents/public?limit=100', { cache: 'no-store', redirect: 'error' });
+export async function listPublicAgents(page?: LibraryPage): Promise<PublicAgent[]> {
+  return apiClient.get('/agents/public' + (page ? pageQuery(page) : '?limit=100'), { cache: 'no-store', redirect: 'error' });
 }
 
 export async function listMyPublicAgents(): Promise<PublicAgent[]> {

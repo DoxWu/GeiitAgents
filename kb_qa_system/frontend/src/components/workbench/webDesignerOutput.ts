@@ -8,7 +8,10 @@ export function htmlFromArtifact(content: string, images: WorkImage[]): string |
   if (!raw || raw.length > 1_000_000) return null;
   // Repeated image placeholders must not expand a bounded model response into
   // an unbounded string before the preview/backup limits can run.
-  let remaining = 7_990_000 - raw.length;
+  // A legitimate 4K original can exceed the preview budget by itself. Permit
+  // one copy of each supplied image; keep repeated placeholder expansion bounded.
+  const originalSize = images.reduce((n, image) => n + image.dataUrl.length, 0);
+  let remaining = Math.min(180 * 1024 * 1024, Math.max(7_990_000, originalSize + 1_000_000)) - raw.length;
   let overflow = false;
   let html = raw.replace(/asset:\/\/image-(\d+)/g, (asset, number: string) => {
     const value = images[Number(number) - 1]?.dataUrl ?? '';

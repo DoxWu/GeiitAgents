@@ -4,8 +4,8 @@ import { formatReminderDate, resolveReminderTime, wallTime, wallTimeCandidates }
 import type { ReminderForm, ReminderEdit } from '@/personal/reminderDraft';
 export type { ReminderFields, ReminderEdit } from '@/personal/reminderDraft';
 
-export function ReminderEditor({ original, form, onChange, disabled, conflict, onSave, onCancel, onReload }: {
-  original?: ServerReminder; form: ReminderForm; onChange: (form: ReminderForm) => void; disabled: boolean; conflict: boolean;
+export function ReminderEditor({ original, form, onChange, disabled, submitDisabled = false, conflict, onSave, onCancel, onReload }: {
+  original?: ServerReminder; form: ReminderForm; onChange: (form: ReminderForm) => void; disabled: boolean; submitDisabled?: boolean; conflict: boolean;
   onSave: (fields: ReminderEdit) => Promise<void>; onCancel: () => void; onReload: () => void;
 }) {
   const initialZone = original?.timezone || form.timezone;
@@ -15,7 +15,7 @@ export function ReminderEditor({ original, form, onChange, disabled, conflict, o
   function change(patch: Partial<ReminderForm>) { onChange({ ...form, ...patch }); setError(''); }
   const candidates = useMemo(() => { try { return wallTimeCandidates(time, timezone); } catch { return []; } }, [time, timezone]);
   async function save(event: React.FormEvent) {
-    event.preventDefault(); if (disabled || conflict) return; setError('');
+    event.preventDefault(); if (disabled || submitDisabled || conflict) return; setError('');
     try {
       const fields: ReminderEdit = {};
       if (!subject.trim() || !body.trim()) throw new Error('请填写提醒主题和内容。');
@@ -47,7 +47,7 @@ export function ReminderEditor({ original, form, onChange, disabled, conflict, o
       </fieldset>
       {conflict && <div className="text-sm"><p>服务端版本已变化，草稿已保留。请先载入最新版本后重新编辑。</p><button type="button" className="work-command mt-2" disabled={disabled} onClick={onReload}>载入最新版本（放弃草稿）</button></div>}
       {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-      <div className="flex flex-wrap gap-2"><button className="work-command justify-center bg-brand text-white" disabled={disabled || conflict || !subject.trim() || !body.trim()}>{original ? '保存修改' : '保存提醒'}</button>{original && <button type="button" className="work-command" disabled={disabled} onClick={onCancel}>退出编辑</button>}</div>
+      <div className="flex flex-wrap gap-2"><button className="work-command justify-center bg-brand text-white" disabled={disabled || submitDisabled || conflict || !subject.trim() || !body.trim()}>{original ? '保存修改' : '保存提醒'}</button>{original && <button type="button" className="work-command" disabled={disabled} onClick={onCancel}>退出编辑</button>}</div>
     </form>
   </section>;
 }

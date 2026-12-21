@@ -65,3 +65,26 @@ export function validateGeneratedImageAsset(image: GeneratedWorkImage): void {
   const result = generatedImageFromDataUrl(image.dataUrl, image.name);
   if (result.bytes !== image.bytes || result.mimeType !== image.mimeType) throw new Error(INVALID);
 }
+
+// Extra results belong to the running task. Never write them into a single-image draft implicitly.
+const alternatives = new WeakMap<GeneratedWorkImage, GeneratedWorkImage[]>();
+export function imageBatch(images: GeneratedWorkImage[]) {
+  if (!images.length) throw new Error('图片服务没有返回可用图片。');
+  if (images.length > 1) alternatives.set(images[0], images.slice(1));
+  return images[0];
+}
+export function otherResults(image: GeneratedWorkImage) {
+  return alternatives.get(image) ?? [];
+}
+
+export function receivedBatch(result: { data_url: string; additional_images?: string[] }, name: string) {
+  const images: GeneratedWorkImage[] = [];
+  let error: unknown;
+  const extras = Array.isArray(result.additional_images) ? result.additional_images.slice(0, 7) : [];
+  for (const url of [result.data_url, ...extras]) {
+    try { images.push(generatedImageFromDataUrl(url, name)); }
+    catch (e) { error = e; }
+  }
+  if (!images.length && error) throw error;
+  return imageBatch(images);
+}

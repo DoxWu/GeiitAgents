@@ -1,3 +1,4 @@
+import { DocumentScope } from '@/components/documents/DocumentScope';
 /**
  * 文档库选择器弹窗
  *
@@ -234,12 +235,7 @@ export function DocumentLibraryPicker({
                           <span>{doc.chunk_count} 块</span>
                         </>
                       )}
-                      {doc.visibility === "public" && (
-                        <>
-                          <span>·</span>
-                          <span className="text-brand">公共库</span>
-                        </>
-                      )}
+                      <DocumentScope doc={doc} />
                     </div>
                   </div>
 

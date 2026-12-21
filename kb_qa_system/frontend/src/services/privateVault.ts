@@ -1,4 +1,6 @@
-import { imageStudioBytes, validateImageStudio, validateImageTasks } from '@/officeTasks/composition';
+import { validateEditorProjects } from './editorProjects';
+import { readSnapshot, serializeSnapshot, vaultImageBytes } from './vaultAssets';
+import { validateImageStudio, validateImageTasks } from '@/officeTasks/composition';
 import type { VaultData } from "@/types/workbench";
 import type { VaultStorage } from './privateVaultStorage';
 import { decodeBase64 as decode, encodeBase64 as encode } from './binaryBase64';
@@ -64,7 +66,7 @@ export class PrivateVault {
         const plaintext = await crypto.subtle.decrypt(
           { name: "AES-GCM", iv: decode(envelope.iv), additionalData: context }, key, decode(envelope.ciphertext),
         );
-        data = JSON.parse(new TextDecoder().decode(plaintext));
+        data = readSnapshot(new TextDecoder().decode(plaintext));
         if (!Array.isArray(data.profiles) || !Array.isArray(data.conversations)
           || data.workflows !== undefined && !Array.isArray(data.workflows)
           || data.workflowSchedules !== undefined && !Array.isArray(data.workflowSchedules)
@@ -90,6 +92,7 @@ export class PrivateVault {
           data.taskRuns?.forEach(t => { if (t.workflow) { validateWorkflow(t.workflow.definition); validateWorkflowInput(t.workflow.input); } });
         }
         if (data.imageDraft) validateImageStudio(data.imageDraft);
+        if (data.editorProjects !== undefined) validateEditorProjects(data.editorProjects);
         if (data.imageTasks !== undefined) validateImageTasks(data.imageTasks);
         if (data.capabilities !== undefined) {
           if (!Array.isArray(data.capabilities) || data.capabilities.length > 100 || new Set(data.capabilities.map(r => r.id)).size !== data.capabilities.length) throw new Error();
@@ -103,19 +106,17 @@ export class PrivateVault {
         }
         if (data.pptxDraft != null) { const { validatePptxDesign } = await import('@/officeTasks/pptxDesign'); validatePptxDesign(data.pptxDraft); }
         const { validateDocumentTask } = await import('@/officeTasks/document');
-        const { validateWorkImage, MAX_VAULT_IMAGE_BYTES } = await import('@/services/workbenchImages');
-        let workImageBytes = 0;
+        const { validateWorkImage, validateGeneratedWorkImage, MAX_VAULT_IMAGE_BYTES } = await import('@/services/workbenchImages');
+
         for (const conversation of data.conversations) for (const message of conversation.messages ?? []) for (const image of message.images ?? []) {
-          validateWorkImage(image); workImageBytes += image.bytes;
+          validateWorkImage(image);
         }
         for (const task of data.taskRuns ?? []) {
           if (task.type === 'document.generate-markdown') validateDocumentTask({ title: task.title, instruction: task.instruction,
             outputFormat: task.outputFormat, sourceName: task.sourceName, sourceContent: task.sourceContent, referenceImages: task.referenceImages });
-          for (const image of task.referenceImages ?? []) { validateWorkImage(image); workImageBytes += image.bytes; }
+          for (const image of task.referenceImages ?? []) { validateGeneratedWorkImage(image); }
         }
-        for (const slide of data.pptxDraft?.slides ?? []) if (slide.image) workImageBytes += slide.image.bytes;
-        workImageBytes += imageStudioBytes(data);
-        if (workImageBytes > MAX_VAULT_IMAGE_BYTES) throw new Error();
+        if (vaultImageBytes(data) > MAX_VAULT_IMAGE_BYTES) throw new Error();
       } catch {
         throw new Error("口令错误或本机密钥库已损坏。");
       }
@@ -129,7 +130,7 @@ export class PrivateVault {
   }
 
   save(data: VaultData): Promise<void> {
-    const snapshot = JSON.stringify(data);
+    const snapshot = serializeSnapshot(data);
     const sizeError = () => new Error('本机工作台数据超过 192 MiB 快照上限，请导出备份后删除不需要的历史或正文。');
     if (snapshot.length > MAX_VAULT_SNAPSHOT_BYTES) return Promise.reject(sizeError());
     const key = this.key;

@@ -104,7 +104,7 @@ export function normalizeWebComponents(value: unknown): WebDesignComponent[] {
       height: Number(item.height) || kind.height,
       background: typeof item.background === 'string' && COLOR.test(item.background) ? item.background : initialColors.surface,
       color: typeof item.color === 'string' && COLOR.test(item.color) ? item.color : initialColors.text,
-      ...(Number.isInteger(item.imageIndex) && Number(item.imageIndex) >= 0 && Number(item.imageIndex) < 3 ? { imageIndex: item.imageIndex } : {}),
+      ...(Number.isInteger(item.imageIndex) && Number(item.imageIndex) >= 0 && Number(item.imageIndex) < 50 ? { imageIndex: item.imageIndex } : {}),
     });
     components.push(component);
     ids.add(component.id);

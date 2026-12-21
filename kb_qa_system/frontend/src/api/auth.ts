@@ -92,12 +92,25 @@ export async function getCurrentUser(): Promise<UserResponse> {
  * @param refreshToken - Refresh Token（可选，提供后一并吊销）
  * @returns 删除结果消息
  */
+export interface AccountImpact {
+  transfers: Array<{ organization: string; recipient: string; counts: Record<string, number> }>;
+  blockers: string[];
+  private_documents: number;
+  public_count: number;
+  confirmation: string;
+}
+
+export function getAccountImpact() {
+  return apiClient.get<AccountImpact>(API_PATHS.ACCOUNT_DELETE + '/impact', { cache: 'no-store' });
+}
+
 export async function deleteAccount(
   password: string,
   refreshToken?: string,
+  handover?: string,
 ): Promise<{ message: string }> {
   return apiClient.delete<{ message: string }>(API_PATHS.ACCOUNT_DELETE, {
-    body: JSON.stringify({ password, refresh_token: refreshToken }),
+    body: JSON.stringify({ password, refresh_token: refreshToken, handover_confirmation: handover }),
   });
 }
 

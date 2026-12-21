@@ -43,6 +43,66 @@ redis.call('SET', KEYS[global_slot], token, 'EX', ttl)
 return {user_slot, global_slot}
 """
 
+
+# Queue members are user_id:random_token. Use Redis time across API replicas.
+# Only the first waiting request of each user competes; prefer users with no
+# active lease, then rotate by last service, then FIFO. No request bodies stored.
+_FAIR_ACQUIRE = """
+local cap, total, token, ttl = tonumber(ARGV[1]), tonumber(ARGV[2]), ARGV[3], tonumber(ARGV[4])
+local uid, borrow = ARGV[5], ARGV[6] == '1'
+local queue, served = KEYS[#KEYS-1], KEYS[#KEYS]
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+redis.call('ZREMRANGEBYSCORE', queue, '-inf', now - tonumber(ARGV[7]))
+redis.call('ZREMRANGEBYSCORE', served, '-inf', now - 120000000)
+local waiting = redis.call('ZRANGE', queue, 0, -1)
+local owned = 0
+for _, entry in ipairs(waiting) do
+    if string.match(entry, '^([^:]+):') == uid then owned = owned + 1 end
+end
+if not redis.call('ZSCORE', queue, token) then
+    if owned >= 8 or #waiting >= 128 then return {-1} end
+    redis.call('ZADD', queue, now, token)
+    table.insert(waiting, token)
+    redis.call('EXPIRE', queue, 90)
+end
+local active, free = {}, nil
+for slot = 1, total do
+    local lease = redis.call('GET', KEYS[total + slot])
+    if not lease then free = free or slot
+    else
+        local owner = string.match(lease, '^([^:]+):')
+        if owner then active[owner] = (active[owner] or 0) + 1 end
+    end
+end
+if not free then return nil end
+local best, load, recent = nil, nil, nil
+local checked = {}
+for _, entry in ipairs(waiting) do
+    local user = string.match(entry, '^([^:]+):')
+    local count = active[user] or 0
+    if not checked[user] and (count < cap or borrow) then
+        checked[user] = true
+        local last = tonumber(redis.call('ZSCORE', served, user) or 0)
+        if not best or count < load or (count == load and last < recent) then
+            best, load, recent = entry, count, last
+        end
+    end
+end
+if best ~= token then return nil end
+for slot = 1, (borrow and total or math.min(cap, total)) do
+    if redis.call('EXISTS', KEYS[slot]) == 0 then
+        redis.call('SET', KEYS[slot], token, 'EX', ttl)
+        redis.call('SET', KEYS[total + free], token, 'EX', ttl)
+        redis.call('ZREM', queue, token)
+        redis.call('ZADD', served, now, uid)
+        redis.call('EXPIRE', served, 125)
+        return {slot, total + free}
+    end
+end
+return nil
+"""
+
 _RENEW_SCRIPT = """
 local renewed = 0
 for i = 1, #KEYS do
@@ -125,13 +185,56 @@ async def acquire_lease(
     return ConcurrencyLease((keys[user_slot], keys[global_slot]), token, ttl)
 
 
-def concurrency_limit(action: str, *, per_user: int, global_limit: int):
+
+async def queued_lease(action: str, user_id: int, per_user: int, global_limit: int) -> ConcurrencyLease | None:
+    wait = min(float(settings.REQUEST_QUEUE_WAIT_SECONDS), 60.0)
+    if wait <= 0:
+        return await acquire_lease(action, user_id, per_user, global_limit)
+    if per_user < 1 or global_limit < 1:
+        raise ValueError("Concurrency limits must be positive")
+    ttl = max(30, int(settings.REQUEST_CONCURRENCY_LEASE_SECONDS))
+    borrowing = settings.REQUEST_BORROW_IDLE_SLOTS and action in {"provider", "chat"}
+    prefix = f"concurrency:{action}"
+    names = ([f"{prefix}:user:{user_id}:{i}" for i in range(global_limit)]
+             + [f"{prefix}:global:{i}" for i in range(global_limit)]
+             + [f"{prefix}:waiting", f"{prefix}:served"])
+    keys = [RedisManager.make_key(name) for name in names]
+    token = f"{user_id}:{uuid.uuid4().hex}"
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait
+    selected = None
+    try:
+        while loop.time() < deadline:
+            selected = await async_redis_client.eval(
+                _FAIR_ACQUIRE, len(keys), *keys, per_user, global_limit, token, ttl,
+                str(user_id), int(borrowing), int(wait * 1_000_000),
+            )
+            if selected:
+                if selected[0] == -1:
+                    return None
+                first, second = selected
+                return ConcurrencyLease((keys[first - 1], keys[second - 1]), token, ttl)
+            await asyncio.sleep(min(.15, max(0, deadline - loop.time())))
+        return None
+    finally:
+        if not selected:
+            # An aborted RPC might have acquired a lease before the response
+            # reached the caller. Remove only slots still owned by our token.
+            try:
+                await async_redis_client.zrem(keys[-2], token)
+                await async_redis_client.eval(_RELEASE_SCRIPT, len(keys) - 2, *keys[:-2], token)
+            except Exception:
+                logger.warning("Could not withdraw request; Redis expiry will clean up")
+
+
+def concurrency_limit(action: str, *, per_user: int, global_limit: int, queue: bool = False):
     """FastAPI dependency that holds a distributed lease through streaming responses."""
     from app.api.deps import get_current_active_user
 
     async def _hold(user=Depends(get_current_active_user)):  # noqa: B008 - FastAPI dependency injection
         try:
-            lease = await acquire_lease(action, user.id, per_user, global_limit)
+            acquire = queued_lease if queue else acquire_lease
+            lease = await acquire(action, user.id, per_user, global_limit)
         except Exception:
             logger.exception("Request concurrency service unavailable")
             raise HTTPException(

@@ -1,3 +1,5 @@
+import { chatRequest, continuationDraft } from '@/services/chatRequest';
+import { vaultImageBytes } from '@/services/vaultAssets';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { BookOpen, Plus, LockKeyhole, Settings2, FileText, MessageSquare, Send, Square, Download, Trash2, Menu, X, Loader2, ClipboardList, ImagePlus } from "lucide-react";
@@ -10,7 +12,7 @@ import { OfficeTasks } from "@/components/workbench/OfficeTasks";
 import { ThemeToggle } from "@/components/common/ThemeToggle";
 import type { LocalDocument } from "@/types/workbench";
 import { finishLabel } from '@/services/modelStream';
-import { readWorkImages } from '@/services/workbenchImages';
+import { readWorkImages, visionCopies } from '@/services/workbenchImages';
 import type { WorkImage } from '@/types/workbench';
 import "@/styles/workbench.css";
 
@@ -33,9 +35,21 @@ export default function WorkbenchPage() {
   const [text, setText] = useState("");
   const [sidebar, setSidebar] = useState(false);
   const [document, setDocument] = useState<LocalDocument | null>(null);
+  const [segment, setSegment] = useState(0);
+  const [accountVision, setAccountVision] = useState(false);
   const [attach, setAttach] = useState(false);
   const [images, setImages] = useState<WorkImage[]>([]);
   const [allowCloudImages, setAllowCloudImages] = useState(false);
+  const imageEpoch = useRef(0);
+  const [onlyNewImages, setOnlyNewImages] = useState(false);
+  const draftKey = 'chat:' + (userId ?? 'local') + ':' + (state.currentId ?? 'new');
+  const usedMiB = state.unlocked ? vaultImageBytes(state) / (1024 * 1024) : 0;
+  function writeMessage(value: string, key = draftKey) {
+    setText(value);
+    try {
+      state.updateProject(key, value ? { id: key, kind: 'chat', title: '对话草稿', updatedAt: new Date().toISOString(), content: JSON.stringify({ value }), images: [] } : undefined);
+    } catch (e) { setError(e instanceof Error ? e.message : '消息草稿未保存。'); }
+  }
   const imageInput = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const messageListRef = useRef<HTMLDivElement>(null);
@@ -48,11 +62,24 @@ export default function WorkbenchPage() {
   const running = conversation ? state.running[conversation.id] : false;
   const archive = conversation?.kind === 'knowledge-answer';
   const available = state.profiles.length > 0 || Boolean(state.accountModel);
-  const selectedProfile = conversation?.profileId || (!state.profiles.length && state.accountModel ? ACCOUNT_MODEL_ID : "");
+  const selectedProfile = conversation?.profileId || (!conversation && state.profiles[0]?.id) || (!state.profiles.length && state.accountModel ? ACCOUNT_MODEL_ID : "");
   const selectedConnection = state.profiles.find(profile => profile.id === selectedProfile);
   const cloudModel = selectedProfile === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(selectedConnection?.mode || '');
   const conversationHasImages = messages.some(message => message.images?.length);
 
+  const segmentLength = 80000;
+  const excerpt = document?.content.slice(segment * segmentLength, (segment + 1) * segmentLength);
+  const prompt = attach && document ? text.trim() + '\n\n文件：' + document.name + '\n\n' + excerpt : text.trim();
+  const budget = chatRequest([...messages, { role: 'user', content: prompt.trim(), images }], onlyNewImages, selectedConnection);
+  const tooLarge = Boolean(budget.maxBytes && budget.bytes > budget.maxBytes);
+  const visionAvailable = selectedProfile === ACCOUNT_MODEL_ID && budget.imageCount > 0 && state.accountModel?.visionModel;
+  function continueChat() {
+    if (!conversation || !state.unlocked) return;
+    const id = state.newConversation(selectedProfile);
+    writeMessage(continuationDraft(messages), 'chat:' + (userId ?? 'local') + ':' + id);
+    state.rename(id, '续聊 · ' + conversation.title);
+  }
+  useLayoutEffect(() => { setSegment(0); setAttach(false); setAllowCloudImages(false); }, [document]);
   useEffect(() => { void useWorkbenchStore.getState().refreshAccountModel(); }, [userId, authenticated]);
 
   useEffect(() => {
@@ -65,7 +92,11 @@ export default function WorkbenchPage() {
   useEffect(() => {
     if (!state.unlocked) { setText(""); setPassword(""); setConfirmation(""); setDocument(null); setAttach(false); return; }
   }, [state.unlocked]);
-  useEffect(() => { setText(""); setAttach(false); setError(""); }, [state.currentId]);
+  useLayoutEffect(() => {
+    const draft = useWorkbenchStore.getState().editorProjects?.find(item => item.id === draftKey);
+    const value = draft && state.unlocked ? JSON.parse(draft.content).value : '';
+    setText(typeof value === 'string' ? value : ''); setAttach(false); setError(''); setOnlyNewImages(false);
+  }, [draftKey, state.unlocked]);
   useEffect(() => { setVisibleMessageCount(CHAT_MESSAGE_PAGE_SIZE); }, [state.currentId, conversation?.messages.length]);
   useLayoutEffect(() => {
     if (previousScrollHeight.current === null) return;
@@ -74,6 +105,29 @@ export default function WorkbenchPage() {
     previousScrollHeight.current = null;
   }, [visibleMessageCount]);
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [conversation?.messages.length, running]);
+
+  useLayoutEffect(() => {
+    imageEpoch.current++;
+    setImages([]); setAttach(false); setAccountVision(false);
+    setAllowCloudImages(false);
+    return () => { imageEpoch.current++; };
+  }, [state.unlocked, state.currentId, userId, authenticated, selectedProfile, selectedConnection, state.accountModel]);
+
+  async function chooseImages(input: HTMLInputElement) {
+    const files = Array.from(input.files ?? []);
+    input.value = '';
+    if (!files.length) return;
+    const epoch = ++imageEpoch.current;
+    setAllowCloudImages(false);
+    try {
+      if (files.length > 3) throw new Error('每条消息最多附加 3 张图片。');
+      const next = await visionCopies(await readWorkImages(files, true));
+      if (epoch !== imageEpoch.current) return;
+      setImages(next); setAllowCloudImages(false); setError('');
+    } catch (reason) {
+      if (epoch === imageEpoch.current) setError(reason instanceof Error ? reason.message : '图片无法读取。');
+    }
+  }
 
   async function unlock(event: React.FormEvent) {
     event.preventDefault(); setError("");
@@ -88,14 +142,18 @@ export default function WorkbenchPage() {
   }
   async function send() {
     if ((!text.trim() && !images.length) || running || archive) return;
-    const prompt = attach && document ? `${text.trim()}\n\n文件：${document.name}\n\n${document.content}` : text.trim();
+    if (tooLarge) { setError('请移除图片或省略历史图片。'); return; }
+    if (budget.tooLong) { setError('请缩短本次材料，或保留原对话并用摘录续聊。'); return; }
     let id = state.currentId;
     if (!id) id = state.newConversation();
     setError("");
-    try { const pending = state.send(id, prompt, images, allowCloudImages); setText(""); setAttach(false); setAllowCloudImages(false); await pending; setImages([]); }
+    const epoch = ++imageEpoch.current;
+    try { const pending = state.send(id, prompt, images, allowCloudImages, onlyNewImages, Boolean(accountVision && visionAvailable)); writeMessage(""); setAttach(false); setAllowCloudImages(false); setImages([]); await pending; }
     catch (e) {
-      if (useWorkbenchStore.getState().currentId === id) {
-        setError(e instanceof Error ? e.message : "发送失败。"); setText(text);
+      const active = useWorkbenchStore.getState();
+      const first = !state.currentId && active.unlocked && active.currentId === id && useAuthStore.getState().user?.id === userId && active.conversations.find(c => c.id === id)?.profileId === selectedProfile;
+      if (active.currentId === id && (epoch === imageEpoch.current || first)) {
+        setError(e instanceof Error ? e.message : "发送失败。"); writeMessage(text, 'chat:' + (userId ?? 'local') + ':' + id); setImages(images);
       }
     }
   }
@@ -126,6 +184,7 @@ export default function WorkbenchPage() {
         <Link className="work-nav" to="/local-knowledge"><BookOpen size={17} />本地知识库</Link>
         <Link className="work-nav" to="/documents"><BookOpen size={17} />云端知识库</Link>
         {!authenticated && <Link className="work-nav" to="/login">登录账号</Link>}
+        {state.unlocked && <label className="grid gap-1 px-2 text-xs text-ink-secondary">图片占用 {usedMiB.toFixed(1)} / 128 MiB<meter className="h-2 w-full" max={128} low={95} high={115} optimum={1} value={usedMiB} /></label>}
         <div className="mt-2 flex items-center justify-between border-t border-line pt-2"><ThemeToggle /><button disabled={!state.unlocked} className="work-icon" title="锁定本机密钥库" aria-label="锁定本机密钥库" onClick={() => void state.lock()}><LockKeyhole size={17} /></button></div>
       </nav>
     </aside>
@@ -176,14 +235,21 @@ export default function WorkbenchPage() {
           {archive ? <div className="border-t border-line bg-surface p-4 text-sm text-ink-secondary">本地知识库回答 · 加密只读记录。来源是保存时的快照，不随原文件变化；此记录不能继续发送给模型。
             <button className="work-command mt-3" onClick={() => state.newConversation()}>新建对话</button></div> : <form className="border-t border-line bg-surface p-4" onSubmit={(e) => { e.preventDefault(); void send(); }}>
             <div className="mx-auto max-w-3xl">
+              {(messages.length > 0 || text || images.length > 0 || attach) && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
+                <span className={budget.tooLong || tooLarge ? 'text-danger' : ''}>预计发送 {budget.messages.length} 条 · {budget.chars} 字符 · {budget.imageCount} 张图 · {(budget.bytes / 1024).toFixed(1)} KiB{budget.maxBytes && ' / 6 MiB'}{tooLarge && ' · 超出请求体上限，请移除图片或省略历史图片'}{budget.omitted ? ' · 省略历史图片 ' + budget.omitted + ' 张' : ''}{selectedConnection?.capabilities?.contextWindow?.value ? ' · 模型上下文 ' + selectedConnection.capabilities.contextWindow.value + ' tokens' : ''}{budget.tooLong && ' · 已超限，请缩短材料或续聊'}</span>
+                {!!messages.length && <button type="button" className="work-command" disabled={running} title="保留原对话，在新对话里编辑仅含文字的本机摘录" onClick={continueChat}>带摘录续聊</button>}
+              </div>}
+              {document && document.content.length > segmentLength && <label className="flex items-center gap-2 text-xs">引用段落<select className="work-input" value={segment} onChange={e => { setSegment(Number(e.target.value)); setAttach(false); setAllowCloudImages(false); }}>{Array.from({ length: Math.ceil(document.content.length / segmentLength) }, (_, i) => <option key={i} value={i}>字符 {i * segmentLength + 1}–{Math.min((i + 1) * segmentLength, document.content.length)}</option>)}</select></label>}
+              {visionAvailable && <label className="mb-2 flex gap-2 text-xs"><input type="checkbox" checked={accountVision} disabled={running} onChange={e => { setAccountVision(e.target.checked); setAllowCloudImages(false); }} />本次改用账号视觉模型 · {visionAvailable}</label>}
               {document && <label className="mb-2 flex items-center gap-2 text-xs text-ink-secondary"><input type="checkbox" checked={attach} onChange={(e) => setAttach(e.target.checked)} disabled={running} /><span className="truncate">将 {document.name} 发送给所选模型</span></label>}
-              {images.length > 0 && <div className="mb-3 flex flex-wrap gap-2">{images.map((image, index) => <figure key={`${image.name}-${index}`} className="relative w-20"><img className="h-16 w-20 rounded border border-line object-cover" src={image.dataUrl} alt={image.name} /><button type="button" className="work-icon absolute right-0 top-0 h-6 w-6 bg-surface" aria-label={`移除图片 ${image.name}`} title="移除图片" disabled={running} onClick={() => setImages(current => current.filter((_, itemIndex) => itemIndex !== index))}><X size={14} /></button><figcaption className="truncate text-xs text-ink-secondary">{image.name}</figcaption></figure>)}</div>}
-              {cloudModel && (conversationHasImages || images.length > 0) && <label className="mb-2 flex items-start gap-2 text-xs text-ink-secondary"><input className="mt-0.5" type="checkbox" checked={allowCloudImages} onChange={event => setAllowCloudImages(event.target.checked)} disabled={running} /><span>本次将把本机图片（含此前对话中的图片）发送到云端模型。每次发送需重新授权。</span></label>}
-              {(cloudModel || selectedConnection && selectedConnection.capabilities?.vision?.state !== 'supported') && (conversationHasImages || images.length > 0) && <p className="mb-2 text-xs text-ink-secondary">此模型的图片理解能力尚未验证，可能不支持图像输入。</p>}
-              <div className="flex items-end gap-3"><textarea aria-label="消息" className="work-input min-h-24 resize-y" value={text} maxLength={100000} placeholder="输入任务或问题" onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); } }} />
-                <input ref={imageInput} className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="选择图片附件" onChange={async event => { try { setImages(await readWorkImages(event.currentTarget.files ?? [])); setError(''); } catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法读取。'); } finally { event.currentTarget.value = ''; } }} />
+              {images.length > 0 && <div className="mb-3 flex flex-wrap gap-2">{images.map((image, index) => <figure key={`${image.name}-${index}`} className="relative w-20"><img className="h-16 w-20 rounded border border-line object-cover" src={image.dataUrl} alt={image.name} /><button type="button" className="work-icon absolute right-0 top-0 h-6 w-6 bg-surface" aria-label={`移除图片 ${image.name}`} title="移除图片" disabled={running} onClick={() => { imageEpoch.current++; setAllowCloudImages(false); setImages(current => current.filter((_, itemIndex) => itemIndex !== index)); }}><X size={14} /></button><figcaption className="truncate text-xs text-ink-secondary">{image.name}</figcaption></figure>)}</div>}
+              {conversationHasImages && <label className="mb-2 flex items-center gap-2 text-xs"><input type="checkbox" checked={onlyNewImages} onChange={e => { setOnlyNewImages(e.target.checked); setAllowCloudImages(false); }} />本次不发送历史图片，保留文字上下文</label>}
+              {cloudModel && (conversationHasImages && !onlyNewImages || images.length > 0) && <label className="mb-2 flex items-start gap-2 text-xs text-ink-secondary"><input className="mt-0.5" type="checkbox" checked={allowCloudImages} onChange={event => setAllowCloudImages(event.target.checked)} disabled={running} /><span>本次将把本机图片{!onlyNewImages && conversationHasImages ? '（含此前对话中的图片）' : ''}发送到云端模型。每次发送需重新授权。</span></label>}
+              {!(accountVision && visionAvailable) && selectedConnection?.capabilities?.vision?.state !== 'supported' && budget.imageCount > 0 && <p className="mb-2 text-xs text-ink-secondary">此模型的图片理解能力尚未验证，可能不支持图像输入。</p>}
+              <div className="flex items-end gap-3"><textarea aria-label="消息" className="work-input min-h-24 resize-y" value={text} maxLength={100000} placeholder="输入任务或问题" onChange={(e) => writeMessage(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); } }} />
+                <input ref={imageInput} className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="选择图片附件" onChange={event => void chooseImages(event.currentTarget)} />
                 <button type="button" className="work-icon mb-1" title="附加图片" aria-label="附加图片" disabled={running} onClick={() => imageInput.current?.click()}><ImagePlus size={18} /></button>
-                {running ? <button type="button" className="work-icon mb-1" title="停止" aria-label="停止" onClick={() => conversation && state.cancel(conversation.id)}><Square size={18} /></button> : <button type="submit" className="work-icon mb-1 bg-brand text-white" title="发送" aria-label="发送" disabled={(!text.trim() && !images.length) || !available || selectedProfile === ACCOUNT_MODEL_ID && !state.accountModel || cloudModel && (conversationHasImages || images.length > 0) && !allowCloudImages}><Send size={18} /></button>}
+                {running ? <button type="button" className="work-icon mb-1" title="停止" aria-label="停止" onClick={() => conversation && state.cancel(conversation.id)}><Square size={18} /></button> : <button type="submit" className="work-icon mb-1 bg-brand text-white" title="发送" aria-label="发送" disabled={(!text.trim() && !images.length) || budget.tooLong || tooLarge || !available || selectedProfile === ACCOUNT_MODEL_ID && !state.accountModel || cloudModel && (conversationHasImages && !onlyNewImages || images.length > 0) && !allowCloudImages}><Send size={18} /></button>}
               </div>
             </div>
           </form>}

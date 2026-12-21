@@ -124,7 +124,7 @@ def _normalize_provider_image_url(image_url: str) -> str:
     except ValueError:
         raise ProviderImageError("图片服务返回了无效地址。") from None
     if (
-        len(image_url) > 2048
+        len(image_url) > 16384
         or parsed.scheme not in {"http", "https"}
         or not parsed.hostname
         or parsed.username
@@ -211,3 +211,30 @@ async def image_data_url_from_provider_url(image_url: str) -> str:
         raise
     except Exception:
         raise ProviderImageError("图片下载失败。") from None
+
+
+async def receive_images(payload: dict, download, decode=image_data_url) -> dict:
+    """Process each sibling independently, without repeating the paid request."""
+    from app.core.image_request import image_results
+    received = []
+    used = 0
+    failure = None
+    for item in image_results(payload):
+        try:
+            if isinstance(item.get('b64_json'), str):
+                url = decode(item['b64_json'])
+            elif isinstance(item.get('url'), str):
+                url = await download(item['url'])
+            else:
+                continue
+            if len(url) + used > MAX_IMAGE_RESPONSE_BYTES:
+                break
+            used += len(url)
+            received.append(url)
+        except (ProviderImageError, ValueError) as exc:
+            failure = exc
+    if not received:
+        if failure:
+            raise failure
+        raise ValueError('No images returned')
+    return {'data_url': received[0], **({'additional_images': received[1:]} if len(received) > 1 else {})}

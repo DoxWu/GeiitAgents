@@ -36,7 +36,7 @@ export function importWorkflowDefinition(text: string): WorkflowDefinition {
   const base = newWorkflow();
   const ids = new Map<string, string>();
   const nodes = value.workflow.nodes.map(raw => {
-    assertRecord(raw, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability']);
+    assertRecord(raw, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability', 'tablePort']);
     if (typeof raw.id !== 'string' || ids.has(raw.id)) throw new Error('工作流步骤标识缺失或重复。');
     const id = crypto.randomUUID(); ids.set(raw.id, id);
     const node = { ...raw, id, ...(raw.profileId === undefined ? {} : { profileId: undefined }) } as unknown as WorkflowNode;
@@ -52,6 +52,7 @@ export function importWorkflowDefinition(text: string): WorkflowDefinition {
     if (!from || !to) throw new Error('工作流连线引用了不存在的步骤。');
     return { ...raw, from, to } as WorkflowDefinition['edges'][number];
   });
+  for (const node of nodes) if (node.tablePort) node.tablePort = { ...node.tablePort, nodeId: ids.get(node.tablePort.nodeId) ?? '' };
   for (const node of nodes) for (const binding of Object.values(node.bindings ?? {})) {
     if (binding.source === 'step' && binding.nodeId) binding.nodeId = ids.get(binding.nodeId) ?? '';
   }
