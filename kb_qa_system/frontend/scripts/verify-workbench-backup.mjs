@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { createDecipheriv, pbkdf2Sync } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { readVaultCiphertext, writeVaultCiphertext, removeVaultCiphertext, setVaultWriteFailure } from './vault-qa.mjs';
+import { readFixtureSnapshot, readVaultCiphertext, writeVaultCiphertext, removeVaultCiphertext, setVaultWriteFailure } from './vault-qa.mjs';
 
 const native = process.argv.includes('--native'), key = 'geiit.workbench.encrypted.v1';
 const output = path.resolve('../../.tools/workbench-backup-qa', native ? 'native' : 'web');
@@ -65,7 +65,7 @@ try {
   }
   async function exportFile(includeKeys) {
     await field('备份口令').fill('backup-1234'); await field('确认备份口令').fill('backup-1234');
-    await field('在加密备份中包含模型 API Key').setChecked(includeKeys);
+    await field('在加密备份中包含模型 API Key 及本机 MCP 参数与环境变量').setChecked(includeKeys);
     const event = page.waitForEvent('download'); await button('下载加密工作台备份').click(); const download = await event;
     const filename = path.join(output, includeKeys ? 'with-keys.geiitwork' : 'without-keys.geiitwork'); await download.saveAs(filename);
     await expect(page.getByText('加密备份已生成并发起下载，请确认文件已保存。')).toBeVisible();
@@ -123,7 +123,7 @@ try {
   }
   await setVaultWriteFailure(page, false); await button('确认恢复工作台').click();
   await expect(page.getByText('恢复已完成。请使用刚设置的新解锁口令打开工作台。')).toBeVisible();
-  expect(decrypt(await stored(), 'new-pass-5678', false)).toEqual(plain.data);
+  expect(await readFixtureSnapshot(page, 'new-pass-5678', await stored(), key)).toEqual(plain.data);
   expect(await page.evaluate(() => localStorage.getItem('backup-qa-unrelated'))).toBe('untouched');
   await button('返回工作台解锁').click(); await field('解锁口令').fill('old-pass-1234'); await button('解锁').click();
   await expect(page.getByText('口令错误或本机密钥库已损坏。')).toBeVisible(); await unlock('new-pass-5678');
@@ -138,7 +138,7 @@ try {
   await button('工作台备份').click(); await prepare(withKeys.filename); await expect(page.getByText(/本机尚无密钥库，将从备份创建/)).toBeVisible();
   await field('我已核对备份内容并确认整体恢复到本机工作台').check(); await button('确认恢复工作台').click();
   await expect(page.getByText('恢复已完成。请使用刚设置的新解锁口令打开工作台。')).toBeVisible();
-  expect(decrypt(await stored(), 'new-pass-5678', false)).toEqual(secrets.data);
+  expect(await readFixtureSnapshot(page, 'new-pass-5678', await stored(), key)).toEqual(secrets.data);
   await button('返回工作台解锁').click(); await unlock('new-pass-5678'); await button('模型连接').click(); await button('编辑 合成备份连接').click();
   await expect(field('API Key')).toHaveAttribute('placeholder', '已保存；留空保持原密钥');
   await button('工作台备份').click(); await page.screenshot({ path: path.join(output, 'restored.png') });

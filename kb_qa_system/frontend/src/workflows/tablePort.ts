@@ -17,6 +17,17 @@ export function sourceCsv(raw: string, path: string, forImport = false): string 
   }
   if (typeof value === 'string') { parseChartCsv(value, forImport); return value; }
   const limit = forImport ? MAX_SOURCE_ROWS : 50;
+  // inspect_csv preserves its header separately from the two-dimensional rows.
+  // Keep that order (including numeric-looking headers) instead of using Object.keys.
+  if (value && typeof value === 'object' && 'headers' in value && 'rows' in value) {
+    const { headers, rows } = value;
+    if (!Array.isArray(headers) || !Array.isArray(rows) || !rows.length || rows.length > limit
+      || headers.length < 2 || headers.length > 12 || !headers.every(key => typeof key === 'string')
+      || rows.some(row => !Array.isArray(row) || row.length !== headers.length)) throw new Error('上游表头与数据行不匹配。');
+    const csv = [headers, ...rows].map(row => row.map(cell).join(',')).join('\n');
+    parseChartCsv(csv, forImport);
+    return csv;
+  }
   if (!Array.isArray(value) || !value.length || value.length > limit) throw new Error('请将字段映射到 CSV 或 1–' + limit + ' 条对象明细。');
   const headers = Object.keys(value[0] ?? {});
   if (headers.length < 2 || headers.length > 12) throw new Error('明细需要 2–12 列。');

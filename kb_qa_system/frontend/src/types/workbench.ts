@@ -108,7 +108,7 @@ export interface ToolRun {
   finishReason?: import('@/services/modelStream').FinishReason;
   id: string;
   taskId: string;
-  tool: 'agent.capability' | 'model.complete' | 'workflow.condition' | 'workflow.function' | 'workflow.trigger' | 'workflow.loop-iteration' | 'document.edit' | 'document.restore' | 'document.export-docx' | 'document.export-pptx' | 'document.export-xlsx' | 'document.export-xls' | 'chart.check' | 'chart.render' | 'model.tools' | `office.${import('@/officeTasks/toolProtocol').OfficeToolName}`;
+  tool: 'agent.capability' | 'model.complete' | 'workflow.condition' | 'workflow.build_presentation' | 'workflow.export_file' | 'workflow.function' | 'workflow.trigger' | 'workflow.loop-iteration' | 'document.edit' | 'document.restore' | 'document.export-docx' | 'document.export-pptx' | 'document.export-xlsx' | 'document.export-xls' | 'chart.check' | 'chart.render' | 'model.tools' | `office.${import('@/officeTasks/toolProtocol').OfficeToolName}`;
   callId?: string;
   arguments?: string;
   result?: string;

@@ -47,6 +47,19 @@ class NativeHandle implements OrganizerDirectoryHandle {
     if (--this.references === 0) void invoke('organizer_release_directory', { token: this.descriptor.token }).catch(() => { /* Process exit also revokes grants. */ });
   }
   async isSameEntry(other: OrganizerDirectoryHandle) { return other.identity === this.identity; }
+  readonly exclusiveCreate = true;
+  async *previewEntries() {
+    const token = this.descriptor.token;
+    const entries = await access<{ name: string; kind: string }[]>({ op: 'list', token });
+    for (let offset = 0; offset < entries.length; offset += 100) {
+      const group = entries.slice(offset, offset + 100);
+      const names = group.filter(item => item.kind === 'file' && !item.name.startsWith('.')).map(item => item.name);
+      const data = names.length ? await access<{ metadata?: NativeInfo; issue?: string }[]>({ op: 'preview', token, names }) : [];
+      if (data.length !== names.length) throw new Error('目录属性读取不完整，请重新选择目录。');
+      const byName = new Map(names.map((name, index) => [name, data[index]]));
+      for (const entry of group) yield { ...entry, ...byName.get(entry.name) };
+    }
+  }
   async *values() {
     const entries = await access<{ name: string; kind: string }[]>({ op: 'list', token: this.descriptor.token });
     for (const entry of entries) yield { ...entry, getFile: async () => (await this.getFileHandle(entry.name)).getFile() };

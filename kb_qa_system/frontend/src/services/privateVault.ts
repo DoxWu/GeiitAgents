@@ -2,7 +2,8 @@ import { validateEditorProjects } from './editorProjects';
 import { readSnapshot, serializeSnapshot, vaultImageBytes } from './vaultAssets';
 import { validateImageStudio, validateImageTasks } from '@/officeTasks/composition';
 import type { VaultData } from "@/types/workbench";
-import type { VaultStorage } from './privateVaultStorage';
+import { freezeShards, readShards, sealShards, type ShardCache } from './vaultShards';
+import type { ShardCommit, VaultStorage } from './privateVaultStorage';
 import { decodeBase64 as decode, encodeBase64 as encode } from './binaryBase64';
 import { MAX_VAULT_SNAPSHOT_BYTES } from './workbenchCapacity';
 export { MAX_VAULT_SNAPSHOT_BYTES } from './workbenchCapacity';
@@ -37,6 +38,8 @@ export class PrivateVault {
   private key: CryptoKey | null = null;
   private salt: Uint8Array | null = null;
   private lastWritten: string | null = null;
+  private shards: ShardCache = new Map();
+  private legacy = false;
   private epoch = 0;
   private pending: Promise<void> = Promise.resolve();
 
@@ -50,6 +53,7 @@ export class PrivateVault {
     let salt: Uint8Array;
     let key: CryptoKey;
     let data: VaultData;
+    let parts: ShardCache = new Map(), legacy = false;
     if (!stored) {
       if (password.length < 4) throw new Error("解锁口令至少需要 4 个字符。");
       salt = crypto.getRandomValues(new Uint8Array(16));
@@ -57,16 +61,23 @@ export class PrivateVault {
       data = { profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [] };
     } else {
       try {
-        const envelope: Envelope = JSON.parse(stored);
-        if (envelope.version !== 1) throw new Error();
+        const envelope: Envelope | { version: 2; salt: string; ciphertext: string } = JSON.parse(stored);
+        if (envelope.version !== 1 && envelope.version !== 2) throw new Error();
         if (typeof envelope.ciphertext !== 'string' || envelope.ciphertext.length > Math.ceil((MAX_VAULT_SNAPSHOT_BYTES + 16) / 3) * 4) throw new Error();
         salt = decode(envelope.salt);
         if (salt.length !== 16) throw new Error();
         key = await derive(password, salt);
-        const plaintext = await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: decode(envelope.iv), additionalData: context }, key, decode(envelope.ciphertext),
-        );
-        data = readSnapshot(new TextDecoder().decode(plaintext));
+        if (envelope.version === 2) {
+          ({ data, parts } = await readShards(this.storage, this.storageKey, stored, envelope.ciphertext, key, () => {
+            if (epoch !== this.epoch) throw new Error('密钥库已锁定。');
+          }));
+        } else {
+          const plaintext = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: decode(envelope.iv), additionalData: context }, key, decode(envelope.ciphertext),
+          );
+          data = readSnapshot(new TextDecoder().decode(plaintext));
+          legacy = true;
+        }
         if (!Array.isArray(data.profiles) || !Array.isArray(data.conversations)
           || data.workflows !== undefined && !Array.isArray(data.workflows)
           || data.workflowSchedules !== undefined && !Array.isArray(data.workflowSchedules)
@@ -124,13 +135,16 @@ export class PrivateVault {
     if (epoch !== this.epoch) throw new Error("密钥库已锁定。");
     this.key = key;
     this.salt = salt;
+    this.shards = parts;
+    this.legacy = legacy;
     this.lastWritten = stored;
     if (!stored) await this.save(data);
     return data;
   }
 
   save(data: VaultData): Promise<void> {
-    const snapshot = serializeSnapshot(data);
+    const frozen = this.storage.readShards ? freezeShards(data, this.shards) : null;
+    const snapshot = frozen ? '' : serializeSnapshot(data);
     const sizeError = () => new Error('本机工作台数据超过 192 MiB 快照上限，请导出备份后删除不需要的历史或正文。');
     if (snapshot.length > MAX_VAULT_SNAPSHOT_BYTES) return Promise.reject(sizeError());
     const key = this.key;
@@ -138,13 +152,21 @@ export class PrivateVault {
     const epoch = this.epoch;
     const operation = this.pending.catch(() => {}).then(async () => {
       if (!key || !salt || epoch !== this.epoch) throw new Error("密钥库已锁定。");
-      const plaintext = encoder.encode(snapshot);
-      if (plaintext.byteLength > MAX_VAULT_SNAPSHOT_BYTES) throw sizeError();
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const ciphertext = await crypto.subtle.encrypt(
-        { name: "AES-GCM", iv, additionalData: context }, key, plaintext,
-      );
-      const serialized = JSON.stringify({ version: 1, salt: encode(salt), iv: encode(iv), ciphertext: encode(new Uint8Array(ciphertext)) });
+      const guard = () => { if (epoch !== this.epoch) throw new Error('密钥库已锁定。'); };
+      let serialized: string, commit: ShardCommit | undefined;
+      if (frozen) {
+        const sealed = await sealShards(frozen, this.shards, key, salt, this.storageKey, guard);
+        serialized = sealed.serialized;
+        commit = { writes: sealed.writes, ids: sealed.ids, retainLegacy: this.legacy };
+      } else {
+        const plaintext = encoder.encode(snapshot);
+        if (plaintext.byteLength > MAX_VAULT_SNAPSHOT_BYTES) throw sizeError();
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ciphertext = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv, additionalData: context }, key, plaintext,
+        );
+        serialized = JSON.stringify({ version: 1, salt: encode(salt), iv: encode(iv), ciphertext: encode(new Uint8Array(ciphertext)) });
+      }
       await withVaultWriteLock(this.storageKey, async () => {
         if (epoch !== this.epoch) throw new Error("密钥库已锁定。");
         if (await this.storage.getItem(this.storageKey) !== this.lastWritten) {
@@ -152,9 +174,9 @@ export class PrivateVault {
           throw new Error("密钥库已在另一窗口更新，请重新解锁。");
         }
         if (epoch !== this.epoch) throw new Error("密钥库已锁定。");
-        await this.storage.setItem(this.storageKey, serialized, this.lastWritten, () => {
-          if (epoch !== this.epoch) throw new Error("密钥库已锁定。");
-        });
+        await this.storage.setItem(this.storageKey, serialized, this.lastWritten, guard, commit);
+        guard();
+        if (frozen) { this.shards = frozen.parts; this.legacy = false; }
         this.lastWritten = serialized;
       });
     });
@@ -168,6 +190,8 @@ export class PrivateVault {
     this.epoch++;
     this.key = null;
     this.salt = null;
+    this.shards = new Map();
+    this.legacy = false;
     this.lastWritten = null;
     this.storage.close?.();
   }

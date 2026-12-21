@@ -320,11 +320,19 @@ export function markdownTableRows(content: string): string[][] {
   return rows;
 }
 
+export async function exportCsvXlsx(csv: string, title: string): Promise<Uint8Array> {
+  const { headers, rows } = parseChartCsv(csv, true);
+  return writeWorkbook([[headers, ...rows]], title);
+}
+
 export async function exportMarkdownTableXlsx(content: string, title: string): Promise<Uint8Array> {
   if (content.length > 1_000_000) fail('工作簿内容超过限制。');
   const blocks = content.match(/(?:^[ \t]*\|[^\n]*\|[ \t]*\r?(?:\n|$))+/gm) ?? [];
   if (blocks.length > 20) fail('工作簿最多支持 20 张工作表，请分批导出。');
-  const tables = (blocks.length ? blocks : [content]).map(markdownTableRows);
+  return writeWorkbook((blocks.length ? blocks : [content]).map(markdownTableRows), title);
+}
+
+async function writeWorkbook(tables: string[][][], title: string): Promise<Uint8Array> {
   const zipModule = await import('jszip'), zip = new zipModule.default();
   addMarkdownWorkbook(zip, tables, title);
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });

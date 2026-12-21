@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import type { TaskRun, TaskStatus, WorkArtifact } from '@/types/workbench';
 import { useWorkbenchFence } from '@/hooks/useWorkbenchFence';
+import { WorkflowFiles } from './WorkflowFiles';
+import { downloadRunFile, saveRunSlides } from './runFileActions';
 import { artifactSeries } from '@/officeTasks/artifactSeries';
 
 const statuses: Record<TaskStatus, string> = { running:'运行中', succeeded:'已完成', failed:'失败', cancelled:'已取消', interrupted:'已中断' };
@@ -21,22 +23,13 @@ function Combine({ task, artifacts }: { task: TaskRun; artifacts: WorkArtifact[]
       const deck = await runPresentation(task.id, task.title, selected, controller.signal);
       if (!active()) return;
       if (save) {
-        const { splitDeck } = await import('@/officeTasks/pptxSnapshot');
-        const { images, slides } = splitDeck(deck);
-        if (!active()) return;
-        const store = useWorkbenchStore.getState(), id = crypto.randomUUID();
-        store.updateProject(id, { id, title:deck.title, kind:'slides', images, updatedAt:new Date().toISOString(),
-          content:JSON.stringify({ ...deck, slides, selectedSlide:slides[0].id }) });
-        await store.retryStorage();
-        if (active()) setMessage('已保存 ' + slides.length + ' 页。请在「文档生成 → PowerPoint → 本机草稿」中打开。');
+        const saved = await saveRunSlides(deck, active);
+        if (active() && saved) setMessage(saved);
       } else {
         const { exportDesignedPptx } = await import('@/officeTasks/pptxDesign');
         const bytes = await exportDesignedPptx(deck);
         if (!active()) return;
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(new Blob([bytes], {type:'application/vnd.openxmlformats-officedocument.presentationml.presentation'}));
-        link.download = deck.title.replace(/[<>:"/\\|?*]/g, '_') + '.pptx';
-        link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        downloadRunFile(deck.title.replace(/[<>:"/\\|?*]/g, '_') + '.pptx', bytes, 'application/vnd.openxmlformats-officedocument.presentationml.presentation');
         setMessage('已生成 ' + deck.slides.length + ' 页，已发起下载。');
       }
     } catch (e) { if (active()) setMessage(e instanceof Error ? e.message : '组合演示失败。'); }
@@ -57,7 +50,7 @@ function Combine({ task, artifacts }: { task: TaskRun; artifacts: WorkArtifact[]
 }
 
 export function LongTaskRuns({ open }: { open:(task: TaskRun) => void }) {
-  const { taskRuns, artifacts, cancelTask } = useWorkbenchStore();
+  const { taskRuns, artifacts, toolRuns, cancelTask } = useWorkbenchStore();
   const [query, setQuery] = useState(''), [filter, setFilter] = useState('');
   const tasks = taskRuns.filter(t => (t.type === 'workflow.run' || t.type === 'office.tools') && (!filter || t.status === filter)
     && t.title.toLowerCase().includes(query.trim().toLowerCase()));
@@ -75,6 +68,7 @@ export function LongTaskRuns({ open }: { open:(task: TaskRun) => void }) {
         {task.error && <p className="break-all text-sm text-danger">{task.error}</p>}
         <div className="flex flex-wrap gap-2"><button className="work-command" onClick={() => open(task)}>查看步骤与成果</button>
           {task.status === 'running' && <button className="work-command" onClick={() => cancelTask(task.id)}>停止任务</button>}</div>
+        {task.type === 'workflow.run' && task.status !== 'running' && <WorkflowFiles task={task} steps={toolRuns} />}
         {task.status !== 'running' && latest.length > 0 && <details><summary className="cursor-pointer text-sm">将成果组合为演示</summary>
           <Combine key={latest.map(a => a.id).join(':')} task={task} artifacts={latest} /></details>}
       </article>;

@@ -137,9 +137,9 @@ interface WorkbenchState {
   runWorkflowSchedule: (id: string, allowCloud: boolean, expectedEventId?: string) => Promise<string>;
   skipWorkflowEvent: (id: string, eventId: string) => Promise<void>;
   vaultTransferBusy: boolean;
-  vaultRestorePreview: { id: string; replacing: boolean; summary: VaultBackupSummary } | null;
+  vaultRestorePreview: { id: string; replacing: boolean; summary: VaultBackupSummary; migration?: boolean } | null;
   exportWorkbenchBackup: (password: string, includeKeys: boolean) => Promise<{ file: Blob; summary: VaultBackupSummary }>;
-  prepareWorkbenchRestore: (file: Blob, backupPassword: string, localPassword: string) => Promise<void>;
+  prepareWorkbenchRestore: (file: Blob | 'migration', backupPassword: string, localPassword: string) => Promise<void>;
   commitWorkbenchRestore: (id: string) => Promise<void>;
   cancelVaultTransfer: () => void;
   fileEditDraft: FileEditDraft | null;
@@ -164,7 +164,7 @@ interface WorkbenchState {
   organizerBusy: boolean;
   runFileOrganizer: (directory: OrganizerDirectoryHandle, plan: RenamePlan[], undoOf?: string, destination?: OrganizerDirectoryHandle) => Promise<string>;
   cancelFileOrganizer: () => void;
-  inspectOrganizerRun: (directory: OrganizerDirectoryHandle, id: string, destination?: OrganizerDirectoryHandle) => Promise<void>;
+  inspectOrganizerRun: (directory: OrganizerDirectoryHandle, id: string, destination?: OrganizerDirectoryHandle) => Promise<Map<string, string>>;
   removeOrganizerRun: (id: string) => Promise<void>;
   personalItems: PersonalItem[];
   personalDrafts: PersonalDraft[];
@@ -514,12 +514,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const guard = () => { if (epoch !== generation || token !== transferGeneration || get().unlocked || vault || organizerInFlight) throw new Error('恢复预检查已取消或工作台状态已改变。'); };
     try {
       const expected = await storage.getItem(VAULT_STORAGE_KEY); guard();
-      const { prepareVaultReplacement } = await import('@/services/vaultBackup'); guard();
-      const result = await prepareVaultReplacement(file, backupPassword, localPassword); guard();
+      const { prepareVaultReplacement, prepareMigrationReplacement } = await import('@/services/vaultBackup'); guard();
+      const copy = file === 'migration' ? await storage.migrationCopy?.(VAULT_STORAGE_KEY) : null;
+      guard();
+      if (file === 'migration' && !copy) throw new Error('迁移前副本不存在，请选择备份文件。');
+      const result = file === 'migration' ? await prepareMigrationReplacement(copy!, backupPassword, localPassword)
+        : await prepareVaultReplacement(file, backupPassword, localPassword);
+      guard();
       const current = await storage.getItem(VAULT_STORAGE_KEY); guard();
       if (current !== expected) throw new Error('预检查期间本机密钥库已改变，请重新预检查。');
       const id = crypto.randomUUID(); preparedRestore = { id, expected, serialized: result.serialized };
-      set({ vaultRestorePreview: { id, replacing: expected !== null, summary: result.summary } });
+      set({ vaultRestorePreview: { id, replacing: expected !== null, summary: result.summary, ...(copy ? { migration: true } : {}) } });
     } finally { storage.close?.(); if (token === transferGeneration) set({ vaultTransferBusy: false }); }
   },
   commitWorkbenchRestore: async id => {
@@ -820,6 +825,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const message = result.outcome === 'applied' ? undefined : result.outcome === 'not-applied' ? '已核验源文件完整，目标不存在；本次变更未应用。' : '目录与记录不完全匹配，请核对源文件、目标和暂存副本。';
       set(state => ({ organizerRuns: state.organizerRuns.map(item => item.id === id ? { ...item, status, error: message, retainedFiles: result.retainedFiles, updatedAt: new Date().toISOString() } : item.id === run.undoOf && status === 'succeeded' ? { ...item, status: 'undone', updatedAt: new Date().toISOString() } : item) }));
       await persist(true);
+      return result.details;
     } finally { directory.release?.(); destination?.release?.(); organizerInFlight = false; set({ organizerBusy: false }); }
   },
   personalItems: [], personalDrafts: [], personalDraftSaving: false,
@@ -1624,7 +1630,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         let restoredArtifact: WorkArtifact | undefined;
         if (step.outputArtifactId) {
           const artifact = get().artifacts.find(item => item.id === step.outputArtifactId && item.taskId === step.taskId);
-          if (!artifact) throw new Error('续跑所需的前置成果已丢失。');
+          if (!artifact || artifact.sha256 !== step.outputSha256 || await sha256Text(artifact.content) !== artifact.sha256) throw new Error('续跑所需的前置成果已丢失或摘要不符。');
           restoredArtifact = { ...artifact, id: crypto.randomUUID() };
           restoredStep.outputArtifactId = restoredArtifact.id;
           const payload = JSON.parse(step.result) as Record<string, unknown>;
@@ -1659,13 +1665,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         }
       }
     }
-    const modelNodes = frozen.definition.nodes.filter(isWorkflowModelNode);
+    if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
+    const pendingNodes = frozen.definition.nodes.filter(n => !completedResults.has(n.id));
+    const modelNodes = pendingNodes.filter(isWorkflowModelNode);
     const usesModel = modelNodes.length > 0;
     const routes = new Map(modelNodes.map(node => {
       const routeId = node.profileId || profileId;
       return [node.id, { id: routeId, profile: get().profiles.find(item => item.id === routeId), secret: secrets.find(item => item.id === routeId), account: routeId === ACCOUNT_MODEL_ID }];
     }));
-    const cloud = frozen.definition.nodes.some(n => n.agent?.capabilities?.some(r => r.kind === 'mcp')) || [...routes.values()].some(route => route.account || ['relay', 'direct'].includes(route.profile?.mode || ''));
+    const cloud = pendingNodes.some(n => n.agent?.capabilities?.some(r => r.kind === 'mcp')) || [...routes.values()].some(route => route.account || ['relay', 'direct'].includes(route.profile?.mode || ''));
     if (usesModel) {
       for (const route of routes.values()) {
         if (route.account) {
@@ -1677,9 +1685,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (controllers.size >= 3) throw new Error('最多同时运行 3 个模型或工作流请求。');
     if (get().taskRuns.length >= 100) throw new Error('最多保留 100 个办公任务。');
     const id = crypto.randomUUID(), token = `task:${id}`, now = new Date().toISOString(), controller = new AbortController();
-    controllers.set(token, controller); if ([...routes.values()].some(route => route.account || route.profile?.mode === 'relay') || frozen.definition.nodes.some(n => n.capability?.sharedId || n.agent?.capabilities?.some(r => r.sharedId))) accountRequests.add(token);
+    controllers.set(token, controller); if ([...routes.values()].some(route => route.account || route.profile?.mode === 'relay') || pendingNodes.some(n => n.capability?.sharedId || n.agent?.capabilities?.some(r => r.sharedId))) accountRequests.add(token);
     const guard = () => { if (controller.signal.aborted || epoch !== generation || !get().unlocked) throw new DOMException('工作流已停止或密钥库已锁定', 'AbortError'); };
-    set(state => ({ taskRuns: [{ id, type: 'workflow.run', workflow: frozen, title: definition.name, profileId: usesModel ? profileId : '',
+    set(state => ({ taskRuns: [{ id, type: 'workflow.run', workflow: frozen, title: definition.name, profileId: frozen.definition.nodes.some(isWorkflowModelNode) ? profileId : '',
       instruction: resume ? '从已保存检查点继续运行工作流' : '手动运行已保存工作流', status: 'running', createdAt: now, updatedAt: now,
       toolRunIds: restoredCheckpoints.map(item => item.step.id), artifactIds: restoredCheckpoints.flatMap(item => item.artifact ? [item.artifact.id] : []),
       ...(source ? { resumedFromTaskId: source.id, ...(resumeNodeId ? { resumeFromNodeId: resumeNodeId } : {}) } : {}) }, ...state.taskRuns],
@@ -1719,7 +1727,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           taskRuns: state.taskRuns.map(task => task.id === id ? { ...task, updatedAt: new Date().toISOString(),
             toolRunIds: task.toolRunIds.includes(step.id) ? task.toolRunIds : [...task.toolRunIds, step.id], artifactIds: artifact ? [...task.artifactIds, artifact.id] : task.artifactIds } : task) }));
         await persist(true); guard();
-      }, { completedResults });
+      }, { completedResults, completedArtifacts: new Map(restoredCheckpoints.flatMap(({ step, artifact }) =>
+        artifact && step.workflowNodeId ? [[step.workflowNodeId, { ...artifact, taskId: id }] as const] : [])) });
       guard();
       set(state => ({ taskRuns: state.taskRuns.map(task => task.id === id ? { ...task, status: 'succeeded', summary, updatedAt: new Date().toISOString() } : task) }));
       await persist(true); guard(); return id;

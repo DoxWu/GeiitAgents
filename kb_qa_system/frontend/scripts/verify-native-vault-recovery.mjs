@@ -9,7 +9,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { readVaultCiphertext, writeVaultCiphertext } from './vault-qa.mjs';
+import { readFixtureSnapshot, readVaultCiphertext, writeVaultCiphertext } from './vault-qa.mjs';
 
 const { values } = parseArgs({ options: { exe: { type: 'string' }, output: { type: 'string' } } });
 if (process.platform !== 'win32') throw new Error('Windows required.');
@@ -123,7 +123,7 @@ async function unlock(page, create = false) {
 async function rawDraft(page, body) {
   await field(page, '笔记或待办内容').fill(body);
   await expect(page.getByText('草稿已加密保存，切换记录、刷新或锁库后可继续。', { exact: true })).toBeVisible({ timeout: 30000 });
-  return decrypt(await readVaultCiphertext(page));
+  return await readFixtureSnapshot(page, password, await readVaultCiphertext(page));
 }
 async function faultOnFinalWrite(page, mode) {
   await page.evaluate(({ vaultKey, mode }) => {
@@ -137,6 +137,11 @@ async function faultOnFinalWrite(page, mode) {
       tx.addEventListener('complete', () => { state.completed = true; });
       request.addEventListener('success', () => {
         state.candidate = row.value; state.pending = true;
+        // A second transaction would wait for our deliberately held write to finish.
+        state.pendingParts = Promise.all((row.parts ?? []).map(id => new Promise((resolve, reject) => {
+          const part = store.get([vaultKey, 'part', id]);
+          part.onsuccess = () => resolve(part.result); part.onerror = () => reject(part.error);
+        })));
         const keepAlive = () => { state.keptAlive++; store.get(vaultKey).onsuccess = keepAlive; }; keepAlive();
       });
       return request;
@@ -145,7 +150,7 @@ async function faultOnFinalWrite(page, mode) {
 }
 try {
   let page = await launch('capacity-and-quota'); await unlock(page, true);
-  const initial = decrypt(await readVaultCiphertext(page)), now = new Date().toISOString();
+  const initial = await readFixtureSnapshot(page, password, await readVaultCiphertext(page)), now = new Date().toISOString();
   const items = Array.from({ length: 500 }, (_, index) => ({ id: randomUUID(), revision: 1, kind: 'note', title: `原生容量记录 ${String(index).padStart(3, '0')}`,
     content: `${index}:` + '中'.repeat(20000 - String(index).length - 1), tags: [], createdAt: now, updatedAt: now, completedAt: null }));
   const drafts = Array.from({ length: 100 }, (_, index) => ({ id: index === 0 ? items[0].id : randomUUID(), editId: randomUUID(), baseRevision: index === 0 ? 1 : 0,
@@ -153,8 +158,7 @@ try {
   const conversations = Array.from({ length: 5 }, (_, index) => ({ id: randomUUID(), title: `原生容量会话 ${index}`, profileId: '', updatedAt: now,
     messages: [{ id: randomUUID(), role: 'user', content: `${index}:` + 'c'.repeat(900000 - String(index).length - 1), createdAt: now }] }));
   const fixture = { ...initial, personalItems: items, personalDrafts: drafts, conversations };
-  // Mixed content reaches the character limit, but the 16 MiB snapshot
-  // limit must also hold. Use mixed text to reach counts without exceeding it.
+  // Stay within the historical 16 MiB fixture size while exercising the per-record character limit.
   for (const item of fixture.personalItems) item.content = item.content.slice(0, 20) + 'x'.repeat(19980);
   for (const draft of fixture.personalDrafts) draft.input.content = '草'.repeat(20) + 'd'.repeat(19980);
   expect(Buffer.byteLength(JSON.stringify(fixture))).toBeLessThanOrEqual(16 * 1024 * 1024);
@@ -166,7 +170,7 @@ try {
   started = performance.now(); await button(page, '保存记录').click();
   await expect(page.getByRole('status')).toHaveText('已保存到本机加密库。', { timeout: 30000 });
   timings.capacitySaveMs = Math.round(performance.now() - started);
-  let data = decrypt(await readVaultCiphertext(page));
+  let data = await readFixtureSnapshot(page, password, await readVaultCiphertext(page));
   expect(data.personalItems).toHaveLength(500); expect(data.personalDrafts).toHaveLength(99);
   expect(data.personalItems.find(item => item.id === items[0].id).content).toBe(drafts[0].input.content);
   expect(data.personalItems.filter(item => item.id !== items[0].id)).toEqual(items.slice(1));
@@ -193,10 +197,10 @@ try {
   await expect(page.getByRole('alert').filter({ hasText: '本机保存失败' }).first()).toBeVisible({ timeout: 30000 });
   expect(await page.evaluate(() => window.__qaFault.writes)).toBe(2);
   await expect(page.getByRole('status').filter({ hasText: '已保存到本机加密库。' })).toHaveCount(0);
-  expect(decrypt(await readVaultCiphertext(page))).toEqual(beforeQuota);
+  expect(await readFixtureSnapshot(page, password, await readVaultCiphertext(page))).toEqual(beforeQuota);
   await button(page, '重试本机保存').click();
   await expect(page.getByRole('status')).toHaveText('本机记录和草稿已重新保存。', { timeout: 30000 });
-  data = decrypt(await readVaultCiphertext(page));
+  data = await readFixtureSnapshot(page, password, await readVaultCiphertext(page));
   expect(data.personalItems).toHaveLength(500); expect(data.personalDrafts).toHaveLength(99);
   expect(data.personalItems.find(item => item.id === items[0].id).revision).toBe(3);
   expect(data.personalItems.find(item => item.id === items[0].id).content).toBe(quotaBody);
@@ -210,7 +214,7 @@ try {
   await faultOnFinalWrite(page, 'hold'); await button(page, '保存记录').click();
   await expect.poll(() => page.evaluate(() => ({ pending: window.__qaFault.pending, active: window.__qaFault.keptAlive > 3, completed: window.__qaFault.completed })), { timeout: 30000 })
     .toEqual({ pending: true, active: true, completed: false });
-  const uncommitted = decrypt(await page.evaluate(() => window.__qaFault.candidate));
+  const uncommitted = await readFixtureSnapshot(page, password, await page.evaluate(() => window.__qaFault.candidate));
   expect(uncommitted.personalItems.find(item => item.id === items[0].id).revision).toBe(4);
   expect(uncommitted.personalItems.find(item => item.id === items[0].id).content).toBe(crashBody);
   expect(uncommitted.personalDrafts.some(item => item.id === items[0].id)).toBe(false);
@@ -219,13 +223,13 @@ try {
 
   page = await launch('recover-and-commit');
   const recoveredCiphertext = await readVaultCiphertext(page);
-  expect(decrypt(recoveredCiphertext)).toEqual(raw);
+  expect(await readFixtureSnapshot(page, password, recoveredCiphertext)).toEqual(raw);
   started = performance.now(); await unlock(page); timings.crashRestartUnlockMs = Math.round(performance.now() - started);
   await button(page, currentTitle).click(); await expect(field(page, '笔记或待办内容')).toHaveValue(crashBody);
   checks.push('force-killing native host and WebView2 process tree during an actual app write discards the uncommitted revision and recovers the complete prior snapshot and draft');
   await button(page, '保存记录').click();
   await expect(page.getByRole('status')).toHaveText('已保存到本机加密库。', { timeout: 30000 });
-  const committed = await readVaultCiphertext(page), committedData = decrypt(committed);
+  const committed = await readVaultCiphertext(page), committedData = await readFixtureSnapshot(page, password, committed);
   expect(committedData.personalItems.find(item => item.id === items[0].id).revision).toBe(4);
   expect(committedData.personalItems.find(item => item.id === items[0].id).content).toBe(crashBody);
   expect(committedData.personalDrafts).toHaveLength(99);

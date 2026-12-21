@@ -36,7 +36,7 @@ export function importWorkflowDefinition(text: string): WorkflowDefinition {
   const base = newWorkflow();
   const ids = new Map<string, string>();
   const nodes = value.workflow.nodes.map(raw => {
-    assertRecord(raw, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability', 'tablePort']);
+    assertRecord(raw, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability', 'tablePort', 'exportFormat']);
     if (typeof raw.id !== 'string' || ids.has(raw.id)) throw new Error('工作流步骤标识缺失或重复。');
     const id = crypto.randomUUID(); ids.set(raw.id, id);
     const node = { ...raw, id, ...(raw.profileId === undefined ? {} : { profileId: undefined }) } as unknown as WorkflowNode;

@@ -6,7 +6,7 @@ import { createServer } from 'node:net';
 import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { readVaultCiphertext, writeVaultCiphertext, removeVaultCiphertext } from './vault-qa.mjs';
+import { readFixtureSnapshot, readVaultCiphertext, writeVaultCiphertext, removeVaultCiphertext } from './vault-qa.mjs';
 
 const output = path.resolve(process.env.VAULT_CAPACITY_QA_OUTPUT_DIR || '../../.tools/vault-capacity-qa');
 await mkdir(output, { recursive: true });
@@ -81,8 +81,21 @@ try {
   await button('笔记').click(); await button('旧库迁移记录').click(); await page.getByLabel('标题', { exact: true }).fill('旧库已迁移');
   await button('保存记录').click(); await expect(page.getByRole('status')).toHaveText('已保存到本机加密库。');
   expect(await page.evaluate(key => localStorage.getItem(key), key)).toMatch(/^geiit-indexeddb-v1:/);
-  expect(unseal(await readVaultCiphertext(page)).personalItems[0].title).toBe('旧库已迁移');
-  await button('锁定本机密钥库').click(); await removeVaultCiphertext(page);
+  expect((await readFixtureSnapshot(page, password, await readVaultCiphertext(page))).personalItems[0].title).toBe('旧库已迁移');
+  // The migration copy must be read-only until the separate confirmation.
+  await button('工作台备份').click(); await button('锁定工作台以准备恢复').click();
+  const migrated = await readVaultCiphertext(page), newPassword = 'synthetic-rollback-pass';
+  expect(JSON.parse(migrated).version).toBe(2);
+  await page.getByLabel('从本机迁移前副本恢复').check();
+  await page.getByLabel('迁移前的解锁口令').fill(password);
+  await page.getByLabel('恢复后的新解锁口令').fill(newPassword); await page.getByLabel('确认新解锁口令').fill(newPassword);
+  await button('解密并预检查备份').click(); await expect(page.getByText('迁移前副本恢复预览')).toBeVisible();
+  await expect(button('确认恢复工作台')).toBeDisabled(); expect(await readVaultCiphertext(page)).toBe(migrated);
+  await page.getByLabel('我已核对备份内容并确认整体恢复到本机工作台').check(); await button('确认恢复工作台').click();
+  await expect(page.getByText('恢复已完成。请使用刚设置的新解锁口令打开工作台。')).toBeVisible();
+  expect((await readFixtureSnapshot(page, newPassword, await readVaultCiphertext(page))).personalItems).toEqual([legacyItem]);
+  await page.reload(); await button('工作台备份').click(); await expect(button('解密并预检查备份')).toBeVisible();
+  await expect(page.getByLabel('从本机迁移前副本恢复')).toHaveCount(0); await removeVaultCiphertext(page);
 
   // Both collection counts and every content length reach their documented limits.
   const items = Array.from({ length: 500 }, (_, index) => ({ ...legacyItem, id: randomUUID(), title: `容量记录 ${String(index).padStart(3, '0')}`, content: `${index}:` + 'x'.repeat(20000 - String(index).length - 1) }));
@@ -98,8 +111,9 @@ try {
   const saveStarted = performance.now(); await page.getByLabel('标题', { exact: true }).fill('容量已保存');
   await button('保存记录').click(); await expect(page.getByRole('status')).toHaveText('已保存到本机加密库。', { timeout: 30000 });
   timings.saveMs = Math.round(performance.now() - saveStarted);
-  const committed = await readVaultCiphertext(page), committedData = unseal(committed);
-  expect(committed.length).toBeGreaterThan(6 * 1024 * 1024); expect(committed).not.toContain('容量已保存');
+  const committed = await readVaultCiphertext(page), committedData = await readFixtureSnapshot(page, password, committed);
+  expect(JSON.parse(committed).version).toBe(2);
+  expect(Buffer.byteLength(JSON.stringify(committedData))).toBeGreaterThan(6 * 1024 * 1024); expect(committed).not.toContain('容量已保存');
   expect(committedData.conversations).toHaveLength(conversationCount); expect(committedData.personalItems).toHaveLength(500); expect(committedData.personalDrafts).toHaveLength(99);
   await button('工作台备份').click(); await page.getByLabel('备份口令', { exact: true }).fill('synthetic-backup-1234');
   await page.getByLabel('确认备份口令', { exact: true }).fill('synthetic-backup-1234');
@@ -125,9 +139,9 @@ try {
   expect(await readVaultCiphertext(page)).toBe(committed); timings.restartUnlockMs = await unlock();
   await button('笔记').click(); await button('容量已保存').click(); await expect(page.getByLabel('笔记或待办内容')).toHaveValue('d'.repeat(20000));
   expect(errors).toEqual([]);
-  const result = { passed: true, personalItems: 500, personalDraftsBeforeSave: 100, contentCharactersEach: 20000, conversations: conversationCount, conversationCharactersEach: conversationBytes, plaintextBytes, ciphertextCharacters: committed.length,
-    backupBytes: Buffer.byteLength(backup), timings, sampledJsHeapBytes: heap, checks: ['legacy UI migration', 'maximum record/draft counts and content length', 'save and exact independent decryption', 'actual encrypted backup download', 'uncommitted transaction discarded after forced browser process termination', 'previous committed notes recover after restart'],
-    limits: ['development machine, not 8 GB or memory-constrained', 'Chromium main process termination, not physical power loss or Windows WebView2', 'no timing or memory SLA', 'whole-vault encryption remains', 'synthetic data only; no real API calls or emails'] };
+  const result = { passed: true, personalItems: 500, personalDraftsBeforeSave: 100, contentCharactersEach: 20000, conversations: conversationCount, conversationCharactersEach: conversationBytes, plaintextBytes, headCharacters: committed.length,
+    backupBytes: Buffer.byteLength(backup), timings, sampledJsHeapBytes: heap, checks: ['legacy UI migration', 'read-only preview and explicit rollback with new password', 'maximum record/draft counts and content length', 'save and exact independent decryption', 'actual encrypted backup download', 'uncommitted transaction discarded after forced browser process termination', 'previous committed notes recover after restart'],
+    limits: ['development machine, not 8 GB or memory-constrained', 'Chromium main process termination, not physical power loss or Windows WebView2', 'no timing or memory SLA', 'unlock still reads the full snapshot', 'synthetic data only; no real API calls or emails'] };
   await writeFile(path.join(output, 'result.json'), JSON.stringify(result, null, 2)); console.log(JSON.stringify(result));
 } catch (error) {
   await page?.screenshot({ path: path.join(output, 'failure.png') }).catch(() => {});

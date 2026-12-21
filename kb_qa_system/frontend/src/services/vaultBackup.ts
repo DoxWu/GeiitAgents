@@ -95,6 +95,20 @@ export async function importVaultBackup(file: Blob, password: string): Promise<{
 export async function prepareVaultReplacement(file: Blob, backupPassword: string, localPassword: string) {
   passwordCheck(localPassword);
   const { data, summary } = await importVaultBackup(file, backupPassword);
+  return prepareReplacement(data, summary, localPassword);
+}
+
+export async function prepareMigrationReplacement(serialized: string, oldPassword: string, localPassword: string) {
+  passwordCheck(localPassword);
+  const prior = new PrivateVault({ getItem: () => serialized, setItem: () => { throw new Error('迁移副本只读。'); } }, 'prior');
+  try {
+    const data = await prior.unlock(oldPassword);
+    await validateVaultBackup(data);
+    return await prepareReplacement(data, summarizeVault(data, new Date().toISOString()), localPassword);
+  } finally { prior.lock(); }
+}
+
+async function prepareReplacement(data: VaultData, summary: VaultBackupSummary, localPassword: string) {
   const memory = new Map<string, string>();
   const storage: Storage = { get length() { return memory.size; }, clear: () => memory.clear(), key: i => [...memory.keys()][i] ?? null, getItem: k => memory.get(k) ?? null, setItem: (k, v) => { memory.set(k, v); }, removeItem: k => { memory.delete(k); } };
   const candidate = new PrivateVault(storage, 'replacement');

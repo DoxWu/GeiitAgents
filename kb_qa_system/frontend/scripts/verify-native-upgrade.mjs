@@ -8,7 +8,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { readVaultCiphertext } from './vault-qa.mjs';
+import { readFixtureSnapshot, readVaultCiphertext } from './vault-qa.mjs';
 
 const { values } = parseArgs({ options: {
   'old-exe': { type: 'string' }, 'new-exe': { type: 'string' }, output: { type: 'string' },
@@ -112,7 +112,7 @@ async function lockedSnapshot(page, secret = password) {
   const text = await readVaultCiphertext(page);
   expect(text).not.toContain(noteTitle);
   expect(text).not.toContain('synthetic-upgrade-key');
-  return decrypt(text, secret);
+  return readFixtureSnapshot(page, secret, text);
 }
 function preserved(actual, expected) {
   for (const [key, value] of Object.entries(expected)) expect(actual[key], key).toEqual(value);
@@ -204,7 +204,7 @@ try {
     await field(page, '我已核对备份内容并确认整体恢复到本机工作台').check();
     await button(page, '确认恢复工作台').click();
     await expect(page.getByText('恢复已完成。请使用刚设置的新解锁口令打开工作台。', { exact: true })).toBeVisible();
-    preserved(decrypt(await readVaultCiphertext(page), 'synthetic-restored-pass'), backupData);
+    preserved(await readFixtureSnapshot(page, 'synthetic-restored-pass', await readVaultCiphertext(page)), backupData);
     await button(page, '返回工作台解锁').click(); await unlock(page, 'synthetic-restored-pass');
     await button(page, '笔记与待办').click(); await expect(field(page, '笔记或待办内容')).toHaveValue(draftBody);
     await page.screenshot({ path: path.join(run, 'restored.png') });

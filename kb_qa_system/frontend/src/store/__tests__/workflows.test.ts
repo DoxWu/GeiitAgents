@@ -317,3 +317,31 @@ it('maps future CSV events, rejects stale approvals and ignores replay after ano
   await store.getState().triggerWorkflowEvent('reference.added', { sourceId: a });
   expect(store.getState().taskRuns).toHaveLength(2);
 });
+
+it('resumes only a failed PPTX export after removing the upstream model and reopens the encrypted backup locally', async () => {
+  const presentation = await import('@/officeTasks/pptxDesign');
+  const { reopenFilePort } = await import('@/workflows/filePort');
+  const { default: JSZip } = await import('jszip');
+  const doc = newWorkflowNode('generate_document', 0), deck = newWorkflowNode('build_presentation', 1), file = newWorkflowNode('export_file', 2);
+  file.title = '季度总结';
+  const saved = await store.getState().saveWorkflow({ ...newWorkflow(), nodes: [doc, deck, file], edges: [{ from: doc.id, to: deck.id }, { from: deck.id, to: file.id }] });
+  await store.getState().saveProfile({ ...profile, mode: 'relay', baseUrl: 'https://fixture.example/v1' }, 'fixture-key');
+  vi.mocked(completeModel).mockImplementation(async (_p, _k, _m, _s, _c, finish) => { finish!('stop'); return '# Review\n\nOriginal findings'; });
+  vi.spyOn(presentation, 'exportDesignedPptx').mockRejectedValueOnce(new Error('renderer unavailable'));
+  await expect(store.getState().startWorkflow(saved.id, saved.revision, input, profile.id, true)).rejects.toThrow('renderer unavailable');
+  const failed = store.getState().taskRuns[0];
+  await store.getState().removeProfile(profile.id);
+  await store.getState().lock(); await store.getState().unlock('1234');
+  const resumedId = await store.getState().resumeWorkflow(failed.id, undefined, false);
+  const { data } = await importVaultBackup((await store.getState().exportWorkbenchBackup('5678', false)).file, '5678');
+  const task = data.taskRuns!.find(t => t.id === resumedId)!;
+  expect(task).toMatchObject({ status: 'succeeded', resumeFromNodeId: file.id });
+  const reopen = (items = data.artifacts!) => reopenFilePort(task, task.toolRunIds[2], data.toolRuns!, items, new AbortController().signal);
+  const result = await reopen();
+  expect(result.file!.name).toBe('季度总结.pptx');
+  const zip = await JSZip.loadAsync(result.file!.bytes);
+  expect(await zip.file('ppt/slides/slide1.xml')!.async('text')).toContain('Original findings');
+  await expect(reopen(data.artifacts!.filter(a => a.taskId !== task.id))).rejects.toThrow('缺失');
+  await expect(reopen(data.artifacts!.map(a => ({ ...a, content: 'edited' })))).rejects.toThrow('摘要不匹配');
+  expect(completeModel).toHaveBeenCalledTimes(1);
+});

@@ -156,7 +156,8 @@ def test_live_existing_rows_and_indexes_survive_resource_upgrade(live):  # noqa:
             conn.execute("""
             SELECT indexname, indexdef FROM pg_indexes WHERE schemaname='public'
             AND tablename IN ('documents', 'document_chunks')
-            AND indexname NOT IN ('ix_documents_organization_id') ORDER BY indexname
+            AND indexname NOT IN ('ix_documents_organization_id', 'ix_documents_upload_receipt')
+            ORDER BY indexname
         """).fetchall()
             == old_indexes
         )
@@ -172,6 +173,46 @@ def test_live_existing_rows_and_indexes_survive_resource_upgrade(live):  # noqa:
         """).fetchone()[0]
             is None
         )
+
+
+def test_live_upload_and_conversation_upgrade_round_trip(live):  # noqa: F811
+    from psycopg.errors import UniqueViolation
+
+    cfg, _ = live
+    config = migration_config()
+    config.attributes.update(database_url=cfg.DATABASE_URL, ops_settings=cfg)
+    command.upgrade(config, "20261029_0013")
+    with connect(cfg.DATABASE_URL, cfg) as conn:
+        uid = conn.execute("""
+            INSERT INTO users (username, email, hashed_password)
+            VALUES ('legacy', 'legacy@example.invalid', 'synthetic') RETURNING id
+        """).fetchone()[0]
+        conn.execute("INSERT INTO conversations (user_id, title) VALUES (%s, 'old chat')", (uid,))
+        for name in ("a", "b"):
+            conn.execute("""
+                INSERT INTO documents (user_id, title, file_name, file_path, file_type, file_size)
+                VALUES (%s, %s, %s, %s, 'txt', 3)
+            """, (uid, name, name, name))
+
+    command.upgrade(config, "head")
+    with connect(cfg.DATABASE_URL, cfg) as conn:
+        assert conn.execute("SELECT knowledge_scope FROM conversations").fetchone() == ("all",)
+        assert conn.execute("SELECT upload_receipt FROM documents").fetchall() == [(None,), (None,)]
+        conn.execute("UPDATE documents SET upload_receipt='receipt' WHERE title='a'")
+        with pytest.raises(UniqueViolation), conn.transaction():
+            conn.execute("UPDATE documents SET upload_receipt='receipt' WHERE title='b'")
+        conn.execute("UPDATE conversations SET knowledge_scope='personal'")
+
+    command.downgrade(config, "20261029_0013")
+    with connect(cfg.DATABASE_URL, cfg) as conn:
+        assert conn.execute("SELECT title FROM conversations").fetchone() == ("old chat",)
+        assert conn.execute("SELECT title FROM documents ORDER BY title").fetchall() == [("a",), ("b",)]
+        assert not conn.execute("""
+            SELECT column_name FROM information_schema.columns WHERE table_schema='public'
+              AND column_name IN ('knowledge_scope', 'upload_receipt')
+        """).fetchall()
+    command.upgrade(config, "head")
+    command.check(config)
 
 
 def test_receipt_migration_preserves_legacy_documents_and_enforces_uniqueness():

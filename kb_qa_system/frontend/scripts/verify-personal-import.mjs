@@ -3,9 +3,9 @@ import { chromium, expect } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
-import { randomUUID, webcrypto } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { readVaultCiphertext, setVaultWriteFailure } from './vault-qa.mjs';
+import { readFixtureSnapshot, readVaultCiphertext, setVaultWriteFailure } from './vault-qa.mjs';
 
 const native = process.argv.includes('--native'), output = path.resolve('../../.tools/personal-import-qa', native ? 'native' : 'web');
 await mkdir(output, { recursive: true });
@@ -61,11 +61,8 @@ try {
   }
   async function savedData() {
     const encoded = await readVaultCiphertext(page);
-    expect(encoded).not.toContain('导入'); const envelope = JSON.parse(encoded);
-    const material = await webcrypto.subtle.importKey('raw', Buffer.from(password), 'PBKDF2', false, ['deriveKey']);
-    const key = await webcrypto.subtle.deriveKey({ name: 'PBKDF2', salt: Buffer.from(envelope.salt, 'base64'), iterations: 600000, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
-    const plain = await webcrypto.subtle.decrypt({ name: 'AES-GCM', iv: Buffer.from(envelope.iv, 'base64'), additionalData: Buffer.from('geiit-private-workbench-v1') }, key, Buffer.from(envelope.ciphertext, 'base64'));
-    return JSON.parse(Buffer.from(plain).toString());
+    expect(encoded).not.toContain('导入');
+    return readFixtureSnapshot(page, password, encoded);
   }
   await unlock(true); const apiBefore = requests.filter(url => url.includes('/api/')).length;
   await button('笔记').click(); await page.getByLabel('标题', { exact: true }).fill('导入原始笔记');

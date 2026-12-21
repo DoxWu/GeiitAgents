@@ -69,11 +69,51 @@ it('shows uncertain records and offers read-only reconciliation, without automat
   expect(state.inspectOrganizerRun).toHaveBeenCalledWith(expect.any(MemoryDirectory), record.id);
   expect(state.runFileOrganizer).not.toHaveBeenCalled();
 });
-it('rejects more than 500 files without silently producing a partial plan', async () => {
+it('previews 501 read-only files over multiple pages without granting write access', async () => {
   const user = userEvent.setup(); render(<FileOrganizer />);
-  fireEvent.change(screen.getByLabelText('选择待整理文件'), { target: { files: Array.from({ length: 501 }, (_, index) => new File(['A'], `${index}.txt`)) } });
-  expect(screen.getByRole('alert')).toHaveTextContent('最多选择 500');
-  expect(screen.getByText('已选择 0 个文件')).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText('选择待整理文件'), { target: { files: Array.from({ length: 501 }, (_, index) => new File(['A'], index + '.txt')) } });
   await user.click(screen.getByRole('button', { name: '生成变更清单' }));
-  expect(screen.queryByRole('region', { name: '整理计划' })).not.toBeInTheDocument();
+  expect(screen.getByText('待授权 501')).toBeVisible();
+  expect(screen.queryByText('50.txt')).not.toBeInTheDocument();
+  await user.click(screen.getByText('清单下一页'));
+  expect(screen.getByText('50.txt')).toBeVisible();
+  expect(screen.getByText('应用可整理项目')).toBeDisabled();
+});
+
+it('preserves the first batch and reviews only the failed remainder without enrolling new arrivals', async () => {
+  const directory = new MemoryDirectory(Object.fromEntries(Array.from({ length: 501 }, (_, index) => [index + '.txt', 'A'])));
+  window.showDirectoryPicker = vi.fn().mockResolvedValue(directory);
+  state.runFileOrganizer.mockResolvedValueOnce('r1').mockRejectedValueOnce(new Error('second batch stopped'));
+  const user = userEvent.setup(); render(<FileOrganizer />);
+  await user.click(screen.getByText('选择可整理目录'));
+  await screen.findByText('当前可写目录：fixture-directory');
+  await user.click(screen.getByText('生成变更清单'));
+  await user.click(screen.getByText('按顺序应用 2 批'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('已完成 1 批、500 个文件');
+  expect(state.runFileOrganizer.mock.calls[0][1]).toHaveLength(500);
+  expect(screen.getByText('已完成 500')).toBeVisible();
+  await user.click(screen.getByText('待核对 1'));
+  expect(screen.getByText('500.txt')).toBeVisible();
+  directory.put('new.txt', 'unrelated');
+  await user.click(screen.getByText('复查未完成项'));
+  await screen.findByText(/已复查原清单/);
+  expect(state.runFileOrganizer).toHaveBeenCalledTimes(2);
+  await user.click(screen.getByText('应用可整理项目'));
+  await screen.findByText(/整理已完成/);
+  expect(state.runFileOrganizer.mock.calls[2][1]).toEqual([expect.objectContaining({ source: '500.txt' })]);
+});
+
+it('refreshes conflicts in a retained destination when a new source directory is selected', async () => {
+  const target = new MemoryDirectory({});
+  window.showDirectoryPicker = vi.fn().mockResolvedValueOnce(new MemoryDirectory({ 'a.txt': 'first' }))
+    .mockResolvedValueOnce(target).mockResolvedValueOnce(new MemoryDirectory({ 'b.txt': 'second' }));
+  const user = userEvent.setup(); render(<FileOrganizer />);
+  await user.click(screen.getByText('选择可整理目录'));
+  await user.click(screen.getByText('移动到另一个目录'));
+  await user.click(screen.getByText('选择目标目录'));
+  target.put('B.txt', 'already here');
+  await user.click(screen.getByText('选择可整理目录'));
+  await user.click(screen.getByText('生成变更清单'));
+  expect(screen.getByText('名称冲突')).toBeVisible();
+  expect(screen.getByText('应用可整理项目')).toBeDisabled();
 });

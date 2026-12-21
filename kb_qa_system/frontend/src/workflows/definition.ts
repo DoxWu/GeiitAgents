@@ -2,7 +2,8 @@ import { validateAgent, type AgentDefinition } from '@/agents/definition';
 import { validateCapability, type CapabilityResource } from '@/agents/capabilities';
 import { functionContract, newFunction, validateFunction, type WorkflowFunction } from './functions';
 import { stableJson } from '@/utils/stableJson';
-export type WorkflowNodeKind = 'inspect_csv' | 'render_chart' | 'create_document' | 'generate_document' | 'condition' | 'loop' | 'agent' | 'function' | 'agent_condition' | 'trigger';
+export type WorkflowFileFormat = 'docx' | 'xlsx' | 'xls' | 'pptx' | 'png' | 'svg';
+export type WorkflowNodeKind = 'build_presentation' | 'export_file' | 'inspect_csv' | 'render_chart' | 'create_document' | 'generate_document' | 'condition' | 'loop' | 'agent' | 'function' | 'agent_condition' | 'trigger';
 export interface AgentInputBinding { source: 'reference' | 'csv' | 'previous' | 'literal' | 'step'; value: string; nodeId?: string; field?: string }
 export type WorkflowConditionSource = 'reference' | 'csv' | 'previous';
 export type WorkflowConditionOperator = 'contains' | 'not_contains' | 'equals' | 'not_equals' | 'exists' | 'not_exists' | 'gt' | 'gte' | 'lt' | 'lte';
@@ -19,6 +20,7 @@ export interface WorkflowNode {
   condition?: WorkflowCondition; loop?: WorkflowLoop;
   fn?: WorkflowFunction; functionBranch?: boolean;
   capability?: CapabilityResource;
+  exportFormat?: WorkflowFileFormat;
   tablePort?: import('./tablePort').TablePort;
   trigger?: { kind: 'manual' | 'interval' | 'event'; intervalMinutes?: number; eventName?: string };
   agent?: AgentDefinition; bindings?: Record<string, AgentInputBinding>;
@@ -40,12 +42,14 @@ export interface WorkflowInput { reference: string; csv: string; triggerNodeId?:
 export function nodeContract(node: WorkflowNode) { return node.kind === 'function' && node.fn ? functionContract(node.fn) : node.agent; }
 export function isBranchNode(node: Pick<WorkflowNode, 'kind' | 'functionBranch'>) { return node.kind === 'condition' || node.kind === 'agent_condition' || node.kind === 'function' && node.functionBranch === true; }
 export const NODE_LABELS: Record<WorkflowNodeKind, string> = {
+  build_presentation: '组装演示', export_file: '导出文件',
   inspect_csv: '检查 CSV', render_chart: '生成图表', create_document: '整理 Markdown', generate_document: '模型生成文档', condition: '条件分支', loop: '有界循环', agent: '仓库智能体', function: '调用函数', agent_condition: '智能体判断', trigger: '触发事件',
 };
 export function newWorkflowNode(kind: WorkflowNodeKind, index: number): WorkflowNode {
   return { id: crypto.randomUUID(), kind, title: NODE_LABELS[kind], x: 24 + (index % 3) * 250, y: 24 + Math.floor(index / 3) * 150,
     text: ['generate_document', 'loop'].includes(kind) ? '根据参考材料与前置步骤结果整理报告，标注待确认事项。' : '# 工作记录', includeInputs: true,
     categoryColumn: 0, valueColumns: [1], chartType: 'bar', unit: '',
+    ...(kind === 'export_file' ? { exportFormat: 'pptx' as const } : {}),
     ...(kind === 'function' ? { fn: newFunction(), bindings: {}, functionBranch: false } : {}),
     ...(kind === 'trigger' ? { trigger: { kind: 'manual' as const } } : {}),
     ...(kind === 'condition' ? { condition: { source: 'reference' as const, operator: 'contains' as const, value: '' } } : {}),
@@ -76,8 +80,9 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
   if (!Array.isArray(d.nodes) || (!allowEmpty && !d.nodes.length) || d.nodes.length > 12) fail('工作流需要 1–12 个步骤。');
   if (!Array.isArray(d.edges) || d.edges.length > 66) fail();
   for (const value of d.nodes) {
-    const n = record(value, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability', 'tablePort']);
+    const n = record(value, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability', 'tablePort', 'exportFormat']);
     text(n.id, 200, 1); text(n.title, 80, allowEmpty ? 0 : 1); text(n.text, isWorkflowModelNode({ kind: n.kind as WorkflowNodeKind }) ? 10000 : 50000);
+    if (n.kind === 'export_file' ? !['docx', 'xlsx', 'xls', 'pptx', 'png', 'svg'].includes(String(n.exportFormat)) || typeof n.exportFormat !== 'string' : n.exportFormat !== undefined) fail('请为导出文件步骤选择支持的格式。');
     if (n.tablePort !== undefined) {
       if (n.kind !== 'inspect_csv' && n.kind !== 'render_chart') fail('只有表格和图表步骤可以指定表格来源。');
       const port = record(n.tablePort, ['nodeId','path']);
@@ -154,15 +159,30 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
     const sourceNode = definition.nodes.find(node => node.id === e.from);
     if (e.when !== undefined && (!sourceNode || !isBranchNode(sourceNode))) fail('只有条件步骤可以使用 true/false 连线。');
     if (sourceNode && isBranchNode(sourceNode) && e.when === undefined) fail('条件步骤的出线必须标注分支值。');
-    if (definition.nodes.find(n => n.id === e.to)?.kind === 'trigger') fail('触发事件不能有前置连线。');
+    const target = definition.nodes.find(n => n.id === e.to);
+    if (target?.kind === 'trigger') fail('触发事件不能有前置连线。');
     const labeled = e.when !== undefined;
-    if (incomingKinds.has(e.to) && incomingKinds.get(e.to) !== labeled) fail('同一目标步骤不能混用条件分支连线与普通连线。');
-    incomingKinds.set(e.to, labeled);
+    // A selected table is data, not permission to bypass the branch gate.
+    const dataEdge = !labeled && (target?.tablePort?.nodeId === e.from || allowEmpty && ['inspect_csv', 'render_chart'].includes(target?.kind ?? ''));
+    if (!dataEdge) {
+      if (incomingKinds.has(e.to) && incomingKinds.get(e.to) !== labeled) fail('同一目标步骤不能混用条件分支连线与普通连线。请将表格数据连线明确选为表格来源。');
+      incomingKinds.set(e.to, labeled);
+    }
     const pair = JSON.stringify([e.from, e.to, e.when ?? null]);
     if (!ids.has(e.from) || !ids.has(e.to) || e.from === e.to || pairs.has(pair)) fail('连线包含缺失步骤、自连接或重复连接。');
     pairs.add(pair);
   }
   for (const node of definition.nodes) {
+    if (!allowEmpty) {
+      const sources = fileInputs(definition, node.id);
+      if (node.kind === 'build_presentation' && (!sources.length || sources.some(n => !['render_chart', 'generate_document', 'loop', 'create_document'].includes(n.kind)))) {
+        fail(node.title + '：请直接连接一份或多份文稿、图表，按连线顺序排页。');
+      }
+      if (node.kind === 'export_file' && (sources.length !== 1 || !formatsFor(sources[0]).includes(node.exportFormat!))) {
+        fail(node.title + '：请连接一个匹配的上游成果。演示可导出 PPTX，图表可导出 PNG/SVG，检查 CSV 可导出 XLSX，文稿可导出 DOCX/PPTX/XLSX/XLS。');
+      }
+      if (sources.some(source => source.kind === 'export_file' || source.kind === 'build_presentation' && node.kind !== 'export_file')) fail('演示工程只能连接到导出文件步骤，导出文件是流程终点。');
+    }
     if (node.tablePort && !definition.edges.some(edge => edge.from === node.tablePort!.nodeId && edge.to === node.id)) fail(node.title + '：请连接所选表格来源。');
   }
   for (const node of definition.nodes.filter(n => ['agent', 'agent_condition', 'function'].includes(n.kind))) {
@@ -178,6 +198,16 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
   if (maxWorkflowModelRequests(definition.nodes) > 30) fail('每个工作流最多发起 30 次模型请求。');
   workflowOrder(definition);
   return JSON.parse(JSON.stringify(definition)) as WorkflowDefinition;
+}
+export function fileInputs(graph: WorkflowDefinition, nodeId: string): WorkflowNode[] {
+  return graph.edges.filter(edge => edge.to === nodeId).map(edge => graph.nodes.find(n => n.id === edge.from)!);
+}
+export function formatsFor(source: WorkflowNode): WorkflowFileFormat[] {
+  if (source.kind === 'build_presentation') return ['pptx'];
+  if (source.kind === 'render_chart') return ['png', 'svg'];
+  if (source.kind === 'inspect_csv') return ['xlsx'];
+  if (['create_document', 'generate_document', 'loop'].includes(source.kind)) return ['docx', 'pptx', 'xlsx', 'xls'];
+  return [];
 }
 export function workflowOrder(definition: WorkflowDefinition): WorkflowNode[] {
   const output: WorkflowNode[] = [], done = new Set<string>();

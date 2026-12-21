@@ -93,6 +93,12 @@ it('bounds organizer file details while undo still uses all 500 changes', async 
   fireEvent.click(screen.getByRole('button', { name: '下一组文件' })); expect(history('整理历史').getAllByRole('listitem')[0]).toHaveTextContent('a-50.txt');
   fireEvent.click(screen.getByRole('button', { name: '选择可整理目录' })); await screen.findByText('当前可写目录：fixture-directory');
   fireEvent.click(screen.getByRole('button', { name: '预览撤销' }));
-  expect(within(screen.getByRole('region', { name: '整理计划' })).getAllByRole('row')).toHaveLength(501);
+  const plan = within(screen.getByRole('region', { name: '整理计划' }));
+  expect(screen.getByText(/清单共 500 项 · 已勾选 500 个可整理 · 1 批/)).toBeVisible();
+  expect(plan.getAllByRole('row')).toHaveLength(51);
+  expect(plan.queryAllByRole('checkbox')).toHaveLength(0);
+  for (let i = 1; i < 10; i++) fireEvent.click(plan.getByRole('button', { name: '清单下一页' }));
+  expect(plan.getAllByRole('row').at(-1)).toHaveTextContent('b-499.txta-499.txt');
+  expect(plan.getByRole('button', { name: '清单下一页' })).toBeDisabled();
   expect(directory.closes).toBe(0);
 });

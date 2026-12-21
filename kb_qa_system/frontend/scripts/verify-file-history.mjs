@@ -1,10 +1,10 @@
-import { readVaultCiphertext } from './vault-qa.mjs';
+import { readFixtureSnapshot, readVaultCiphertext } from './vault-qa.mjs';
 // Isolated encrypted synthetic histories in the production Web / dev executable.
 // This checks history navigation, lazy DOM and actual exports; it grants no directory access.
 import { chromium, expect } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { createCipheriv, createDecipheriv, createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
+import { createCipheriv, createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -28,12 +28,6 @@ function encrypt(data) {
   const cipher = createCipheriv('aes-256-gcm', key, iv); cipher.setAAD(Buffer.from('geiit-private-workbench-v1'));
   const bytes = Buffer.concat([cipher.update(JSON.stringify(data), 'utf8'), cipher.final(), cipher.getAuthTag()]);
   return JSON.stringify({ version: 1, salt: salt.toString('base64'), iv: iv.toString('base64'), ciphertext: bytes.toString('base64') });
-}
-function decrypt(encoded) {
-  const e = JSON.parse(encoded), bytes = Buffer.from(e.ciphertext, 'base64');
-  const decipher = createDecipheriv('aes-256-gcm', pbkdf2Sync(password, Buffer.from(e.salt, 'base64'), 600000, 32, 'sha256'), Buffer.from(e.iv, 'base64'));
-  decipher.setAAD(Buffer.from('geiit-private-workbench-v1')); decipher.setAuthTag(bytes.subarray(-16));
-  return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(0, -16)), decipher.final()]).toString());
 }
 const encrypted = encrypt(fixture), errors = [];
 const probe = createServer(); await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
@@ -96,8 +90,8 @@ try {
   await page.getByRole('tab', { name: '文本内容编辑', exact: true }).click(); await pager('文本历史', '末页').click();
   await page.getByLabel('文本历史搜索').fill('version-00'); await text.locator('summary').click(); await button('删除文本记录').click();
   await expect(text.locator('summary')).toHaveCount(0);
-  await expect.poll(async () => decrypt(await stored()).fileEditVersions.length).toBe(49);
-  const saved = decrypt(await stored()); expect(saved.fileEditVersions.some(r => r.id === 'version-00')).toBe(false); expect(saved.fileEditVersions.some(r => r.id === 'version-01')).toBe(true); expect(saved.organizerRuns).toEqual(organizers);
+  await expect.poll(async () => (await readFixtureSnapshot(page, password, await stored())).fileEditVersions.length).toBe(49);
+  const saved = await readFixtureSnapshot(page, password, await stored()); expect(saved.fileEditVersions.some(r => r.id === 'version-00')).toBe(false); expect(saved.fileEditVersions.some(r => r.id === 'version-01')).toBe(true); expect(saved.organizerRuns).toEqual(organizers);
   await page.reload(); await unlock(); await page.getByRole('tab', { name: '批量文本编辑', exact: true }).click(); await page.getByLabel('批次历史搜索').fill('batch-00');
   await expect(batches.locator('summary')).toHaveCount(1); await expect(batches.locator('summary')).toContainText('1/2 条');
   await page.screenshot({ path: path.join(run, 'partial-history.png') }); expect(errors).toEqual([]);

@@ -6,6 +6,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Download, FileUp } from 'lucide-react';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
 import { NODE_LABELS, autoLayoutWorkflow, isWorkflowModelNode, maxWorkflowModelRequests, newWorkflow, newWorkflowNode, pruneAgentStepBindings, validateWorkflow, type WorkflowConditionOperator, type WorkflowConditionSource, type WorkflowDefinition, type WorkflowInput, type WorkflowNode, type WorkflowNodeKind } from '@/workflows/definition';
+import { fileInputs, formatsFor, workflowOrder, type WorkflowFileFormat } from '@/workflows/definition';
+import { WorkflowFiles } from './WorkflowFiles';
 import { WorkflowCanvas } from './WorkflowCanvas';
 import { ToolArtifact } from './ToolArtifact';
 import { GenerationPreview } from './GenerationPreview';
@@ -82,6 +84,15 @@ export function Workflows({ focus }: {focus?: { id: string }} = {}) {
   const signature = JSON.stringify([routes, store.accountModel]);
   useEffect(() => { setConsent(false); setScheduleConsent({}); }, [signature]);
   const node = draft.nodes.find(n => n.id === selected);
+  const inputs = node ? fileInputs(draft, node.id) : [];
+  const formats = inputs.length === 1 ? formatsFor(inputs[0]) : [];
+  function movePageSource(index: number, delta: number) {
+    const edges = [...draft.edges];
+    const positions = edges.flatMap((edge, i) => edge.to === node?.id ? [i] : []);
+    const first = positions[index], second = positions[index + delta];
+    [edges[first], edges[second]] = [edges[second], edges[first]];
+    change({ ...draft, edges });
+  }
   const runs = store.taskRuns.filter(t => t.type === 'workflow.run');
   useEffect(() => {
     if (!focus) return;
@@ -101,7 +112,10 @@ export function Workflows({ focus }: {focus?: { id: string }} = {}) {
     })
   ));
   const taskNavigation = useTaskNavigation(run?.id);
-  const runNeedsCloud = Boolean(run?.workflow?.definition.nodes.some(n => {
+  const ordered = run?.workflow ? workflowOrder(run.workflow.definition) : [];
+  const firstIncomplete = ordered.findIndex(n => !store.toolRuns.some(t => t.taskId === run?.id && t.workflowNodeId === n.id
+    && !t.callId && t.status === 'succeeded' && t.result && (!t.finishReason || t.finishReason === 'stop')));
+  const runNeedsCloud = Boolean(run && ordered.slice(Math.max(firstIncomplete, 0)).some(n => {
     if (n.agent?.capabilities?.some(resource => resource.kind === 'mcp')) return true;
     if (!isWorkflowModelNode(n)) return false;
     const id = n.profileId || run.profileId;
@@ -224,7 +238,7 @@ export function Workflows({ focus }: {focus?: { id: string }} = {}) {
     catch (reason) { setError(reason instanceof Error ? reason.message : '无法连接。'); }
   }
   function connect() {
-    try { const next = { ...draft, edges: [...draft.edges, { from, to, ...(edgeWhen ? { when: edgeWhen } : {}) }] }; validateWorkflow(next); change(next); setEdgeWhen(''); setError(''); }
+    try { const next = { ...draft, edges: [...draft.edges, { from, to, ...(edgeWhen ? { when: edgeWhen } : {}) }] }; validateWorkflow(next, true); change(next); setEdgeWhen(''); setError(''); }
     catch (e) { setError(e instanceof Error ? e.message : '无法连接。'); }
   }
   function autoLayout() {
@@ -292,6 +306,7 @@ export function Workflows({ focus }: {focus?: { id: string }} = {}) {
         {run.status === 'running' && store.generationPreviews[run.id] && <GenerationPreview value={store.generationPreviews[run.id]} label="工作流模型生成预览" />}
         <ol aria-label="工作流执行过程" className={run.status === 'running' ? 'order-1 space-y-2' : 'order-2 space-y-2'}>{run.toolRunIds.map(id => store.toolRuns.find(t => t.id === id)).filter(Boolean).map(t => <li className="rounded border border-line p-3 text-sm" key={t!.id}><details><summary>{run.workflow?.definition.nodes.find(n => n.id === t!.workflowNodeId)?.title || t!.tool} · {statuses[t!.status]}</summary>{t!.warnings?.map((warning, i) => <p key={i}>{warning}</p>)}{t!.finishReason && <p>{finishLabel(t!.finishReason)}</p>}{t!.error && <p>{t!.error}</p>}{t!.result && <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words">{t!.result}</pre>}</details>{t!.workflowNodeId && (t!.status === 'failed' || t!.status === 'interrupted' || t!.status === 'cancelled' || t!.finishReason && t!.finishReason !== 'stop') && run.status !== 'running' && <button className="work-command mt-2" onClick={() => void resume(run.id, t!.workflowNodeId)}>重试此步骤并继续</button>}</li>)}</ol>
         <div className={run.status === 'running' ? 'order-2 space-y-3' : 'order-1 space-y-3'}>
+        {run.status !== 'running' && <WorkflowFiles task={run} steps={store.toolRuns} />}
         {!!run.artifactIds.length && <label className="work-label">选择工作流成果<select aria-label="选择工作流成果" className="work-input" value={artifact?.id || ''} onChange={e => setArtifactId(e.target.value)}>{store.artifacts.filter(a => run.artifactIds.includes(a.id)).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label>}
         {artifact && <ToolArtifact key={artifact.id} artifact={artifact} running={run.status === 'running'} />}
         </div>
@@ -325,6 +340,7 @@ export function Workflows({ focus }: {focus?: { id: string }} = {}) {
           <label className="work-label">表格来源<select className="work-input" value={node.tablePort?.nodeId ?? ''} onChange={e => patchNode(node.id, { tablePort: e.target.value ? { nodeId:e.target.value, path:'' } : undefined })}>
             <option value="">任务输入 CSV</option>{draft.nodes.filter(n => draft.edges.some(edge => edge.from === n.id && edge.to === node.id)).map(n => <option key={n.id} value={n.id}>{n.title}</option>)}
           </select></label>
+          {draft.edges.some(edge => edge.to === node.id && edge.when) && <p className="text-xs text-ink-secondary">判断分支命中后才会读取此步骤所选的表格数据。普通连线请明确选为表格来源。</p>}
           {node.tablePort && <label className="work-label">CSV 或明细数组路径<input className="work-input" value={node.tablePort.path} placeholder="例如 result.rows，留空使用整个结果" maxLength={240} onChange={e => patchNode(node.id, { tablePort: { nodeId:node.tablePort!.nodeId, path:e.target.value } })} /></label>}
         </>}
         {node.kind === 'create_document' || node.kind === 'function' || isWorkflowModelNode(node) ? <>
@@ -354,7 +370,19 @@ export function Workflows({ focus }: {focus?: { id: string }} = {}) {
           <label className="work-label">图表类型<select aria-label="图表类型" className="work-input" value={node.chartType} onChange={e => { const chartType = e.target.value as 'bar' | 'horizontal_bar' | 'line' | 'pie' | 'scatter'; patchNode(node.id, { chartType, ...(chartType === 'pie' ? { valueColumns: node.valueColumns.slice(0, 1) } : {}) }); }}><option value="bar">柱状图</option><option value="horizontal_bar">水平条形图</option><option value="line">折线图</option><option value="pie">饼图</option><option value="scatter">散点图</option></select></label>
           <fieldset className="sm:col-span-2"><legend className="mb-2 text-sm">数值列（{node.chartType === 'pie' ? '饼图选择 1 列' : '选择 1–6 列'}，从 1 开始）</legend><div className="flex flex-wrap gap-3">{Array.from({ length: 12 }, (_, i) => <label key={i} className="flex gap-1 text-sm"><input type="checkbox" checked={node.valueColumns.includes(i)} disabled={node.chartType === 'pie' && !node.valueColumns.includes(i)} onChange={e => patchNode(node.id, { valueColumns: e.target.checked ? [...node.valueColumns, i].sort((a, b) => a - b) : node.valueColumns.filter(v => v !== i) })} />{i + 1}</label>)}</div></fieldset>
           <label className="work-label">单位<input className="work-input" maxLength={20} value={node.unit} onChange={e => patchNode(node.id, { unit: e.target.value })} /></label>
-        </> : <p className="text-sm text-ink-secondary">检查本次 CSV 的表头与数据；不会执行单元格公式。</p>}
+        </> : node.kind === 'build_presentation' ? <div className="grid gap-2 text-sm sm:col-span-2">
+          <p>从图表、整理 Markdown 或模型文稿连接到本步骤。按下列顺序组稿，未命中的分支会跳过。可连接「导出文件」生成 PPTX。</p>
+          {inputs.map((inputNode, index) => <div className="flex flex-wrap items-center gap-2" key={inputNode.id}>
+            {index + 1} · {inputNode.title} · {NODE_LABELS[inputNode.kind]}
+            <button className="work-command" disabled={!index} onClick={() => movePageSource(index, -1)}>上移</button>
+            <button className="work-command" disabled={index === inputs.length - 1} onClick={() => movePageSource(index, 1)}>下移</button>
+          </div>)}
+        </div> : node.kind === 'export_file' ? <label className="work-label sm:col-span-2">交付文件格式
+          <select className="work-input" value={node.exportFormat} onChange={event => patchNode(node.id, { exportFormat: event.target.value as WorkflowFileFormat })}>
+            {(['pptx', 'docx', 'xlsx', 'xls', 'png', 'svg'] as const).map(format => <option key={format} value={format} disabled={inputs.length === 1 && !formats.includes(format)}>{format.toUpperCase()}</option>)}
+          </select>
+          <span className="text-xs text-ink-secondary">{formats.length ? '来源：' + inputs[0].title + ' · 可选 ' + formats.join('、').toUpperCase() : '请连接一份文稿、图表、已检查的表格或演示。'} · 用步骤标题命名，在运行中心下载。</span>
+        </label> : <p className="text-sm text-ink-secondary">检查本次 CSV 的表头与数据；不会执行单元格公式。</p>}
       </section>}
       <div className="grid gap-3 sm:grid-cols-[1fr_1fr_1fr_auto]">
         <label className="work-label">前置步骤<select aria-label="前置步骤" className="work-input" value={from} onChange={e => { const value = e.target.value; setFrom(value); if (!draft.nodes.some(n => n.id === value && isBranchNode(n))) setEdgeWhen(''); }}><option value="">请选择</option>{draft.nodes.map((n, i) => <option key={n.id} value={n.id}>{i + 1}. {n.title}</option>)}</select></label>
@@ -362,7 +390,7 @@ export function Workflows({ focus }: {focus?: { id: string }} = {}) {
         {draft.nodes.some(n => n.id === from && isBranchNode(n)) ? <label className="work-label">分支值<select aria-label="分支值" className="work-input" value={edgeWhen} onChange={e => setEdgeWhen(e.target.value as '' | 'true' | 'false')}><option value="">请选择</option><option value="true">true</option><option value="false">false</option></select></label> : <span />}
         <button className="work-command self-end" disabled={!from || !to || draft.nodes.some(n => n.id === from && isBranchNode(n)) && !edgeWhen} onClick={connect}>连接步骤</button>
       </div>
-      {!!draft.edges.length && <ul className="space-y-2">{draft.edges.map(e => <li key={e.from + ':' + e.to + ':' + (e.when || '')} className="flex flex-wrap items-center gap-2 text-sm"><span>{draft.nodes.find(n => n.id === e.from)?.title} {e.when ? `(${e.when})` : ''} → {draft.nodes.find(n => n.id === e.to)?.title}</span><button className="work-command" onClick={() => change({ ...draft, edges: draft.edges.filter(edge => edge !== e) })}>移除此连线</button></li>)}</ul>}
+      {!!draft.edges.length && <ul className="space-y-2">{draft.edges.map(e => <li key={e.from + ':' + e.to + ':' + (e.when || '')} className="flex flex-wrap items-center gap-2 text-sm"><span>{draft.nodes.find(n => n.id === e.from)?.title} {e.when ? `(${e.when})` : ''} → {draft.nodes.find(n => n.id === e.to)?.title}</span><button className="work-command" onClick={() => change(pruneAgentStepBindings({ ...draft, edges: draft.edges.filter(edge => edge !== e) }))}>移除此连线</button></li>)}</ul>}
       <div className="flex flex-wrap items-center gap-3"><button className="work-command bg-brand text-white" onClick={() => void save()} disabled={!draft.nodes.length}>保存工作流</button><span className="text-sm text-ink-secondary">{draftPending ? '草稿字段暂时不完整，最后一个有效版本仍保留。' : store.workflowDraftSaving ? '正在加密保存本机草稿…' : store.storageError ? '本机草稿未确认保存，请检查存储后重试。' : dirty ? '修改已加密保存为本机草稿；点击“保存工作流”后才能运行。' : draft.revision ? `已保存修订 ${draft.revision}` : '尚未保存'} · 最多 12 个步骤 / 6 个模型步骤</span></div>
     </fieldset>
     <section aria-label="工作流运行输入" className="space-y-3 border-t border-line pt-4"><h2 className="font-semibold">本次运行输入</h2>

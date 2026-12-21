@@ -83,6 +83,7 @@ pub fn organizer_release_directory(token: String, state: tauri::State<'_, Direct
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     List { token: String },
+    Preview { token: String, names: Vec<String> },
     Stat { token: String, name: String, identity: Option<String> },
     Create { token: String, name: String },
     Hash { token: String, name: String, identity: String },
@@ -157,7 +158,7 @@ fn write_with_rollback(file: &mut File, before: &[u8], after: &[u8], writer: imp
 fn execute(registry: &Registry, operation: Operation) -> Result<serde_json::Value, String> {
     use Operation::*;
     let tokens = match &operation {
-        List { token } | Stat { token, .. } | Create { token, .. } | Hash { token, .. } | Remove { token, .. } | ReadText { token, .. } | WriteText { token, .. } => vec![token],
+        List { token } | Preview { token, .. } | Stat { token, .. } | Create { token, .. } | Hash { token, .. } | Remove { token, .. } | ReadText { token, .. } | WriteText { token, .. } => vec![token],
         Copy { token, source_token, .. } => vec![token, source_token],
     };
     // Temporarily exclude directory-data writes while resolving child paths.
@@ -170,13 +171,35 @@ fn execute(registry: &Registry, operation: Operation) -> Result<serde_json::Valu
             let directory = registry.grants.get(&token).ok_or("目录授权已失效，请重新选择。")?;
             let mut entries = Vec::new();
             for entry in std::fs::read_dir(&directory.path).map_err(io_error)? {
-                if entries.len() >= 5000 { return Err("目录条目超过 5000，请先拆分目录。".into()); }
+                // Allow room for one batch of stage and target entries during recovery.
+                if entries.len() >= 51000 { return Err("目录条目超过 51000，无法完整枚举。".into()); }
                 let entry = entry.map_err(io_error)?;
                 let name = entry.file_name().into_string().map_err(|_| "不支持此文件名编码。")?;
-                let kind = if entry.file_type().map_err(io_error)?.is_dir() { "directory" } else { "file" };
+                use std::os::windows::fs::MetadataExt;
+                let kind = match entry.metadata() {
+                    Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => "link",
+                    Ok(meta) if meta.is_dir() => "directory",
+                    Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 => "hidden",
+                    _ => "file",
+                };
                 entries.push(serde_json::json!({ "name": name, "kind": kind }));
             }
             Ok(serde_json::json!(entries))
+        }
+        Preview { token, names } => {
+            if names.len() > 100 { return Err("请按每组 100 个文件读取属性。".into()); }
+            let mut entries = Vec::with_capacity(names.len());
+            for name in names {
+                // Use the same scoped opens as Stat. A single inaccessible file
+                // must not discard the preview of the remaining directory.
+                let result = open(registry, &token, &name, None, false, false, false)
+                    .and_then(|file| file_info(&file));
+                entries.push(match result {
+                    Ok(meta) => serde_json::json!({ "metadata": meta }),
+                    Err(error) => serde_json::json!({ "issue": error }),
+                });
+            }
+            Ok(serde_json::Value::Array(entries))
         }
         Stat { token, name, identity } => Ok(serde_json::json!(file_info(&open(registry, &token, &name, identity.as_deref(), false, false, false)?)?)),
         Create { token, name } => Ok(serde_json::json!(file_info(&open(registry, &token, &name, None, true, false, false)?)?)),
@@ -252,6 +275,19 @@ mod tests {
     }
     fn stat(registry: &Registry, token: &str, name: &str) -> FileInfo {
         file_info(&open(registry, token, name, None, false, false, false).unwrap()).unwrap()
+    }
+    #[test]
+    fn preview_is_flat_bounded_and_reports_errors_per_file() {
+        let (root, registry, source, _) = fixture();
+        std::fs::write(root.path().join("source/report.txt"), "abc").unwrap();
+        std::fs::write(root.path().join("target/private.txt"), "other").unwrap();
+        let preview = |names| execute(&registry, Operation::Preview { token: source.clone(), names });
+        let rows = preview(vec!["../target/private.txt".into(), "report.txt".into(), "gone.txt".into()]).unwrap();
+        assert!(rows[0]["issue"].is_string());
+        assert_eq!(rows[1]["metadata"]["size"], 3);
+        assert_eq!(rows[1]["metadata"]["identity"], stat(&registry, &source, "report.txt").identity);
+        assert_eq!(rows[2]["issue"], "NotFoundError");
+        assert!(preview(vec!["report.txt".to_string(); 101]).is_err());
     }
     #[test]
     fn native_copy_hash_delete_and_reselect_identity() {

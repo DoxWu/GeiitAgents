@@ -41,11 +41,19 @@ def _get_organization(db: Session, organization_id: int, *, active: bool = True)
     return org
 
 
+def _lock_organization(db: Session, organization_id: int) -> None:
+    # Take the organization before its member rows. Authorization must be checked
+    # after any writer we waited for has committed (including a revoked reviewer).
+    row = db.query(Organization).filter(Organization.id == organization_id).populate_existing().with_for_update().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="organization_not_found")
+
+
 def _membership_row(db: Session, organization_id: int, user_id: int) -> OrganizationMembership | None:
     return db.query(OrganizationMembership).filter(
         OrganizationMembership.organization_id == organization_id,
         OrganizationMembership.user_id == user_id,
-    ).with_for_update().first()
+    ).populate_existing().with_for_update().first()
 
 
 def _is_org_admin(db: Session, organization_id: int, user: User) -> bool:
@@ -90,9 +98,7 @@ def _active_org_ids(db: Session, user_id: int) -> list[int]:
 def _protect_last_admin(db: Session, organization_id: int, membership: OrganizationMembership) -> None:
     if membership.role != "org_admin" or membership.status != "active":
         return
-    # Serialize membership removals for one organization so concurrent reviews
-    # cannot both observe two admins and remove both of them.
-    db.query(Organization.id).filter(Organization.id == organization_id).with_for_update().first()
+    # All membership writers hold the organization lock until commit.
     count = db.query(func.count(OrganizationMembership.id)).join(User, User.id == OrganizationMembership.user_id).filter(
         OrganizationMembership.organization_id == organization_id,
         User.is_active.is_(True), OrganizationMembership.user_id != membership.user_id,
@@ -159,6 +165,7 @@ def create_organization(body: OrganizationCreate, db: Session = Depends(get_db),
 @router.patch("/{organization_id}")
 def update_organization(organization_id: int, body: OrganizationPatch, db: Session = Depends(get_db),
                         _admin: User = Depends(get_current_superuser)):
+    _lock_organization(db, organization_id)
     org = _get_organization(db, organization_id, active=False)
     for key, value in body.model_dump(exclude_unset=True).items():
         setattr(org, key, value.strip() if isinstance(value, str) else value)
@@ -175,6 +182,7 @@ def update_organization(organization_id: int, body: OrganizationPatch, db: Sessi
 @router.post("/{organization_id}/join", status_code=status.HTTP_202_ACCEPTED)
 def request_join(organization_id: int, db: Session = Depends(get_db),
                  user: User = Depends(get_current_regular_user)):
+    _lock_organization(db, organization_id)
     _get_organization(db, organization_id)
     row = _membership_row(db, organization_id, user.id)
     if row is not None and row.status in {"active", "pending"}:
@@ -199,6 +207,7 @@ def request_join(organization_id: int, db: Session = Depends(get_db),
 @router.post("/{organization_id}/leave", status_code=status.HTTP_202_ACCEPTED)
 def request_leave(organization_id: int, db: Session = Depends(get_db),
                   user: User = Depends(get_current_regular_user)):
+    _lock_organization(db, organization_id)
     _get_organization(db, organization_id)
     row = _membership_row(db, organization_id, user.id)
     if row is None or row.status != "active" or row.pending_action:
@@ -229,6 +238,7 @@ def list_members(organization_id: int, db: Session = Depends(get_db),
 @router.post("/{organization_id}/requests/{user_id}")
 def decide_membership_request(organization_id: int, user_id: int, body: OrganizationMemberDecision,
                               db: Session = Depends(get_db), reviewer: User = Depends(get_current_active_user)):
+    _lock_organization(db, organization_id)
     _require_org_admin(db, organization_id, reviewer)
     if reviewer.id == user_id:
         raise HTTPException(status_code=403, detail="cannot_review_own_membership_request")
@@ -252,8 +262,8 @@ def decide_membership_request(organization_id: int, user_id: int, body: Organiza
 @router.put("/{organization_id}/members/{user_id}")
 def set_membership(organization_id: int, user_id: int, body: DirectMembershipUpdate,
                    db: Session = Depends(get_db), admin: User = Depends(get_current_superuser)):
-    _get_organization(db, organization_id, active=False)
-    target = db.query(User).filter(User.id == user_id).first()
+    _lock_organization(db, organization_id)
+    target = db.query(User).filter(User.id == user_id).populate_existing().with_for_update(read=True, key_share=True).first()
     if target is None or not target.is_active:
         raise HTTPException(status_code=404, detail="user_not_found")
     row = _membership_row(db, organization_id, user_id)
@@ -278,6 +288,7 @@ def set_membership(organization_id: int, user_id: int, body: DirectMembershipUpd
 @router.put("/{organization_id}/members/{user_id}/role")
 def set_membership_role(organization_id: int, user_id: int, body: MembershipRoleUpdate,
                         db: Session = Depends(get_db), admin: User = Depends(get_current_superuser)):
+    _lock_organization(db, organization_id)
     row = _membership_row(db, organization_id, user_id)
     if row is None or row.status != "active":
         raise HTTPException(status_code=404, detail="active_membership_not_found")
@@ -374,8 +385,8 @@ def list_organization_workflows(organization_id: int, db: Session = Depends(get_
 @router.post("/{organization_id}/workflows", status_code=status.HTTP_201_CREATED)
 def publish_organization_workflow(organization_id: int, body: OrganizationWorkflowRequest,
                                   db: Session = Depends(get_db), user: User = Depends(get_current_regular_user)):
+    _lock_organization(db, organization_id)
     _require_org_access(db, organization_id, user)
-    db.query(Organization.id).filter(Organization.id == organization_id).with_for_update().first()
     if db.query(OrganizationWorkflow).filter(OrganizationWorkflow.organization_id == organization_id,
                                              OrganizationWorkflow.owner_id == user.id).count() >= 50:
         raise HTTPException(status_code=409, detail="organization_workflow_limit_reached")
@@ -394,6 +405,7 @@ def publish_organization_workflow(organization_id: int, body: OrganizationWorkfl
 @router.put("/{organization_id}/workflows/{workflow_id}")
 def update_organization_workflow(organization_id: int, workflow_id: str, body: OrganizationWorkflowRequest,
                                 db: Session = Depends(get_db), user: User = Depends(get_current_active_user)):
+    _lock_organization(db, organization_id)
     _require_org_access(db, organization_id, user)
     row = db.query(OrganizationWorkflow).filter(OrganizationWorkflow.id == workflow_id,
         OrganizationWorkflow.organization_id == organization_id).with_for_update().first()
@@ -413,6 +425,7 @@ def update_organization_workflow(organization_id: int, workflow_id: str, body: O
 @router.delete("/{organization_id}/workflows/{workflow_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_organization_workflow(organization_id: int, workflow_id: str, db: Session = Depends(get_db),
                                  user: User = Depends(get_current_active_user)):
+    _lock_organization(db, organization_id)
     _require_org_access(db, organization_id, user)
     row = db.query(OrganizationWorkflow).filter(OrganizationWorkflow.id == workflow_id,
         OrganizationWorkflow.organization_id == organization_id).first()

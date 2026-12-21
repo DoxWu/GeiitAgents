@@ -1,9 +1,14 @@
 import { fileNameKey, validFileName, type RenamePlan } from './plan';
+import { MAX_BATCH_BYTES, MAX_BATCH_FILES, MAX_FILE_BYTES, MAX_PREVIEW_ENTRIES, MAX_RECOVERY_ENTRIES } from './limits';
 import { exclusively } from './operationLock';
 
-export interface OrganizerDirectoryEntry { kind: string; name: string; getFile?: () => Promise<File> }
+export interface OrganizerDirectoryEntry {
+  kind: string; name: string; getFile?: () => Promise<File>;
+  metadata?: { size: number; modifiedAt: number; identity: string }; issue?: string;
+}
 export interface OrganizerWritable { write(data: Blob): Promise<void>; close(): Promise<void>; abort?(): Promise<void> }
 export interface OrganizerFileHandle {
+  readonly identity?: unknown;
   readText?(): Promise<{ text: string; sha256: string; identity?: string }>;
   replaceText?(text: string, sha256: string): Promise<void>;
   getFile(): Promise<File>;
@@ -20,6 +25,8 @@ export interface OrganizerDirectoryHandle {
   retain?(): void;
   release?(): void;
   values(): AsyncIterable<OrganizerDirectoryEntry>;
+  previewEntries?(): AsyncIterable<OrganizerDirectoryEntry>;
+  readonly exclusiveCreate?: boolean;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<OrganizerFileHandle>;
   removeEntry(name: string): Promise<void>;
 }
@@ -31,18 +38,19 @@ export class OrganizerRecoveryError extends Error {
     super('整理未完成，部分副本已保留。请勿删除暂存文件，先检查目录和执行记录。');
   }
 }
-export const MAX_FILE_BYTES = 64 * 1024 * 1024;
-export const MAX_BATCH_BYTES = 256 * 1024 * 1024;
+export { MAX_FILE_BYTES, MAX_BATCH_BYTES } from './limits';
 
+export type Inspection = { outcome: 'applied' | 'not-applied' | 'mixed'; retainedFiles: string[]; details: Map<string, string> };
 /** Read-only reconciliation; it never guesses which partial operations to replay. */
-export async function inspectRenameOutcome(directory: OrganizerDirectoryHandle, changes: RecordedRename[], destination = directory): Promise<{ outcome: 'applied' | 'not-applied' | 'mixed'; retainedFiles: string[] }> {
+export async function inspectRenameOutcome(directory: OrganizerDirectoryHandle, changes: RecordedRename[], destination = directory): Promise<Inspection> {
   return exclusively(() => inspect(directory, changes, destination));
 }
-async function inspect(directory: OrganizerDirectoryHandle, changes: RecordedRename[], destination: OrganizerDirectoryHandle): Promise<{ outcome: 'applied' | 'not-applied' | 'mixed'; retainedFiles: string[] }> {
-  if (!changes.length || changes.length > 500) throw new Error('整理记录无效。');
+async function inspect(directory: OrganizerDirectoryHandle, changes: RecordedRename[], destination: OrganizerDirectoryHandle): Promise<Inspection> {
+  if (!changes.length || changes.length > MAX_BATCH_FILES) throw new Error('整理记录无效。');
   const current = await entries(directory);
   const targetEntries = destination === directory ? current : await entries(destination);
   let applied = true, original = true;
+  const details = new Map<string, string>();
   const retainedFiles: string[] = [];
   for (const item of changes) {
     if (!validFileName(item.source) || !validFileName(item.target) || !validFileName(item.stage)) throw new Error('整理记录包含无效文件名。');
@@ -50,16 +58,27 @@ async function inspect(directory: OrganizerDirectoryHandle, changes: RecordedRen
       if (listing.get(fileNameKey(name))?.kind !== 'file') return false;
       return matches(await handle.getFileHandle(name), item);
     };
-    applied = applied && !current.has(fileNameKey(item.source)) && await check(destination, targetEntries, item.target);
-    original = original && !targetEntries.has(fileNameKey(item.target)) && await check(directory, current, item.source);
+    const hasSource = current.has(fileNameKey(item.source)), hasTarget = targetEntries.has(fileNameKey(item.target));
+    let done = false, untouched = false;
+    try {
+      done = !hasSource && await check(destination, targetEntries, item.target);
+      untouched = !hasTarget && await check(directory, current, item.source);
+      details.set(item.source, done ? '已完成，目标摘要匹配' : untouched ? '未应用，源文件完整'
+        : hasSource && hasTarget ? '源与目标同时存在，请核对副本' : !hasSource && !hasTarget ? '源与目标都缺失，请核对暂存文件' : '文件类型或摘要不符');
+    } catch { details.set(item.source, '读取失败，请检查文件权限或占用情况'); }
+    applied &&= done; original &&= untouched;
     if (current.has(fileNameKey(item.stage))) retainedFiles.push((destination !== directory ? '源目录/' : '') + item.stage);
   }
-  return { outcome: applied ? 'applied' : original ? 'not-applied' : 'mixed', retainedFiles };
+  return { outcome: applied ? 'applied' : original ? 'not-applied' : 'mixed', retainedFiles, details };
 }
 
-async function entries(directory: OrganizerDirectoryHandle) {
+async function entries(directory: OrganizerDirectoryHandle, limit = MAX_RECOVERY_ENTRIES) {
   const result = new Map<string, OrganizerDirectoryEntry>();
-  for await (const entry of directory.values()) result.set(fileNameKey(entry.name), entry);
+  let count = 0;
+  for await (const entry of directory.values()) {
+    if (++count > limit) throw new Error(limit === MAX_RECOVERY_ENTRIES ? '目录超过 51,000 个条目，无法完整核验。' : '整理后目录将超过 50,000 个条目，请减少勾选或选择其他目录。');
+    result.set(fileNameKey(entry.name), entry);
+  }
   return result;
 }
 async function fileIfPresent(directory: OrganizerDirectoryHandle, name: string) {
@@ -92,7 +111,9 @@ async function writeFile(handle: OrganizerFileHandle, source: OrganizerFileHandl
 }
 interface OwnedFile { name: string; handle: OrganizerFileHandle; complete: boolean; item: RecordedRename }
 async function createOwned(directory: OrganizerDirectoryHandle, name: string, item: RecordedRename, owned: OwnedFile[]) {
-  if ((await entries(directory)).has(fileNameKey(name))) throw new Error('检测到目标文件名冲突：' + name);
+  // The complete normalized name set was checked at preflight. Native creates
+  // use CREATE_NEW; the browser needs a last exact lookup for an intervening write.
+  if (!directory.exclusiveCreate && await fileIfPresent(directory, name)) throw new Error('检测到目标文件名冲突：' + name);
   const handle = await directory.getFileHandle(name, { create: true });
   const created = { name, handle, complete: false, item }; owned.push(created);
   // File System Access has no exclusive-create primitive. Stop on unexpected
@@ -129,9 +150,9 @@ async function apply(directory: OrganizerDirectoryHandle, ready: RenamePlan[], o
   const destination = options.destination ?? directory;
   const moving = destination !== directory;
   if (moving && (directory.isSameEntry && await directory.isSameEntry(destination))) throw new Error('源目录与目标目录相同，请使用目录内整理。');
-  if (!ready.length || ready.length > 500) throw new Error('每次请选择 1–500 个可整理文件。');
-  const initial = await entries(directory), sources = new Set<string>(), targets = new Set<string>();
-  const occupied = moving ? await entries(destination) : initial;
+  if (!ready.length || ready.length > MAX_BATCH_FILES) throw new Error('每次请选择 1–500 个可整理文件。');
+  const initial = await entries(directory, MAX_PREVIEW_ENTRIES), sources = new Set<string>(), targets = new Set<string>();
+  const occupied = moving ? await entries(destination, MAX_PREVIEW_ENTRIES - ready.length) : initial;
   for (const item of ready) {
     if (!validFileName(item.source) || !validFileName(item.target)) throw new Error('仅支持安全的单层文件名，请重新生成清单。');
     const source = fileNameKey(item.source), target = fileNameKey(item.target);
@@ -141,10 +162,18 @@ async function apply(directory: OrganizerDirectoryHandle, ready: RenamePlan[], o
     sources.add(source); targets.add(target);
   }
   const prepared: RenamePreparation = { id: crypto.randomUUID(), changes: [] };
+  const originals = new Map<string, OrganizerFileHandle>();
+  async function original(name: string) {
+    const handle = await directory.getFileHandle(name), prior = originals.get(name);
+    if (prior?.isSameEntry && !await prior.isSameEntry(handle)) throw new Error('源文件已被替换：' + name);
+    return handle;
+  }
   let total = 0;
   for (const [index, item] of ready.entries()) {
     guard();
     const handle = await directory.getFileHandle(item.source), file = await handle.getFile();
+    if (item.sourceIdentity && handle.identity !== item.sourceIdentity) throw new Error('预览后的源文件已被替换：' + item.source);
+    originals.set(item.source, handle);
     if (file.size !== item.size || item.modifiedAt !== undefined && file.lastModified !== item.modifiedAt) throw new Error('源文件自预览后已改变：' + item.source);
     total += file.size;
     if (total > MAX_BATCH_BYTES) throw new Error('单次整理最多 256 MiB，请分批处理。');
@@ -156,7 +185,7 @@ async function apply(directory: OrganizerDirectoryHandle, ready: RenamePlan[], o
   const stages: OwnedFile[] = [], targetsOwned: OwnedFile[] = [], deletionAttempts = new Set<string>();
   try {
     for (const item of prepared.changes) {
-      guard(); const source = await directory.getFileHandle(item.source);
+      guard(); const source = await original(item.source);
       if (!await matches(source, item)) throw new Error('源文件已改变：' + item.source);
       const stage = await createOwned(directory, item.stage, item, stages);
       await writeFile(stage.handle, source);
@@ -171,7 +200,7 @@ async function apply(directory: OrganizerDirectoryHandle, ready: RenamePlan[], o
     }
     for (const item of prepared.changes) {
       guard();
-      const source = await directory.getFileHandle(item.source);
+      const source = await original(item.source);
       if (!await matches(source, item) || !await matches(await destination.getFileHandle(item.target), item)) throw new Error('目录在执行中被修改，已停止删除源文件。');
       deletionAttempts.add(item.source); // removeEntry may delete and then reject.
       if (source.removeIfMatches) await source.removeIfMatches(item.sha256);

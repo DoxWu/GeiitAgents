@@ -14,8 +14,20 @@ from app.models.user import User
 
 
 def account_impact(db: Session, user: User, *, commit_intent=False, confirmation=None):
+    owned = [(Document, Document.user_id, '文档'), (SharedAgent, SharedAgent.owner_id, '智能体'),
+             (SharedCapability, SharedCapability.owner_id, '工具与技能'),
+             (OrganizationWorkflow, OrganizationWorkflow.owner_id, '工作流')]
+    locked_ids = set()
     if commit_intent:
-        db.query(User.id).filter(User.id == user.id).with_for_update().one()
+        # Two departing admins may be each other's successor. Serialize on their
+        # common organizations *before* taking a user lock or updating owner FKs.
+        related = db.query(OrganizationMembership.organization_id).filter_by(user_id=user.id).union(
+            *(db.query(model.organization_id).filter(owner == user.id) for model, owner, _ in owned)
+        )
+        locked_ids = {row.id for row in db.query(Organization.id).filter(
+            Organization.id.in_(related)).order_by(Organization.id).with_for_update()}
+        if not db.query(User.id).filter(User.id == user.id).with_for_update().first():
+            raise HTTPException(409, detail='account_already_deleted')
 
     def rows(query):
         return (query.populate_existing().with_for_update() if commit_intent else query).all()
@@ -26,9 +38,7 @@ def account_impact(db: Session, user: User, *, commit_intent=False, confirmation
     assets = defaultdict(list)
     public = []
     private_count = 0
-    for model, owner, label in [(Document, Document.user_id, '文档'), (SharedAgent, SharedAgent.owner_id, '智能体'),
-                                (SharedCapability, SharedCapability.owner_id, '工具与技能'),
-                                (OrganizationWorkflow, OrganizationWorkflow.owner_id, '工作流')]:
+    for model, owner, label in owned:
         for item in rows(db.query(model).filter(owner == user.id).order_by(model.id)):
             if isinstance(item, Document):
                 if item.is_deleted or item.visibility == 'private':
@@ -44,8 +54,13 @@ def account_impact(db: Session, user: User, *, commit_intent=False, confirmation
                 assets[item.organization_id].append((label, item))
 
     ids = admin_ids | set(assets)
-    organizations = {org.id: org.name for org in rows(db.query(Organization).filter(
-        Organization.id.in_(ids)).order_by(Organization.id))}
+    # A new assignment between discovery and the user lock needs a fresh
+    # preview. Do not acquire more organization locks out of order.
+    if commit_intent and not (ids - {None}).issubset(locked_ids):
+        raise HTTPException(409, detail={'error': {'code': 'HANDOVER_REQUIRED',
+                                             'message': '组织归属已改变，请重新打开注销预检并确认。'}})
+    organizations = {org.id: org.name for org in db.query(Organization).populate_existing().filter(
+        Organization.id.in_(ids))}
     successors = {}
     admins = db.query(OrganizationMembership.organization_id, User.id, User.username).join(
         User, OrganizationMembership.user_id == User.id).filter(

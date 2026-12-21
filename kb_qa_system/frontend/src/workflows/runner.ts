@@ -33,6 +33,7 @@ export function evaluateWorkflowCondition(condition: WorkflowCondition, input: W
 }
 
 function toolName(node: WorkflowNode): ToolRun['tool'] {
+  if (node.kind === 'export_file' || node.kind === 'build_presentation') return 'workflow.' + node.kind as ToolRun['tool'];
   if (node.kind === 'trigger') return 'workflow.trigger';
   if (node.kind === 'function') return 'workflow.function';
   if (isBranchNode(node)) return 'workflow.condition';
@@ -44,6 +45,7 @@ function loopIterationKey(nodeId: string, iteration: number) { return `workflow-
 
 export interface WorkflowResumeOptions {
   completedResults?: Map<string, string>;
+  completedArtifacts?: Map<string, WorkArtifact>;
 }
 
 export function prepareWorkflow(definition: WorkflowDefinition, input: WorkflowInput, csvFromFutureEvent = false) {
@@ -63,8 +65,9 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
   model: (input: DocumentTaskInput, node: WorkflowDefinition['nodes'][number]) => Promise<{ content: string; model: string; finishReason: FinishReason }>,
   checkpoint: (event: ToolCheckpoint) => Promise<void>, options: WorkflowResumeOptions = {}): Promise<string> {
   const prepared = prepareWorkflow(definition, input), graph = prepared.definition, values = prepared.input;
-  for (const node of graph.nodes) for (const resource of [...(node.agent?.capabilities ?? []), ...(node.capability ? [node.capability] : [])]) await verifyCapability(resource, signal);
+  for (const node of graph.nodes.filter(n => !options.completedResults?.has(n.id))) for (const resource of [...(node.agent?.capabilities ?? []), ...(node.capability ? [node.capability] : [])]) await verifyCapability(resource, signal);
   const results = new Map<string, string>(), skipped = new Set<string>();
+  const ports: import('./filePort').FilePorts = { graph, taskId, results, artifacts: new Map(options.completedArtifacts), decks: new Map() };
   for (const [id, result] of options.completedResults ?? []) {
     results.set(id, result);
     if (result === WORKFLOW_SKIPPED_RESULT) skipped.add(id);
@@ -78,7 +81,8 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
       && (edge.when === undefined || branchValue(results.get(edge.from)) === edge.when));
     // Topological ordering has already resolved every predecessor, including skipped paths.
     const selectedTrigger = values.triggerNodeId ?? graph.nodes.find(n => n.kind === 'trigger' && n.trigger?.kind === 'manual')?.id ?? graph.nodes.find(n => n.kind === 'trigger')?.id;
-    const active = node.kind === 'trigger' ? node.id === selectedTrigger : incoming.length ? enabled.length > 0 : !selectedTrigger;
+    const gateOpen = incoming.some(edge => edge.when !== undefined) ? enabled.some(edge => edge.when !== undefined) : enabled.length > 0;
+    const active = node.kind === 'trigger' ? node.id === selectedTrigger : incoming.length ? gateOpen : !selectedTrigger;
     if (!active) {
       const now = new Date().toISOString();
       await checkpoint({ step: { id: crypto.randomUUID(), taskId, workflowNodeId: node.id, tool: toolName(node), status: 'succeeded', startedAt: now, finishedAt: now,
@@ -90,9 +94,14 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
     if (isWorkflowModelNode(node) && context.length > 100000) throw new Error('前置步骤结果超过 100000 字符，请拆分工作流；不会静默截断。');
     const step: ToolRun = { id: crypto.randomUUID(), taskId, workflowNodeId: node.id, tool: toolName(node), status: 'running', startedAt: new Date().toISOString() };
     await checkpoint({ step }); guard();
+    let warnings: string[] | undefined;
     let artifact: WorkArtifact | undefined, result: string, modelName: string | undefined, finishReason: FinishReason | undefined;
     try {
-      if (node.kind === 'trigger') { result = JSON.stringify(values);
+      if (node.kind === 'build_presentation' || node.kind === 'export_file') {
+        const { renderFilePort } = await import('./filePort');
+        const delivery = await renderFilePort(ports, node, signal);
+        result = delivery.result; warnings = delivery.warnings;
+      } else if (node.kind === 'trigger') { result = JSON.stringify(values);
       } else if (node.kind === 'condition') {
         result = String(evaluateWorkflowCondition(node.condition!, values, sources.map(source => source.output).join('\n')));
       } else if (node.kind === 'agent' || node.kind === 'agent_condition' || node.kind === 'function') {
@@ -189,10 +198,12 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
     }
     await checkpoint({ step: { ...step, status: 'succeeded', finishedAt: new Date().toISOString(),
       result: artifact?.kind === 'markdown' ? JSON.stringify({ artifact_id: artifact.id, name: artifact.name, ...(finishReason ? { finishReason } : {}) }) : result,
+      ...(warnings?.length ? { warnings } : {}),
       ...(modelName ? { model: modelName, finishReason } : {}),
       ...(artifact ? { outputArtifactId: artifact.id, outputName: artifact.name, outputSha256: artifact.sha256 } : {}) }, artifact }); guard();
     // Keep the partial artifact, but do not pass incomplete output into later nodes.
     if (finishReason && finishReason !== 'stop') throw new Error('模型未报告正常完成，成果已保留；请核对生成状态后重新运行，后续步骤未执行。');
+    if (artifact) ports.artifacts.set(node.id, artifact);
     results.set(node.id, result);
   }
   return skipped.size ? `已按依赖顺序完成 ${graph.nodes.length} 个步骤（跳过 ${skipped.size} 个未命中的分支）。` : `已按依赖顺序完成 ${graph.nodes.length} 个步骤。`;
