@@ -26,7 +26,8 @@ import { buildKnowledgeMessages, type KnowledgeTurn } from '@/localKnowledge/ans
 import { answerMarkdown, type KnowledgeAnswerArtifact } from '@/localKnowledge/answerArtifact';
 import { buildDocumentMessages, documentModelScope, documentExportContent, normalizeDocumentMarkdown, sha256Text, validateDocumentTask, type DocumentTaskInput } from '@/officeTasks/document';
 import { generationPreview, type GenerationPreview } from '@/services/generationPreview';
-import type { FinishReason } from '@/services/modelStream';
+import { finishReason as parseFinishReason, type FinishReason } from '@/services/modelStream';
+import { inputImages, sameWorkflowInput } from '@/workflows/inputFiles';
 import { isWorkflowModelNode, validateWorkflow, workflowOrder, type WorkflowDefinition, type WorkflowInput } from '@/workflows/definition';
 import { consumeEvent, isDue, nextIntervalAt, scheduleEvent, validateWorkflowSchedule, type WorkflowSchedule, type WorkflowEvent } from '@/workflows/schedule';
 import type { ChartInput } from '@/officeTasks/chart';
@@ -1603,8 +1604,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const epoch = generation;
     if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
     // Snapshot caller input before imports/awaits; definitions cannot mutate a live run.
-    const frozenInput = JSON.parse(JSON.stringify(input)) as WorkflowInput;
-    const { prepareWorkflow, runWorkflow } = await import('@/workflows/runner');
+    const frozenInput = structuredClone(input);
+    const authorizedProfiles = get().profiles, authorizedAccount = get().accountModel, session = useAuthStore.getState().user?.id;
+    const { prepareWorkflow, runWorkflow, WORKFLOW_SKIPPED_RESULT } = await import('@/workflows/runner');
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
     const source = resume ? get().taskRuns.find(task => task.id === resume.sourceTaskId) : undefined;
     if (resume && (!source || !source.workflow || !['failed', 'interrupted', 'cancelled'].includes(source.status))) {
@@ -1614,7 +1616,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!definition || definition.revision !== revision) throw new Error('工作流未保存或修订已变化，请保存/重新载入后运行。');
     const frozen = prepareWorkflow(definition, frozenInput);
     if (resume && source?.workflow && (source.workflow.definition.id !== frozen.definition.id || source.workflow.definition.revision !== frozen.definition.revision
-      || JSON.stringify(source.workflow.input) !== JSON.stringify(frozen.input))) {
+      || !sameWorkflowInput(source.workflow.input, frozen.input))) {
       throw new Error('续跑必须使用原工作流修订和原始输入快照。');
     }
     const completedResults = new Map<string, string>();
@@ -1702,15 +1704,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
     }
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
+    if (get().storageError) throw new Error('请先重试本机保存。');
+    if (vaultImageBytes(get(), inputImages(frozen.input)) > MAX_VAULT_IMAGE_BYTES) throw new Error('输入图片会使本机加密库中的图片总量超过 128 MiB。');
     const pendingNodes = frozen.definition.nodes.filter(n => !completedResults.has(n.id));
     const modelNodes = pendingNodes.filter(isWorkflowModelNode);
     const usesModel = modelNodes.length > 0;
     const routes = new Map(modelNodes.map(node => {
       const routeId = node.profileId || profileId;
+      const usesPictures = frozen.definition.edges.some(e => e.to === node.id && completedResults.get(e.from) !== WORKFLOW_SKIPPED_RESULT
+        && frozen.input.files?.some(file => file.kind === 'input_image' && file.nodeId === e.from));
+      if (usesPictures && routeId === ACCOUNT_MODEL_ID && !get().accountModel?.visionModel) throw new Error(node.title + '：账号未配置视觉模型，请选择支持图片的连接。');
       return [node.id, { id: routeId, profile: get().profiles.find(item => item.id === routeId), secret: secrets.find(item => item.id === routeId), account: routeId === ACCOUNT_MODEL_ID }];
     }));
     const cloud = pendingNodes.some(n => n.agent?.capabilities?.some(r => r.kind === 'mcp')) || [...routes.values()].some(route => route.account || ['relay', 'direct'].includes(route.profile?.mode || ''));
     if (usesModel) {
+      if (get().profiles !== authorizedProfiles || get().accountModel !== authorizedAccount || session !== useAuthStore.getState().user?.id) throw new Error('模型或账号已切换，请核对后重新运行。');
       for (const route of routes.values()) {
         if (route.account) {
           if (!get().accountModel || !useAuthStore.getState().isAuthenticated || get().accountModel?.userId !== useAuthStore.getState().user?.id) throw new Error('当前账号模型不可用，请先检查权限。');
@@ -1746,9 +1754,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           set(state => { const generationPreviews = { ...state.generationPreviews }; if (value) generationPreviews[id] = value; else delete generationPreviews[id]; return { generationPreviews }; });
         });
         try {
-          const messages = buildDocumentMessages(document), finish = (reason: FinishReason) => { finishReason = reason; };
+          const copies = document.referenceImages?.length ? await (await import('@/services/workbenchImages')).visionCopies(document.referenceImages) : undefined;
+          guard(); round.signal.throwIfAborted();
+          const messages = buildDocumentMessages(document, copies), finish = (reason: FinishReason) => { finishReason = reason; };
           const request = async (nextMessages: typeof messages) => {
             finishReason = 'unknown';
+            if (route.account && copies?.length) {
+              const response = await completeAccountVision(nextMessages, round.signal);
+              finishReason = parseFinishReason(response.finish_reason);
+              return { content: response.content, model: response.model, finishReason };
+            }
             const reply = route.account ? await completeAccountModel(nextMessages, round.signal, preview.push, finish)
               : { content: await completeModel(route.profile!, route.secret!.apiKey, nextMessages, round.signal, preview.push, finish), model: route.profile!.model };
             return { ...reply, finishReason };
@@ -1795,11 +1810,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (workflowSchedulesInFlight.has(clean.id)) throw new Error('触发器运行中，请先等待或停止工作流。');
     const { prepareWorkflow } = await import('@/workflows/runner');
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
+    if (!get().workflows.some(item => item.id === clean.workflowId && item.revision === clean.workflowRevision)) throw new Error('工作流修订已变化，请重新核对触发器。');
     prepareWorkflow(workflow, clean.input, clean.kind === 'event' && clean.eventInput === 'csv');
     if (clean.profileId && clean.profileId !== ACCOUNT_MODEL_ID && !get().profiles.some(item => item.id === clean.profileId)) throw new Error('触发器默认模型连接不存在。');
     const saved = { ...clean, updatedAt: new Date().toISOString(), status: clean.enabled ? 'enabled' as const : 'paused' as const,
       nextRunAt: clean.enabled ? (clean.kind === 'interval' ? clean.nextRunAt ?? nextIntervalAt(clean) : clean.nextRunAt) : undefined };
-    set(state => ({ workflowSchedules: [...state.workflowSchedules.filter(item => item.id !== saved.id), saved] }));
+    const workflowSchedules = [...get().workflowSchedules.filter(item => item.id !== saved.id), saved];
+    if (vaultImageBytes({ ...get(), workflowSchedules }) > MAX_VAULT_IMAGE_BYTES) throw new Error('触发器素材将使图片总量超过 128 MiB。');
+    set({ workflowSchedules });
     await persist(true); return saved;
   },
   removeWorkflowSchedule: async id => {

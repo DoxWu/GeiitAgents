@@ -276,7 +276,7 @@ export async function getAccountModel(signal: AbortSignal): Promise<{ model: str
 }
 
 export function completeAccountVision(messages: { role: string; content: ModelMessageContent }[], signal: AbortSignal) {
-  return apiClient.post<{ content: string; model: string }>('/private-models/account/vision', { messages }, { signal, cache: 'no-store', redirect: 'error' });
+  return apiClient.post<{ content: string; model: string; finish_reason?: string }>('/private-models/account/vision', { messages }, { signal, cache: 'no-store', redirect: 'error' });
 }
 
 export async function completeAccountModel(

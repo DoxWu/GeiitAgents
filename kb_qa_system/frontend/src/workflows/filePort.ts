@@ -2,12 +2,15 @@ import type { TaskRun, ToolRun, WorkArtifact } from '@/types/workbench';
 import type { PptxDesignDeck } from '@/officeTasks/pptxDesign';
 import { sha256Text } from '@/officeTasks/document';
 import { fileInputs, validateWorkflow, type WorkflowDefinition, type WorkflowFileFormat, type WorkflowNode } from './definition';
+import { checkedInputImage } from './inputFiles';
 import { sourceCsv } from './tablePort';
-import { WORKFLOW_SKIPPED_RESULT } from './runner';
+import { WORKFLOW_SKIPPED_RESULT } from './executionPlan';
+import { decodeBase64 } from '@/services/binaryBase64';
 
 export interface FilePorts {
   taskId: string;
   graph: WorkflowDefinition;
+  input?: import('./definition').WorkflowInput;
   results: Map<string, string>;
   artifacts: Map<string, WorkArtifact>;
   decks: Map<string, PptxDesignDeck>;
@@ -25,6 +28,10 @@ async function checkedArtifact(ports: FilePorts, source: WorkflowNode) {
     || item.finishReason && item.finishReason !== 'stop' || await sha256Text(item.content) !== item.sha256) {
     throw new Error(source.title + '：原始成果缺失、不完整或摘要不匹配，请先核验此步骤。');
   }
+  if (source.kind === 'input_document') {
+    const file = ports.input?.files?.find(f => f.nodeId === source.id);
+    if (file?.kind !== 'input_document' || file.content !== item.content) throw new Error('文档输入与原始成果不一致。');
+  }
   return item;
 }
 
@@ -33,7 +40,14 @@ async function assemble(ports: FilePorts, node: WorkflowNode, signal: AbortSigna
   if (cached) return cached;
   const sources = fileInputs(ports.graph, node.id).filter(n => ports.results.get(n.id) !== WORKFLOW_SKIPPED_RESULT);
   if (!sources.length) throw new Error('没有已执行的演示来源。');
-  const items = await Promise.all(sources.map(n => checkedArtifact(ports, n)));
+  const items = [];
+  for (const source of sources) {
+    signal.throwIfAborted();
+    if (source.kind === 'input_image') {
+      const image = await checkedInputImage(ports.input, source.id, ports.results.get(source.id));
+      items.push({ kind: 'image' as const, taskId: ports.taskId, name: source.title, image });
+    } else items.push(await checkedArtifact(ports, source));
+  }
   const { runPresentation } = await import('@/officeTasks/runPresentation');
   const deck = await runPresentation(ports.taskId, node.title, items, signal);
   signal.throwIfAborted();
@@ -47,8 +61,18 @@ async function exportSource(ports: FilePorts, source: WorkflowNode, format: Work
     const { exportDesignedPptx } = await import('@/officeTasks/pptxDesign');
     return { bytes: await exportDesignedPptx(deck), pages: deck.slides.length };
   }
-  if (source.kind === 'inspect_csv') {
-    const csv = sourceCsv(ports.results.get(source.id) ?? '', '', true);
+  if (source.kind === 'input_image') {
+    const original = await checkedInputImage(ports.input, source.id, ports.results.get(source.id));
+    const { image } = await (await import('@/officeTasks/workflowPicture')).workflowPicture(original, signal, true);
+    return { bytes: decodeBase64(image.dataUrl.slice(image.dataUrl.indexOf(',') + 1)) };
+  }
+  if (source.kind === 'input_table' || source.kind === 'inspect_csv') {
+    const raw = ports.results.get(source.id);
+    if (source.kind === 'input_table') {
+      const file = ports.input?.files?.find(f => f.nodeId === source.id);
+      if (file?.kind !== 'input_table' || file.content !== raw) throw new Error('表格输入与原始成果不一致。');
+    }
+    const csv = sourceCsv(raw ?? '', '', true);
     return { bytes: await (await import('@/officeTasks/xlsx')).exportCsvXlsx(csv, title) };
   }
   const { content, name } = await checkedArtifact(ports, source);
@@ -57,7 +81,7 @@ async function exportSource(ports: FilePorts, source: WorkflowNode, format: Work
     case 'png': {
       const { chartSvgToPng } = await import('@/officeTasks/chartImage');
       const image = await chartSvgToPng(content, name, signal);
-      return { bytes: Uint8Array.from(atob(image.dataUrl.split(',')[1]), c => c.charCodeAt(0)) };
+      return { bytes: decodeBase64(image.dataUrl.slice(image.dataUrl.indexOf(',') + 1)) };
     }
     case 'svg': return { bytes: new TextEncoder().encode(content) };
     case 'xlsx': return { bytes: await (await import('@/officeTasks/xlsx')).exportMarkdownTableXlsx(content, title) };
@@ -100,7 +124,7 @@ export async function renderFilePort(ports: FilePorts, node: WorkflowNode, signa
  * the model, MCP, trigger or function runner from a download action. */
 export async function reopenFilePort(task: TaskRun, stepId: string, steps: ToolRun[], artifacts: WorkArtifact[], signal: AbortSignal) {
   const graph = validateWorkflow(task.workflow?.definition);
-  const ports: FilePorts = { graph, taskId: task.id, results: new Map(), artifacts: new Map(), decks: new Map() };
+  const ports: FilePorts = { graph, input: task.workflow?.input, taskId: task.id, results: new Map(), artifacts: new Map(), decks: new Map() };
   const own = steps.filter(s => s.taskId === task.id && task.toolRunIds.includes(s.id) && s.workflowNodeId && !s.callId
     && s.status === 'succeeded' && (!s.finishReason || s.finishReason === 'stop'));
   const selected = own.find(s => s.id === stepId);

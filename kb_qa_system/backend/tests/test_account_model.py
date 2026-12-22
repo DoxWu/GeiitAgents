@@ -36,3 +36,21 @@ def test_unavailable_provider_has_generic_error():
                 await complete_account(AccountCompletion(messages=[{"role":"user","content":"hi"}]))
             assert "secret-fixture" not in str(error.value)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('reason, expected', [('stop', 'stop'), ('length', 'length'), (None, 'unknown')])
+def test_vision_workflow_propagates_provider_finish_reason(reason, expected):
+    from app.services.account_model import complete_account_vision
+
+    result = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='fixture'), finish_reason=reason)])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: result)))
+    vision = SimpleNamespace(config=SimpleNamespace(model='synthetic-vision', timeout=30), client=client)
+    manager = SimpleNamespace(get_vision_client=lambda: vision)
+    request = AccountCompletion(messages=[{'role': 'user', 'content': [
+        {'type': 'text', 'text': 'describe'},
+        {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgo='}},
+    ]}])
+    with patch('app.core.model_provider.get_model_manager', return_value=manager):
+        assert asyncio.run(complete_account_vision(request)) == {
+            'content': 'fixture', 'model': 'synthetic-vision', 'finish_reason': expected,
+        }

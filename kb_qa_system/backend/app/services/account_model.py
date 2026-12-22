@@ -94,7 +94,9 @@ async def complete_account_vision(request: AccountCompletion):
         content = result.choices[0].message.content
         if not content or len(content.encode('utf-8')) > 2 * 1024 * 1024:
             raise ValueError('Invalid response')
-        return {'content': content, 'model': vision.config.model}
+        reason = getattr(result.choices[0], 'finish_reason', None)
+        return {'content': content, 'model': vision.config.model,
+                'finish_reason': reason if reason in ('stop', 'length', 'content_filter', 'tool_calls') else 'unknown'}
 
     try:
         async with asyncio.timeout(95):

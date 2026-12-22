@@ -95,6 +95,10 @@ try {
     expect(saved.editorProjects.some(row => row.kind === 'chart' && JSON.parse(row.content).csv.includes('"sample-one","37"'))).toBe(true);
     checks.push('stdio discovery, approval, typed call and saved chart draft');
   }
+  if (process.argv.includes('--input-files')) {
+    await (await import('./workflow-inputs-qa.mjs')).trialInputs(page, password);
+    checks.push('private workflow inputs, encrypted reload and PPTX / XLSX / PNG downloads');
+  }
   if (process.argv.includes('--office-resume')) {
     await (await import('./office-resume-qa.mjs')).trialOfficeResume(page, password);
     checks.push('resume interrupted office work, private revision and duplicate prevention');

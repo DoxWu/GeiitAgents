@@ -1,3 +1,5 @@
+import { entryPoint, stepEnabled, WORKFLOW_SKIPPED_RESULT } from './executionPlan';
+import { checkFileBindings, checkedInputImage, imageReceipt, isFileNode } from './inputFiles';
 import { sourceCsv } from './tablePort';
 import { executeOfficeTool, type ToolCheckpoint } from '@/officeTasks/toolRunner';
 import { documentExportContent, normalizeDocumentMarkdown, sha256Text, type DocumentTaskInput } from '@/officeTasks/document';
@@ -9,7 +11,7 @@ import { executeWorkflowFunction } from './functions';
 import { verifyCapability } from '@/api/capabilities';
 import { isBranchNode, nodeContract, isWorkflowModelNode, validateWorkflow, validateWorkflowInput, workflowOrder, type WorkflowCondition, type WorkflowDefinition, type WorkflowInput, type WorkflowNode } from './definition';
 
-export const WORKFLOW_SKIPPED_RESULT = '__geiit_workflow_skipped__';
+export { WORKFLOW_SKIPPED_RESULT };
 function branchValue(result: string | undefined) {
   if (result === 'true' || result === 'false') return result;
   try { return String(JSON.parse(result ?? '').decision); } catch { return undefined; }
@@ -33,7 +35,7 @@ export function evaluateWorkflowCondition(condition: WorkflowCondition, input: W
 }
 
 function toolName(node: WorkflowNode): ToolRun['tool'] {
-  if (node.kind === 'export_file' || node.kind === 'build_presentation') return 'workflow.' + node.kind as ToolRun['tool'];
+  if (isFileNode(node) || node.kind === 'export_file' || node.kind === 'build_presentation') return 'workflow.' + node.kind as ToolRun['tool'];
   if (node.kind === 'trigger') return 'workflow.trigger';
   if (node.kind === 'function') return 'workflow.function';
   if (isBranchNode(node)) return 'workflow.condition';
@@ -50,14 +52,21 @@ export interface WorkflowResumeOptions {
 
 export function prepareWorkflow(definition: WorkflowDefinition, input: WorkflowInput, csvFromFutureEvent = false) {
   const graph = validateWorkflow(definition), values = validateWorkflowInput(input);
+  checkFileBindings(graph, values);
   if (values.triggerNodeId && !graph.nodes.some(n => n.id === values.triggerNodeId && n.kind === 'trigger')) throw new Error('触发入口不存在。');
   if (graph.nodes.some(n => n.kind === 'function' && !n.fn?.reviewed)) throw new Error('请先检查并确认所有函数代码。');
   if (graph.nodes.some(n => n.agent?.capabilities?.some(resource => resource.fn && !resource.fn.reviewed))) throw new Error('智能体绑定了尚未检查确认的工具函数，请在资源仓库检查并重新绑定。');
   // Reject static CSV/chart errors before a model is charged or a task is created.
   for (const node of graph.nodes) {
-    if (node.tablePort || csvFromFutureEvent) continue;
-    if (node.kind === 'inspect_csv') parseChartCsv(values.csv);
-    if (node.kind === 'render_chart') checkChart({ ...node, csv: values.csv, valueColumn: node.valueColumns[0] });
+    const source = values.files?.find(file => file.nodeId === node.tablePort?.nodeId);
+    if (node.kind === 'input_table') {
+      const file = values.files?.find(file => file.nodeId === node.id);
+      if (file?.kind === 'input_table') parseChartCsv(file.content);
+    }
+    if (node.tablePort ? source?.kind !== 'input_table' : csvFromFutureEvent) continue;
+    const csv = source?.kind === 'input_table' ? sourceCsv(source.content, node.tablePort!.path) : values.csv;
+    if (node.kind === 'inspect_csv') parseChartCsv(csv);
+    if (node.kind === 'render_chart') checkChart({ ...node, csv, valueColumn: node.valueColumns[0] });
   }
   return { definition: graph, input: values };
 }
@@ -67,10 +76,16 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
   const prepared = prepareWorkflow(definition, input), graph = prepared.definition, values = prepared.input;
   for (const node of graph.nodes.filter(n => !options.completedResults?.has(n.id))) for (const resource of [...(node.agent?.capabilities ?? []), ...(node.capability ? [node.capability] : [])]) await verifyCapability(resource, signal);
   const results = new Map<string, string>(), skipped = new Set<string>();
-  const ports: import('./filePort').FilePorts = { graph, taskId, results, artifacts: new Map(options.completedArtifacts), decks: new Map() };
+  const ports: import('./filePort').FilePorts = { graph, taskId, input: values, results, artifacts: new Map(options.completedArtifacts), decks: new Map() };
   for (const [id, result] of options.completedResults ?? []) {
     results.set(id, result);
     if (result === WORKFLOW_SKIPPED_RESULT) skipped.add(id);
+  }
+  for (const file of values.files ?? []) {
+    const recorded = results.get(file.nodeId);
+    if (recorded === undefined || recorded === WORKFLOW_SKIPPED_RESULT) continue;
+    if (file.kind === 'input_image') await checkedInputImage(values, file.nodeId, recorded);
+    else if (recorded !== file.content) throw new Error('输入与原始文件检查点不一致，请重新核对。');
   }
   const guard = () => { if (signal.aborted) throw new DOMException('工作流已停止', 'AbortError'); };
   for (const node of workflowOrder(graph)) {
@@ -80,9 +95,7 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
     const enabled = incoming.filter(edge => !skipped.has(edge.from) && results.has(edge.from)
       && (edge.when === undefined || branchValue(results.get(edge.from)) === edge.when));
     // Topological ordering has already resolved every predecessor, including skipped paths.
-    const selectedTrigger = values.triggerNodeId ?? graph.nodes.find(n => n.kind === 'trigger' && n.trigger?.kind === 'manual')?.id ?? graph.nodes.find(n => n.kind === 'trigger')?.id;
-    const gateOpen = incoming.some(edge => edge.when !== undefined) ? enabled.some(edge => edge.when !== undefined) : enabled.length > 0;
-    const active = node.kind === 'trigger' ? node.id === selectedTrigger : incoming.length ? gateOpen : !selectedTrigger;
+    const active = stepEnabled(graph, node, entryPoint(graph, values.triggerNodeId), incoming, enabled);
     if (!active) {
       const now = new Date().toISOString();
       await checkpoint({ step: { id: crypto.randomUUID(), taskId, workflowNodeId: node.id, tool: toolName(node), status: 'succeeded', startedAt: now, finishedAt: now,
@@ -90,18 +103,29 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
       guard(); results.set(node.id, WORKFLOW_SKIPPED_RESULT); skipped.add(node.id); continue;
     }
     const sources = enabled.map(e => ({ step: graph.nodes.find(n => n.id === e.from)!.title, output: results.get(e.from)! }));
-    const context = JSON.stringify({ ...(node.includeInputs ? { reference: values.reference, csv: values.csv } : {}), previousSteps: sources });
-    if (isWorkflowModelNode(node) && context.length > 100000) throw new Error('前置步骤结果超过 100000 字符，请拆分工作流；不会静默截断。');
     const step: ToolRun = { id: crypto.randomUUID(), taskId, workflowNodeId: node.id, tool: toolName(node), status: 'running', startedAt: new Date().toISOString() };
     await checkpoint({ step }); guard();
     let warnings: string[] | undefined;
     let artifact: WorkArtifact | undefined, result: string, modelName: string | undefined, finishReason: FinishReason | undefined;
     try {
-      if (node.kind === 'build_presentation' || node.kind === 'export_file') {
+      if (node.kind === 'input_image' || node.kind === 'input_document' || node.kind === 'input_table') {
+        const file = values.files!.find(file => file.nodeId === node.id)!;
+        if (file.kind === 'input_image') result = await imageReceipt(file.image);
+        else {
+          result = file.content;
+          if (file.kind === 'input_document') {
+            artifact = { id: crypto.randomUUID(), taskId, kind: 'markdown', version: 1, mimeType: 'text/markdown',
+              name: file.name.replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*]/g, '_') + '.md', content: file.content,
+              sha256: await sha256Text(file.content), createdAt: new Date().toISOString() };
+          }
+        }
+      } else if (node.kind === 'build_presentation' || node.kind === 'export_file') {
         const { renderFilePort } = await import('./filePort');
         const delivery = await renderFilePort(ports, node, signal);
         result = delivery.result; warnings = delivery.warnings;
-      } else if (node.kind === 'trigger') { result = JSON.stringify(values);
+      } else if (node.kind === 'trigger') {
+        // Never spread attachment data into every downstream node via a trigger.
+        result = JSON.stringify({ reference: values.reference, csv: values.csv, triggerNodeId: values.triggerNodeId });
       } else if (node.kind === 'condition') {
         result = String(evaluateWorkflowCondition(node.condition!, values, sources.map(source => source.output).join('\n')));
       } else if (node.kind === 'agent' || node.kind === 'agent_condition' || node.kind === 'function') {
@@ -132,6 +156,13 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
         result = JSON.stringify(output);
         modelName = reply.model; finishReason = reply.finishReason;
       } else if (node.kind === 'generate_document' || node.kind === 'loop') {
+        const context = JSON.stringify({ ...(node.includeInputs ? { reference: values.reference, csv: values.csv } : {}), previousSteps: sources });
+        if (context.length > 100000) throw new Error(node.title + '：前置步骤结果超过 100000 字符，请拆分工作流；不会静默截断。');
+        const images = enabled.flatMap(edge => {
+          const file = values.files?.find(f => f.nodeId === edge.from);
+          return file?.kind === 'input_image' ? [file.image] : [];
+        });
+        const vision = images.length ? { referenceImages: images } : {};
         let reply: { content: string; model: string; finishReason: FinishReason };
         if (node.kind === 'loop') {
           let previousIteration = '';
@@ -151,7 +182,7 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
               const sourceContent = JSON.stringify({ priorContext: context, previousIteration: previousIteration || undefined, iteration, maxIterations });
               if (sourceContent.length > 100000) throw new Error('循环步骤上下文超过 100000 字符。');
               const instruction = `${node.text}\n\n这是第 ${iteration}/${maxIterations} 轮。${node.loop!.stopWhen ? `若已满足要求，请在输出中包含停止标记：${node.loop!.stopWhen}` : '完成本轮后返回可直接使用的完整成果。'}`;
-              const next = await model({ title: node.title, instruction, sourceName: '工作流循环上下文.json', sourceContent }, node);
+              const next = await model({ title: node.title, instruction, sourceName: '工作流循环上下文.json', sourceContent, ...vision }, node);
               guard();
               if (next.finishReason !== 'stop') throw new Error('循环模型未报告正常完成，本轮结果不会进入后续步骤。');
               if (next.content.length > 100000) throw new Error('循环模型结果超过 100000 字符。');
@@ -166,7 +197,7 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
           }
           reply = { content: previousIteration, model: modelName ?? 'unknown', finishReason: 'stop' };
         } else {
-          reply = await model({ title: node.title, instruction: node.text, sourceName: '工作流所选输入与前置步骤.json', sourceContent: context }, node);
+          reply = await model({ title: node.title, instruction: node.text, sourceName: '工作流所选输入与前置步骤.json', sourceContent: context, ...vision }, node);
         }
         guard();
         const content = normalizeDocumentMarkdown(reply.content);

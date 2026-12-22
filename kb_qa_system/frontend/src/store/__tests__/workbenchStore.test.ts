@@ -3,7 +3,7 @@ import { TextEncoder, TextDecoder } from "node:util";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { useWorkbenchStore as store, VAULT_STORAGE_KEY, ACCOUNT_MODEL_ID } from "../workbenchStore";
 import { useAuthStore } from "../authStore";
-import { completeModel, completeAccountModel, getAccountModel } from "@/services/workbenchModel";
+import { completeModel, completeAccountModel, completeAccountVision, getAccountModel } from "@/services/workbenchModel";
 import { discoverModels } from '@/services/modelDiscovery';
 import { completeToolModel, probeToolCallModel } from '@/services/officeToolModel';
 import type { ModelProfile } from "@/types/workbench";
@@ -21,7 +21,7 @@ vi.mock('@/services/modelDiscovery', () => ({ discoverModels: vi.fn() }));
 vi.mock('@/services/officeToolModel', () => ({ completeToolModel: vi.fn(), probeToolCallModel: vi.fn() }));
 vi.mock('@/services/visionCapability', () => ({ probeVisionModel: vi.fn() }));
 
-vi.mock("@/services/workbenchModel", async (original) => ({ ...await original<typeof import("@/services/workbenchModel")>(), completeModel: vi.fn(), completeAccountModel: vi.fn(), getAccountModel: vi.fn() }));
+vi.mock("@/services/workbenchModel", async (original) => ({ ...await original<typeof import("@/services/workbenchModel")>(), completeModel: vi.fn(), completeAccountModel: vi.fn(), completeAccountVision: vi.fn(), getAccountModel: vi.fn() }));
 const profile: Omit<ModelProfile, "hasKey"> = { id: "p1", name: "local", mode: "local", baseUrl: "http://127.0.0.1:11434/v1", model: "test", maxTokens: 100 };
 const password = "test-passphrase-1234";
 const chartImage = { name: 'chart.png', mimeType: 'image/png' as const, dataUrl: 'data:image/png;base64,iVBORw0KGgo=', bytes: 8 };
@@ -33,7 +33,7 @@ beforeEach(async () => {
   vi.mocked(discoverModels).mockReset();
   vi.mocked(completeToolModel).mockReset();
   vi.mocked(probeToolCallModel).mockReset();
-  vi.mocked(completeAccountModel).mockReset(); vi.mocked(getAccountModel).mockReset();
+  vi.mocked(completeAccountModel).mockReset(); vi.mocked(completeAccountVision).mockReset(); vi.mocked(getAccountModel).mockReset();
   useAuthStore.setState({ user: null, isAuthenticated: false });
   store.setState({ accountModel: null });
   await store.getState().unlock(password); await store.getState().saveProfile(profile, "fixture-key");
@@ -1034,4 +1034,49 @@ it('requires new cloud consent, verifies file content before sending, and admits
   expect(outcomes.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
   expect(completeToolModel).toHaveBeenCalledTimes(3);
   expect(store.getState().taskRuns).toHaveLength(1);
+});
+
+it('freezes run files, requires visual authorization and resumes a truncated vision step from the encrypted snapshot', async () => {
+  login();
+  const accountModel = { userId: 42, model: 'text', visionModel: 'vision' };
+  store.setState({ accountModel: { userId: 42, model: 'text' } });
+  const photo = newWorkflowNode('input_image', 0), doc = newWorkflowNode('input_document', 1);
+  const visual = newWorkflowNode('generate_document', 2), final = newWorkflowNode('create_document', 3);
+  const graph = await store.getState().saveWorkflow({ ...newWorkflow(), nodes: [photo, doc, visual, final], edges: [
+    { from: photo.id, to: visual.id }, { from: doc.id, to: visual.id }, { from: visual.id, to: final.id },
+  ] });
+  const attachment = { nodeId: photo.id, kind: 'input_image' as const, image: { ...chartImage } };
+  const input = { reference: '', csv: '', files: [attachment, { nodeId: doc.id, kind: 'input_document' as const, name: '提纲.md', content: '原始提纲' }] };
+  const start = (authorized: boolean) => store.getState().startWorkflow(graph.id, graph.revision, input, ACCOUNT_MODEL_ID, authorized);
+  await expect(start(true)).rejects.toThrow('视觉模型');
+  store.setState({ accountModel });
+  await expect(start(false)).rejects.toThrow('授权');
+  expect(completeAccountVision).not.toHaveBeenCalled();
+  vi.mocked(completeAccountVision).mockResolvedValueOnce({ content: '# 不完整', model: 'vision', finish_reason: 'length' });
+  const starting = start(true); attachment.image.name = '替换.png';
+  await expect(starting).rejects.toThrow('正常完成');
+  const first = store.getState().taskRuns[0];
+  expect(first.status).toBe('failed');
+  expect(first.workflow?.input.files?.[0]).toMatchObject({ image: chartImage });
+  expect(store.getState().toolRuns.some(t => t.workflowNodeId === final.id)).toBe(false);
+  expect(JSON.stringify(vi.mocked(completeAccountVision).mock.calls[0][0])).toContain(chartImage.dataUrl);
+  await store.getState().lock(); await store.getState().unlock(password);
+  store.setState({ accountModel });
+  await expect(store.getState().resumeWorkflow(first.id, undefined, false)).rejects.toThrow('授权');
+  vi.mocked(completeAccountVision).mockResolvedValueOnce({ content: '# 完整结果', model: 'vision', finish_reason: 'stop' });
+  const resumed = await store.getState().resumeWorkflow(first.id, undefined, true);
+  expect(completeAccountVision).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(completeAccountVision).mock.calls[1][0]).toEqual(vi.mocked(completeAccountVision).mock.calls[0][0]);
+  expect(completeAccountModel).not.toHaveBeenCalled(); expect(completeModel).not.toHaveBeenCalled();
+  const { taskRuns, toolRuns, artifacts } = store.getState();
+  expect(taskRuns[0]).toMatchObject({ id: resumed, status: 'succeeded' });
+  expect(toolRuns.some(t => t.taskId === resumed && t.workflowNodeId === final.id && t.status === 'succeeded')).toBe(true);
+  const backup = { profiles: [], conversations: [], taskRuns, toolRuns, artifacts };
+  await expect(validateVaultBackup(backup)).resolves.toBeDefined();
+  const changed = structuredClone(backup);
+  for (const task of changed.taskRuns) {
+    const file = task.workflow!.input.files![0];
+    if (file.kind === 'input_image') file.image.name = '替换.png';
+  }
+  await expect(validateVaultBackup(changed)).rejects.toThrow('备份内容无效');
 });

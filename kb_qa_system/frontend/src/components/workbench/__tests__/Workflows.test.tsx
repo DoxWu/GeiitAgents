@@ -256,3 +256,24 @@ it('opens an older run directly from the common run center', async () => {
   expect(await screen.findByLabelText('选择工作流运行')).toHaveValue('run-11');
   expect(store.getState().startWorkflow).not.toHaveBeenCalled();
 });
+
+it('shows the actual image destination and clears files and approvals when leaving or switching flows', async () => {
+  const image = newWorkflowNode('input_image', 0), report = newWorkflowNode('generate_document', 1);
+  const a = { ...newWorkflow(), name: '甲', revision: 1, nodes: [image, report], edges: [{ from: image.id, to: report.id }] };
+  const b = { ...a, name: '乙', id: 'other' };
+  store.setState({ workflows: [a, b], accountModel: { userId: 1, model: 'text-model', visionModel: 'picture-model' } });
+  const user = userEvent.setup(), view = render(<Workflows />);
+  await user.selectOptions(screen.getByLabelText('已保存工作流'), a.id);
+  const run = screen.getByRole('button', { name: '手动运行工作流' }), consent = screen.getByLabelText(/允许本次按已保存工作流/);
+  expect(screen.getByText(/账号云端 · picture-model · 图片副本/)).toBeVisible();
+  await user.click(consent); expect(run).toBeDisabled();
+  const file = new File([Uint8Array.of(137,80,78,71,13,10,26,10)], '原图.png', { type: 'image/png' });
+  await user.upload(screen.getByLabelText('选择文件 · 图片输入'), file);
+  expect(await screen.findByAltText('原图.png')).toBeVisible(); expect(consent).not.toBeChecked();
+  await user.click(consent); expect(run).toBeEnabled();
+  view.rerender(<Workflows active={false} />); view.rerender(<Workflows active />);
+  expect(consent).not.toBeChecked(); expect(screen.getByAltText('原图.png')).toBeVisible();
+  await user.selectOptions(screen.getByLabelText('已保存工作流'), b.id);
+  expect(screen.queryByAltText('原图.png')).not.toBeInTheDocument();
+  expect(screen.getByText('待选择文件：图片输入')).toBeVisible();
+});

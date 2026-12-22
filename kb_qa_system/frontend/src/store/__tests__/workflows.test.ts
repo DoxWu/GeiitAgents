@@ -73,13 +73,21 @@ it('runs a local event trigger once and preserves cloud authorization as pending
   expect(store.getState().workflowSchedules.find(item => item.id === 'cloud-event')).toMatchObject({ status: 'awaiting-authorization', lastError: expect.stringContaining('明确授权') });
 });
 
-it('pauses scheduled workflows when a new workflow revision is saved', async () => {
-  const node = newWorkflowNode('create_document', 0);
-  const saved = await store.getState().saveWorkflow({ ...newWorkflow(), nodes: [node] });
+it('keeps parked file schedules restorable after a revision without allowing stale inputs to run', async () => {
+  const node = newWorkflowNode('create_document', 0), doc = newWorkflowNode('input_document', 1);
+  const saved = await store.getState().saveWorkflow({ ...newWorkflow(), nodes: [node, doc], edges: [{ from: doc.id, to: node.id }] });
+  const input = { reference: '', csv: '', files: [{ nodeId: doc.id, kind: 'input_document' as const, name: '原文.md', content: '原附件' }] };
   await store.getState().saveWorkflowSchedule({ id: 'revision-event', workflowId: saved.id, workflowRevision: saved.revision, kind: 'event', eventName: 'todo.completed', input, profileId: '', enabled: true, status: 'enabled', updatedAt: new Date().toISOString() });
-  const revised = await store.getState().saveWorkflow({ ...saved, name: 'changed' });
+  const revised = await store.getState().saveWorkflow({ ...saved, name: 'changed', nodes: [node], edges: [] });
   expect(revised.revision).toBe(2);
   expect(store.getState().workflowSchedules[0]).toMatchObject({ enabled: false, status: 'paused', workflowRevision: 1 });
+  const backup = await store.getState().exportWorkbenchBackup('5678', false);
+  const restored = await importVaultBackup(backup.file, '5678');
+  const parked = restored.data.workflowSchedules![0];
+  expect(parked.input).toEqual(input);
+  await expect(validateVaultBackup({ ...restored.data, workflowSchedules: [{ ...parked, enabled: true }] })).rejects.toThrow('备份内容无效');
+  await expect(store.getState().toggleWorkflowSchedule(parked.id, true)).rejects.toThrow('修订不存在');
+  await expect(store.getState().saveWorkflowSchedule({ ...parked, workflowRevision: revised.revision })).rejects.toThrow('不属于当前流程');
   await expect(store.getState().triggerWorkflowEvent('todo.completed')).resolves.toBeUndefined();
   expect(store.getState().taskRuns).toHaveLength(0);
 });

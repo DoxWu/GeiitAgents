@@ -12,6 +12,8 @@ import { validatePersonalDraft } from '@/personal/itemDraft';
 import { validateReminderDraft, validateReminderTemplate } from '@/personal/reminderDraft';
 import { textBytes, validateDraft, validateTextName, MAX_VERSION_BYTES } from '@/fileOrganizer/textEdit';
 import { validFileName } from '@/fileOrganizer/plan';
+import { WORKFLOW_SKIPPED_RESULT } from '@/workflows/executionPlan';
+import { checkFileBindings, checkedInputImage, sameWorkflowInput, isFileNode } from '@/workflows/inputFiles';
 import { validateWorkflow, validateWorkflowInput } from '@/workflows/definition';
 import { validateCapability } from '@/agents/capabilities';
 import { isBranchNode } from '@/workflows/definition';
@@ -58,7 +60,7 @@ const task = obj({ id, type: one('document.generate-markdown', 'chart.generate',
   title: str(1000), profileId: str(200), instruction: str(10000), outputFormat: optional(one('markdown', 'html', 'docx', 'pptx', 'xlsx', 'xls')), sourceName: optional(str(255)), sourceContent: optional(str(100000)), referenceImages: optional(arr(originalImage, MAX_IMAGES_PER_TASK)), status, createdAt: date, updatedAt: date, error: optional(str(100000)), toolRunIds: arr(id, 300), artifactIds: arr(id, 50), resumedFromTaskId: optional(id), resumeFromNodeId: optional(id) });
 const finishReason = optional(one('stop', 'length', 'content_filter', 'tool_calls', 'unknown'));
 const officeCall = obj({ id: str(100, 1), type: one('function'), function: obj({ name: one(...OFFICE_TOOL_NAMES), arguments: str(100000) }) });
-const tool = obj({ id, taskId: id, workflowNodeId: optional(id), finishReason, tool: one('agent.capability', 'model.complete', 'workflow.condition', 'workflow.build_presentation', 'workflow.export_file', 'workflow.function', 'workflow.trigger', 'workflow.loop-iteration', 'document.edit', 'document.restore', 'document.export-docx', 'document.export-pptx', 'document.export-xlsx', 'document.export-xls', 'chart.check', 'chart.render', 'model.tools', 'office.inspect_csv', 'office.render_chart', 'office.create_document', 'office.search_wikipedia'),
+const tool = obj({ id, taskId: id, workflowNodeId: optional(id), finishReason, tool: one('agent.capability', 'model.complete', 'workflow.condition', 'workflow.input_image', 'workflow.input_document', 'workflow.input_table', 'workflow.build_presentation', 'workflow.export_file', 'workflow.function', 'workflow.trigger', 'workflow.loop-iteration', 'document.edit', 'document.restore', 'document.export-docx', 'document.export-pptx', 'document.export-xlsx', 'document.export-xls', 'chart.check', 'chart.render', 'model.tools', 'office.inspect_csv', 'office.render_chart', 'office.create_document', 'office.search_wikipedia'),
   officeCalls: optional(arr(officeCall, 4)), officeReusedFrom: optional(id), searchAttempted: optional(bool),
   callId: optional(id), arguments: optional(str(1_000_000)), result: optional(str(1_000_000)), sourceArtifactId: optional(id), previousArtifactId: optional(id), outputArtifactId: optional(id), outputSha256: optional(hash), outputName: optional(str(300)), converterVersion: optional(str(100)), warnings: optional(arr(str(10000), 100)), status, model: optional(str(1000)), startedAt: date, finishedAt: optional(date), error: optional(str(100000)) });
 const artifact = obj({ id, taskId: id, finishReason, kind: one('markdown', 'svg'), version: num(50, 1), parentArtifactId: optional(id), restoredFromArtifactId: optional(id), name: str(300, 1), mimeType: one('text/markdown', 'image/svg+xml'), content: str(1_000_001), sha256: hash, createdAt: date });
@@ -112,8 +114,12 @@ export async function validateVaultBackup(value: unknown): Promise<VaultData> {
     unique(data.workflows ?? []);
     unique(data.workflowSchedules ?? []);
     for (const schedule of data.workflowSchedules ?? []) {
-      const workflow = (data.workflows ?? []).find(item => item.id === schedule.workflowId && item.revision === schedule.workflowRevision);
+      const workflow = (data.workflows ?? []).find(item => item.id === schedule.workflowId);
       if (!workflow || schedule.profileId && schedule.profileId !== '$account' && !data.profiles.some(profile => profile.id === schedule.profileId)) fail();
+      // Editing a workflow deliberately parks schedules on their old revision.
+      // An inert snapshot must survive backup, but can never run on a new graph.
+      if (workflow!.revision === schedule.workflowRevision) checkFileBindings(workflow!, schedule.input);
+      else if (workflow!.revision < schedule.workflowRevision || schedule.enabled || schedule.status !== 'paused' || schedule.nextRunAt !== undefined) fail();
     }
     for (const rows of [data.profiles, data.conversations, data.taskRuns ?? [], data.toolRuns ?? [], data.artifacts ?? [], data.referenceDocuments ?? [], data.personalItems ?? [], data.personalDrafts ?? [], data.reminderTemplates ?? [], data.organizerRuns ?? [], data.fileEditVersions ?? []]) unique(rows);
     for (const p of data.profiles) {
@@ -147,7 +153,8 @@ export async function validateVaultBackup(value: unknown): Promise<VaultData> {
         let ancestor = tasks.get(t.resumedFromTaskId);
         while (ancestor) {
           if (seen.has(ancestor.id) || !ancestor.workflow || !t.workflow
-            || JSON.stringify(ancestor.workflow) !== JSON.stringify(t.workflow)) fail();
+            || JSON.stringify(ancestor.workflow.definition) !== JSON.stringify(t.workflow.definition)
+            || !sameWorkflowInput(ancestor.workflow.input, t.workflow.input)) fail();
           seen.add(ancestor.id);
           ancestor = ancestor.resumedFromTaskId ? tasks.get(ancestor.resumedFromTaskId) : undefined;
         }
@@ -161,6 +168,7 @@ export async function validateVaultBackup(value: unknown): Promise<VaultData> {
       });
       if (recordedPlans) officeCheckpoint(t, tools, artifacts);
       if (t.workflow) {
+        checkFileBindings(t.workflow.definition, t.workflow.input);
         if (t.resumeFromNodeId && !t.workflow.definition.nodes.some(node => node.id === t.resumeFromNodeId)) fail();
         const steps = t.toolRunIds.map(id => tools.get(id)).filter(step => step?.workflowNodeId);
         const nodeSteps = steps.filter(step => !['workflow.loop-iteration', 'agent.capability'].includes(step!.tool));
@@ -174,11 +182,18 @@ export async function validateVaultBackup(value: unknown): Promise<VaultData> {
       if (t.workflowNodeId) {
         const node = tasks.get(t.taskId)?.workflow?.definition.nodes.find(n => n.id === t.workflowNodeId);
         if (!node) fail();
+        if (isFileNode(node!) && t.status === 'succeeded' && t.result !== WORKFLOW_SKIPPED_RESULT) {
+          const input = tasks.get(t.taskId)!.workflow!.input;
+          const file = input.files?.find(item => item.nodeId === t.workflowNodeId);
+          if (!file) fail();
+          else if (file.kind === 'input_image') await checkedInputImage(input, file.nodeId, t.result);
+          else if (file.kind === 'input_table' ? t.result !== file.content : artifacts.get(t.outputArtifactId ?? '')?.content !== file.content) fail();
+        }
         if (t.tool === 'agent.capability') {
           const details = JSON.parse(t.arguments ?? '{}');
           if (!t.callId || !['agent', 'agent_condition'].includes(node!.kind)
             || !node!.agent?.capabilities?.some(resource => resource.id === details.resourceId && resource.kind === details.kind && resource.kind !== 'skill')) fail();
-        } else if (t.tool !== (node!.kind === 'build_presentation' || node!.kind === 'export_file' ? 'workflow.' + node!.kind : node!.kind === 'trigger' ? 'workflow.trigger' : node!.kind === 'function' ? 'workflow.function' : isBranchNode(node!) ? 'workflow.condition' : node!.kind === 'loop' && t.callId ? 'workflow.loop-iteration' : ['generate_document', 'loop', 'agent'].includes(node!.kind) ? 'model.complete' : `office.${node!.kind}`)) fail();
+        } else if (t.tool !== (isFileNode(node!) || node!.kind === 'build_presentation' || node!.kind === 'export_file' ? 'workflow.' + node!.kind : node!.kind === 'trigger' ? 'workflow.trigger' : node!.kind === 'function' ? 'workflow.function' : isBranchNode(node!) ? 'workflow.condition' : node!.kind === 'loop' && t.callId ? 'workflow.loop-iteration' : ['generate_document', 'loop', 'agent'].includes(node!.kind) ? 'model.complete' : `office.${node!.kind}`)) fail();
       } else if (tasks.get(t.taskId)?.workflow && !['document.export-docx', 'document.export-pptx', 'document.export-xlsx', 'document.export-xls'].includes(t.tool)) fail();
       if (!tasks.get(t.taskId)?.toolRunIds.includes(t.id)) fail();
       for (const reference of [t.sourceArtifactId, t.previousArtifactId, t.outputArtifactId]) {

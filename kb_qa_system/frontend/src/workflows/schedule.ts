@@ -71,7 +71,7 @@ export function validateWorkflowSchedule(value: unknown): WorkflowSchedule {
   if (record.lastRunAt !== undefined) date(record.lastRunAt);
   if (record.lastError !== undefined) text(record.lastError, 1000);
   date(record.updatedAt);
-  return JSON.parse(JSON.stringify(value)) as WorkflowSchedule;
+  return structuredClone(value) as WorkflowSchedule;
 }
 
 export function nextIntervalAt(schedule: Pick<WorkflowSchedule, 'intervalMinutes'>, from = new Date()): string {

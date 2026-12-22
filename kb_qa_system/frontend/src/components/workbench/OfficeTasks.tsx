@@ -17,7 +17,7 @@ function LongTasks({ active }: { active: boolean }) {
     <button className="work-command" role="tab" aria-selected={view === 'workflow'} onClick={() => setView('workflow')}>流程编排</button>
     <button className="work-command" role="tab" aria-selected={view === 'tools'} onClick={() => { setView('tools'); setVisited(true); }}>自主多步骤与历史</button>
     <button className="work-command" role="tab" aria-selected={view === 'runs'} onClick={() => setView('runs')}>运行中心</button>
-  </div>{view === 'runs' && <LongTaskRuns active={active} open={run => { setFocus({ id:run.id }); if (run.type === 'office.tools') { setVisited(true); setView('tools'); } else setView('workflow'); }} />}<div className={`${view === 'workflow' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><Workflows focus={focus} /></div>{visited && <div className={`${view === 'tools' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><OfficeToolTasks focus={focus} active={active && view === 'tools'} /></div>}</div>;
+  </div>{view === 'runs' && <LongTaskRuns active={active} open={run => { setFocus({ id:run.id }); if (run.type === 'office.tools') { setVisited(true); setView('tools'); } else setView('workflow'); }} />}<div className={`${view === 'workflow' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><Workflows focus={focus} active={active && view === 'workflow'} /></div>{visited && <div className={`${view === 'tools' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><OfficeToolTasks focus={focus} active={active && view === 'tools'} /></div>}</div>;
 }
 
 export function OfficeTasks() {

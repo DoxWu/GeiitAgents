@@ -1,6 +1,6 @@
 import type { VaultData, WorkImage, GeneratedWorkImage } from '@/types/workbench';
 
-type WithImages = Pick<VaultData, 'conversations' | 'imageDraft' | 'imageTasks' | 'pptxDraft' | 'taskRuns' | 'editorProjects'>;
+type WithImages = Pick<VaultData, 'conversations' | 'imageDraft' | 'imageTasks' | 'pptxDraft' | 'taskRuns' | 'workflowSchedules' | 'editorProjects'>;
 /** Count original bytes once across the editor, task snapshots and generated versions. */
 export function vaultImageBytes(data: WithImages, extra: WorkImage[] = []): number {
   const seen = new Set<string>();
@@ -11,7 +11,11 @@ export function vaultImageBytes(data: WithImages, extra: WorkImage[] = []): numb
   };
   for (const project of data.editorProjects ?? []) project.images.forEach(add);
   for (const conversation of data.conversations) for (const msg of conversation.messages) msg.images?.forEach(add);
-  for (const task of data.taskRuns ?? []) task.referenceImages?.forEach(add);
+  const inputs = (input?: import('@/workflows/definition').WorkflowInput) => {
+    for (const file of input?.files ?? []) if (file.kind === 'input_image') add(file.image);
+  };
+  for (const task of data.taskRuns ?? []) { task.referenceImages?.forEach(add); inputs(task.workflow?.input); }
+  for (const schedule of data.workflowSchedules ?? []) inputs(schedule.input);
   for (const slide of data.pptxDraft?.slides ?? []) { add(slide.image); slide.extraImages?.forEach(add); }
   for (const task of data.imageTasks ?? []) {
     task.versions?.forEach(v => add(v.image));
