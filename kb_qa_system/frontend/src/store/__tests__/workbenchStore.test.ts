@@ -1080,3 +1080,22 @@ it('freezes run files, requires visual authorization and resumes a truncated vis
   }
   await expect(validateVaultBackup(changed)).rejects.toThrow('备份内容无效');
 });
+
+it('gates template proposals, rejects truncated values and discards results from changed connections', async () => {
+  const signal = new AbortController().signal, fields = [{ name: '项目', type: 'text' as const }];
+  const model = { ...profile, mode: 'relay' as const, baseUrl: 'https://models.example/v1', id: 'template' };
+  await store.getState().saveProfile(model, 'synthetic-template');
+  const ask = (consent: boolean) => store.getState().suggestTemplateFields(model.id, fields, '生成项目名称', consent, signal);
+  await expect(ask(false)).rejects.toThrow('确认'); expect(completeModel).not.toHaveBeenCalled();
+  vi.mocked(completeModel).mockImplementationOnce(async (_p, _k, _m, _s, _onChunk, finish) => {
+    finish?.('length'); return '{"项目":"预览"}';
+  });
+  await expect(ask(true)).rejects.toThrow('未正常结束');
+  vi.mocked(completeModel).mockResolvedValueOnce('{"项目":"初稿"}');
+  expect((await ask(true)).get('项目')).toEqual('初稿');
+  let done!: (text: string) => void;
+  vi.mocked(completeModel).mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+  const pending = ask(true);
+  await store.getState().saveProfile({ ...model, model: 'another-model' }, 'synthetic-template');
+  done('{"项目":"旧建议"}'); await expect(pending).rejects.toThrow('连接已切换');
+});

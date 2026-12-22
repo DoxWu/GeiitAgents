@@ -184,7 +184,7 @@ export default function WorkbenchPage() {
         <Link className="work-nav" to="/local-knowledge"><BookOpen size={17} />本地知识库</Link>
         <Link className="work-nav" to="/documents"><BookOpen size={17} />云端知识库</Link>
         {!authenticated && <Link className="work-nav" to="/login">登录账号</Link>}
-        {state.unlocked && <label className="grid gap-1 px-2 text-xs text-ink-secondary">图片占用 {usedMiB.toFixed(1)} / 128 MiB<meter className="h-2 w-full" max={128} low={95} high={115} optimum={1} value={usedMiB} /></label>}
+        {state.unlocked && <label className="grid gap-1 px-2 text-xs text-ink-secondary">图片和模板 {usedMiB.toFixed(1)} / 128 MiB<meter className="h-2 w-full" max={128} low={95} high={115} optimum={1} value={usedMiB} /></label>}
         <div className="mt-2 flex items-center justify-between border-t border-line pt-2"><ThemeToggle /><button disabled={!state.unlocked} className="work-icon" title="锁定本机密钥库" aria-label="锁定本机密钥库" onClick={() => void state.lock()}><LockKeyhole size={17} /></button></div>
       </nav>
     </aside>
@@ -194,10 +194,10 @@ export default function WorkbenchPage() {
         <div className="flex min-w-0 flex-1 items-center gap-1" role="tablist" aria-label="工作台视图">
           {([["chat", "对话", MessageSquare], ["tasks", "任务", ClipboardList], ["preview", "文档", FileText], ["models", "模型", Settings2]] as const).map(([id, label, Icon]) => <button role="tab" aria-selected={tab === id} key={id} onClick={() => setTab(id)} className={`flex items-center gap-2 rounded px-3 py-2 text-sm ${tab === id ? "bg-muted text-ink" : "text-ink-secondary"}`}><Icon size={16} /><span>{label}</span></button>)}
         </div>
-        <span className="hidden text-xs text-ink-tertiary sm:inline">{state.unlocked ? "本机密钥库已解锁" : "本机密钥库已锁定"}</span>
+        <span className="hidden text-xs text-ink-tertiary sm:inline">{state.unlocked ? "本机密钥库已解锁" : state.locking ? "正在锁定" : "本机密钥库已锁定"}</span>
       </header>
       {state.storageError && <p role="alert" className="border-b border-line p-3 text-sm text-danger">{state.storageError}</p>}
-      {tab === 'backup' ? <Suspense fallback={<p className="p-6">正在加载备份与恢复…</p>}><WorkbenchBackup onUnlock={() => setTab('chat')} /></Suspense> : tab === "preview" ? <LocalMarkdown document={document} onChange={(doc) => { setDocument(doc); setAttach(false); }} /> : !state.unlocked ? hasVault === null ?
+      {state.locking ? <p role="status" className="m-auto p-6 text-sm text-ink-secondary">正在保存并锁定本机密钥库，请稍候…</p> : tab === 'backup' ? <Suspense fallback={<p className="p-6">正在加载备份与恢复…</p>}><WorkbenchBackup onUnlock={() => setTab('chat')} /></Suspense> : tab === "preview" ? <LocalMarkdown document={document} onChange={(doc) => { setDocument(doc); setAttach(false); }} /> : !state.unlocked ? hasVault === null ?
         <div className="flex min-h-0 flex-1 items-center justify-center p-6"><p className="text-sm text-ink-secondary">正在检查本机密钥库…</p></div> :
         <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-6"><form onSubmit={unlock} className="grid w-full max-w-sm gap-5">
           <LockKeyhole className="text-brand" size={28} /><h1 className="text-xl font-semibold">{hasVault ? "解锁工作台" : "创建本机密钥库"}</h1>

@@ -2,6 +2,7 @@ import { transformChart, defaultTransform, type Transform } from '@/officeTasks/
 import { useProject } from './ProjectPicker';
 import { Hint } from './Hint';
 import { TaskNavigation } from './TaskNavigation';
+import { useWorkbenchFence } from '@/hooks/useWorkbenchFence';
 import { useTaskNavigation } from '@/hooks/useTaskNavigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Download, Eye, FileUp, Play, RotateCcw, Trash2 } from 'lucide-react';
@@ -10,6 +11,8 @@ import { chartSvgToPng } from '@/officeTasks/chartImage';
 import { exportChartXlsx, parseFirstXlsxSheet, XLSX_MIME } from '@/officeTasks/xlsx';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import type { TaskStatus } from '@/types/workbench';
+import { ChartProofPanel } from './ChartProof';
+import { beginProof, restoreProof, type ChartProof } from '@/officeTasks/chartProof';
 import { ChartImageImport } from './ChartImageImport';
 
 const sample: ChartInput = { title: '季度销售额', csv: '月份,销售额\n一月,120\n二月,180\n三月,150', categoryColumn: 0, valueColumn: 1, chartType: 'bar', unit: '元' };
@@ -31,6 +34,9 @@ export function ChartTasks() {
   const [input, setInput] = useState<ChartInput>({ ...sample });
   const [checked, setChecked] = useState<ReturnType<typeof checkChart> | null>(null);
   const [selected, setSelected] = useState('');
+  const [proof, setProof] = useState<ChartProof>();
+  const [imageSession, setImageSession] = useState(0);
+  const pendingProof = !!proof && !proof.accepted;
   const [imageParsing, setImageParsing] = useState(false);
   const [workbook, setWorkbook] = useState<{ data: ArrayBuffer; names: string[] }>();
   const [sheet, setSheet] = useState(''), [range, setRange] = useState(''), [cached, setCached] = useState(false);
@@ -51,13 +57,14 @@ export function ChartTasks() {
   const selectedValueColumns = input.valueColumns ?? [input.valueColumn];
   const savedData = useMemo(() => { try { return task?.chartInput ? checkChart(task.chartInput) : null; } catch { return null; } }, [task?.chartInput]);
   function change(patch: Partial<ChartInput>, preserveSource = false) {
-    if (!preserveSource && patch.csv !== undefined) { setOriginal(undefined); setRule(defaultTransform); }
+    if (!preserveSource && patch.csv !== undefined) { setOriginal(undefined); setRule(defaultTransform); setProof(undefined); }
     fileGeneration.current++; setInput(current => ({ ...current, ...patch })); setImportedSheet(''); setChecked(null); setError(''); setNotice(''); requestId.current = crypto.randomUUID();
   }
-  const project = useProject('chart', input.title, { ...input, original, rule }, undefined, ({ original, rule, ...draft }) => {
+  const project = useProject('chart', input.title, { ...input, original, rule, proof }, undefined, ({ original, rule, proof, ...draft }) => {
     if (typeof draft.csv !== 'string' || typeof draft.title !== 'string' || draft.csv.length > 100000) throw new Error();
-    change(draft); setInput(draft); setOriginal(original); setRule(rule ?? defaultTransform); setAllowCloudReview(false);
-  }, () => { change(sample); setInput({ ...sample }); setAllowCloudReview(false); });
+    const restored = proof ? restoreProof(proof) : undefined;
+    setImageSession(n => n + 1); change(draft); setProof(restored); setInput(draft); setOriginal(original); setRule(rule ?? defaultTransform); setAllowCloudReview(false);
+  }, () => { setImageSession(n => n + 1); change(sample); setInput({ ...sample }); setAllowCloudReview(false); });
   async function reviewChart() {
     if (!task || !artifact || !reviewProfile || reviewing) return;
     const controller = new AbortController(); reviewController.current = controller;
@@ -137,7 +144,7 @@ export function ChartTasks() {
       <div ref={taskNavigation.resultRef} tabIndex={-1} className="scroll-mt-28 outline-none sm:scroll-mt-20">
       {task && <section aria-label="图表任务详情" className="mt-6 border-t border-line pt-5">
         <div className="flex flex-wrap items-center gap-2"><h2 className="min-w-0 flex-1 break-words text-lg font-semibold">{task.title}</h2>
-          <button className="work-command" disabled={busy || imageParsing || !task.chartInput} onClick={() => { if (task.chartInput) { change({ ...task.chartInput, valueColumns: task.chartInput.valueColumns?.slice() }); taskNavigation.showInput(); } }}><RotateCcw size={15} />复用图表输入</button>
+          <button className="work-command" disabled={busy || pendingProof || imageParsing || !task.chartInput} onClick={() => { if (task.chartInput) { change({ ...task.chartInput, valueColumns: task.chartInput.valueColumns?.slice() }); taskNavigation.showInput(); } }}><RotateCcw size={15} />复用图表输入</button>
           <button className="work-command" disabled={busy || task.status === 'running'} onClick={() => { if (window.confirm('删除此图表任务、输入和成果？')) void store.removeTask(task.id).catch(e => setError(e instanceof Error ? e.message : '删除失败。')); }}><Trash2 size={15} />删除图表任务</button></div>
         <p className="mt-2 text-sm">{status[task.status]} · {new Date(task.updatedAt).toLocaleString()}</p>{task.error && <p className="text-sm text-danger">{task.error}</p>}
         <details className="mt-3 text-xs"><summary>图表执行记录</summary>{store.toolRuns.filter(tool => tool.taskId === task.id).map(tool => <p className="mt-1" key={tool.id}>{tool.tool} · {status[tool.status]}{tool.converterVersion ? ` · ${tool.converterVersion}` : ''}</p>)}</details>
@@ -164,11 +171,15 @@ export function ChartTasks() {
       </div>
       <div ref={taskNavigation.inputRef} tabIndex={-1} className="scroll-mt-28 outline-none sm:scroll-mt-20">
       {project.picker}
-      <ChartImageImport disabled={busy} contextKey={`${task?.id ?? ''}:${requestId.current}`} onBusyChange={setImageParsing} onDraft={draft => {
-        change(draft.input); setChecked(checkChart(draft.input));
-        setNotice(`已载入图片识别草稿，请对照原图复核数值后保存。${draft.notes.length ? `识别说明：${draft.notes.join('；')}` : ''}`);
+      <ChartImageImport key={imageSession} disabled={busy || pendingProof} contextKey={`${task?.id ?? ''}:${requestId.current}`} onBusyChange={setImageParsing} onDraft={draft => {
+        fileGeneration.current++; setProof(beginProof(draft)); setError(''); setNotice('');
       }} />
-      <fieldset disabled={busy || imageParsing} className="mt-5 grid min-w-0 gap-4 border-b border-line pb-5 sm:grid-cols-2">
+      {proof && <ChartProofPanel proof={proof} disabled={busy || imageParsing} current={input.csv !== sample.csv ? input : undefined}
+        update={setProof} apply={next => {
+          change(next); setInput(next); setProof({ ...proof, accepted: true }); setChecked(checkChart(next));
+          setWorkbook(undefined); setNotice('已载入校对数据。请核对预览后保存图表。');
+        }} />}
+      <fieldset disabled={busy || imageParsing || pendingProof} className="mt-5 grid min-w-0 gap-4 border-b border-line pb-5 sm:grid-cols-2">
         <label className="work-label">图表标题<input className="work-input" maxLength={80} value={input.title} onChange={e => change({ title: e.target.value })} /></label>
         <label className="work-label">单位（可选）<input className="work-input" maxLength={20} value={input.unit} onChange={e => change({ unit: e.target.value })} /></label>
         <label className="work-label sm:col-span-2">CSV 数据<textarea aria-label="CSV 数据" className="work-input min-h-40 resize-y font-mono" maxLength={100000} value={input.csv} onChange={e => change({ csv: e.target.value }, true)} /></label>
@@ -184,7 +195,7 @@ export function ChartTasks() {
                 setOriginal(base); change(next, true); setNotice('已处理所选列。请核对数值及单位；再次应用始终使用原始表。');
               } catch (e) { setError(e instanceof Error ? e.message : '无法处理此表。'); }
             }}>从原表应用</button>
-            {original && <button className="work-command" type="button" onClick={() => { change(original); setInput(original); }}>恢复原表和列选择</button>}
+            {original && <button className="work-command" type="button" onClick={() => { change(original, true); setOriginal(undefined); setRule(defaultTransform); setInput(original); }}>恢复原表和列选择</button>}
             <button className="work-command" type="button" onClick={() => void store.saveReferenceDocument(input.title + '.csv', input.csv).then(() => setNotice('已保存校对表，可在文档生成中从本机资料库载入。')).catch(e => setError(e.message))}>将校对表存入资料库</button>
           </div>
         </details>
@@ -223,6 +234,24 @@ function ChartDownloads({ svg, name, title, sha256, chartInput }: { svg: string;
   const [busy, setBusy] = useState(false), [xlsxBusy, setXlsxBusy] = useState(false), [error, setError] = useState('');
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const capture = useWorkbenchFence();
+  const [drafting, setDrafting] = useState(false), [draftName, setDraftName] = useState('');
+  async function toDocument() {
+    if (!chartInput || drafting) return;
+    const current = capture(); setDrafting(true); setError(''); setDraftName('');
+    try {
+      const image = await chartSvgToPng(svg, name, new AbortController().signal);
+      if (!current()) return;
+      const store = useWorkbenchStore.getState(), id = crypto.randomUUID();
+      const draft = { title: chartInput.title + ' · 图表报告', outputFormat: 'docx', sourceName: chartInput.title + '.csv',
+        instruction: '根据所附 CSV 生成图表报告，列出明细表、主要趋势和需要核实的问题。仅使用表中数值。'
+          + (chartInput.unit ? '单位：' + chartInput.unit + '。' : ''), sourceContent: chartInput.csv, textOnly: true };
+      store.updateProject(id, { id, kind: 'document', title: draft.title, updatedAt: new Date().toISOString(), images: [image], content: JSON.stringify(draft) });
+      await store.retryStorage();
+      if (current()) setDraftName(draft.title);
+    } catch (e) { if (current()) setError(e instanceof Error ? e.message : '创建图文草稿失败。'); }
+    finally { if (mounted.current) setDrafting(false); }
+  }
   async function png() {
     setBusy(true); setError('');
     const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
@@ -249,6 +278,8 @@ function ChartDownloads({ svg, name, title, sha256, chartInput }: { svg: string;
     finally { if (mounted.current) setXlsxBusy(false); }
   }
   return <div className="mt-4"><p className="text-xs text-ink-secondary">成果 SHA-256 {sha256.slice(0, 12)}… · 下载文件为明文</p>
-    <div className="mt-3 flex flex-wrap gap-2"><button className="work-command" onClick={() => download(new Blob([svg], { type: 'image/svg+xml' }), name)}><Download size={16} />下载 SVG</button><button className="work-command" disabled={busy} onClick={() => void png()}><Download size={16} />{busy ? '转换中…' : '下载 PNG'}</button>{chartInput && <button className="work-command" disabled={xlsxBusy} onClick={() => void xlsx()}><Download size={16} />{xlsxBusy ? '生成中…' : '下载 XLSX 数据'}</button>}</div>
+    <div className="mt-3 flex flex-wrap gap-2"><button className="work-command" onClick={() => download(new Blob([svg], { type: 'image/svg+xml' }), name)}><Download size={16} />下载 SVG</button><button className="work-command" disabled={busy} onClick={() => void png()}><Download size={16} />{busy ? '转换中…' : '下载 PNG'}</button>{chartInput && <button className="work-command" disabled={xlsxBusy} onClick={() => void xlsx()}><Download size={16} />{xlsxBusy ? '生成中…' : '下载 XLSX 数据'}</button>}
+      {chartInput && <button className="work-command" disabled={drafting} onClick={() => void toDocument()}>{drafting ? '创建中…' : '转为图文草稿'}</button>}</div>
+    {draftName && <p role="status" className="mt-2 text-sm">已在「文档生成 → 未提交草稿」创建「{draftName}」，附原表和本机图表，未发送给模型。</p>}
     {error && <p role="alert" className="mt-2 text-sm text-danger">{error}</p>}<ChartImage svg={svg} title={`成果：${title}`} /></div>;
 }

@@ -165,3 +165,25 @@ it('freezes queued versions and rewrites a removed shard if a later save referen
   await remove; await restore; vault.lock();
   await expect(new PrivateVault(storage(), key).unlock(password)).resolves.toEqual({ ...data, conversations: [stable] });
 });
+
+it('stores one encrypted Office original across copies and rewrites only edited metadata', async () => {
+  const target = storage(), vault = new PrivateVault(target, key);
+  await vault.unlock(password);
+  const put = vi.spyOn(target, 'setItem');
+  const { exportMarkdownTableXlsx } = await import('@/officeTasks/xlsx');
+  const { encodeBase64 } = await import('../binaryBase64');
+  const bytes = await exportMarkdownTableXlsx('| 编号 | 名称 |\n| --- | --- |\n| 001 | {{项目}} |', '本机');
+  const template = { format: 'xlsx' as const, name: '本机.xlsx', bytes: bytes.length, source: encodeBase64(bytes) };
+  const projects = ['A', 'B'].map(id => ({ id, kind: 'template' as const, updatedAt: new Date().toISOString(), title: id,
+    template, content: JSON.stringify({ values: [], pictures: [], instructions: '' }), images: [] }));
+  await vault.save({ ...data, editorProjects: projects });
+  expect(put.mock.calls.at(-1)![4]!.writes.size).toBe(3);
+  projects[0].content = JSON.stringify({ values: [['项目','已填']], pictures: [], instructions: '' });
+  await vault.save({ ...data, editorProjects: projects });
+  expect(put.mock.calls.at(-1)![4]!.writes.size).toBe(1);
+  await vault.save({ ...data, editorProjects: projects.slice(0,1) });
+  vault.lock();
+  const reopened = new PrivateVault(storage(), key);
+  expect((await reopened.unlock(password)).editorProjects).toEqual(projects.slice(0,1));
+  reopened.lock();
+});

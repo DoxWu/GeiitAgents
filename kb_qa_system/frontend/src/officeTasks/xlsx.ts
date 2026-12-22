@@ -1,4 +1,5 @@
 import type JSZip from 'jszip';
+import { readOfficeEntry, type ZipEntry } from './officeZip';
 import { MAX_SOURCE_ROWS, checkChart, parseChartCsv, type ChartInput } from './chart';
 
 const MAX_ARCHIVE_BYTES = 2_000_000;
@@ -10,18 +11,6 @@ const MAX_INPUT_ROWS = MAX_SOURCE_ROWS + 1;
 const MAX_COLUMNS = 12;
 const MAX_CELL_CHARS = 2000;
 const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-
-interface StreamHelper {
-  on(event: 'data', callback: (chunk: Uint8Array) => void): this;
-  on(event: 'error', callback: (error: Error) => void): this;
-  on(event: 'end', callback: () => void): this;
-  pause(): this;
-  resume(): this;
-}
-interface ZipEntry extends JSZip.JSZipObject {
-  _data?: { compressedSize: number; uncompressedSize: number };
-  internalStream(type: 'uint8array'): StreamHelper;
-}
 
 export interface ParsedWorkbookSheet { csv: string; sheetName: string }
 export const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -52,33 +41,10 @@ function relationshipTarget(target: string): string {
   return path;
 }
 
-function readEntry(file: ZipEntry, budget: { used: number }, limit = MAX_XML_BYTES): Promise<Uint8Array> {
-  return new Promise((resolve, reject) => {
-    const stream = file.internalStream('uint8array'), chunks: Uint8Array[] = [];
-    let length = 0, settled = false;
-    const stop = (error: Error) => {
-      if (settled) return;
-      settled = true; stream.pause(); reject(error);
-    };
-    stream.on('data', chunk => {
-      length += chunk.byteLength; budget.used += chunk.byteLength;
-      if (length > limit || budget.used > MAX_UNCOMPRESSED_BYTES) { stop(new Error('XLSX 解压内容超过安全大小限制。')); return; }
-      chunks.push(chunk);
-    }).on('error', error => stop(new Error(`XLSX 条目无法解压：${error.message}`))).on('end', () => {
-      if (settled) return;
-      settled = true;
-      const output = new Uint8Array(length); let offset = 0;
-      for (const chunk of chunks) { output.set(chunk, offset); offset += chunk.byteLength; }
-      resolve(output);
-    });
-    stream.resume();
-  });
-}
-
 async function readText(zip: JSZip, path: string, budget: { used: number }, required = true): Promise<string | null> {
   const file = zip.file(path) as ZipEntry | null;
   if (!file) { if (required) fail(`XLSX 缺少必要条目：${path}`); return null; }
-  const bytes = await readEntry(file, budget);
+  const bytes = await readOfficeEntry(file, budget, MAX_XML_BYTES, MAX_UNCOMPRESSED_BYTES, 'XLSX');
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
   catch { return fail(`XLSX 条目不是有效 UTF-8：${path}`); }
 }

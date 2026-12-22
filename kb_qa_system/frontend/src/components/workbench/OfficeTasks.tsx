@@ -26,6 +26,6 @@ export function OfficeTasks() {
     <div className="flex shrink-0 flex-wrap gap-2 border-b border-line px-4 py-2" role="tablist" aria-label="任务类型">
       {Object.entries(tabs).map(([id, label]) => <button key={id} role="tab" aria-selected={kind === id} className={`work-command ${kind === id ? 'bg-muted' : ''}`} onClick={() => { setKind(id as Tab); setVisited(v => v.includes(id as Tab) ? v : [...v, id as Tab]); }}>{label}</button>)}
     </div>
-    {visited.map(id => <div key={id} role="tabpanel" aria-label={tabs[id]} className={`${kind === id ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><Suspense fallback={<p className="p-4 text-sm">正在加载办公工具…</p>}>{id === 'document' ? <DocumentTasks /> : id === 'long' ? <LongTasks active={kind === id} /> : id === 'image' ? <ImageStudio /> : id === 'chart' ? <ChartTasks /> : id === 'web' ? <WebDesigner /> : id === 'agents' ? <AgentStudio /> : <CapabilityStudio />}</Suspense></div>)}
+    {visited.map(id => <div key={id} role="tabpanel" aria-label={tabs[id]} className={`${kind === id ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}><Suspense fallback={<p className="p-4 text-sm">正在加载办公工具…</p>}>{id === 'document' ? <DocumentTasks active={kind === id} /> : id === 'long' ? <LongTasks active={kind === id} /> : id === 'image' ? <ImageStudio /> : id === 'chart' ? <ChartTasks /> : id === 'web' ? <WebDesigner /> : id === 'agents' ? <AgentStudio /> : <CapabilityStudio />}</Suspense></div>)}
   </div>;
 }

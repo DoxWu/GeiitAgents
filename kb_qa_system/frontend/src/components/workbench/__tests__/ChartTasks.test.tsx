@@ -147,7 +147,9 @@ it('requires cloud consent, loads an editable image draft and saves only after u
   await user.type(screen.getByLabelText('补充要求（可选）'), '改成折线图');
   await user.click(screen.getByLabelText(/我允许本次将上传的图表图片/));
   await user.click(button);
-  expect(await screen.findByRole('status')).toHaveTextContent('估读');
+  expect(await screen.findByText(/识别说明：部分数值为估读/)).toBeVisible();
+  expect(screen.getByLabelText('图表标题')).toHaveValue('季度销售额');
+  await user.click(screen.getByRole('button', { name: '确认校对并载入' }));
   expect(state.extractChartImage).toHaveBeenCalledWith('vision', expect.objectContaining({ dataUrl: 'data:image/png;base64,iVBORw0KGgo=' }), '改成折线图', true, expect.any(AbortSignal));
   expect(screen.getByLabelText('图表标题')).toHaveValue(imageChart.title);
   expect(screen.getByLabelText('CSV 数据')).toHaveValue(imageChart.csv);
@@ -172,4 +174,22 @@ it('cancels image recognition and ignores a late response after replacing the so
   await screen.findByRole('button', { name: '识别并生成图表草稿' });
   expect(screen.getByLabelText('图表标题')).toHaveValue('季度销售额');
   expect(state.startChartTask).not.toHaveBeenCalled();
+});
+
+it('holds the original table until the user corrects and confirms a missing and a formatted reading', async () => {
+  state.profiles = [{ id: 'vision', name: '本机图片模型', mode: 'local' }];
+  state.extractChartImage.mockResolvedValue({ input: { ...imageChart, csv: '月份,销售额\n一月,25%\n二月,', unit: '%' }, notes: [],
+    readings: [{ row: 0, column: 1, source: 'estimate' }] });
+  const user = userEvent.setup(); render(<ChartTasks />);
+  await user.click(screen.getByText('从图表图片生成'));
+  await user.upload(screen.getByLabelText('选择图表图片文件'), imageFile());
+  await user.click(screen.getByRole('button', { name: '识别并生成图表草稿' }));
+  const apply = await screen.findByRole('button', { name: '确认校对并载入' });
+  expect(apply).toBeDisabled(); expect(screen.getByText('估读：25%')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '使用 25' }));
+  expect(apply).toBeDisabled(); await user.type(screen.getByLabelText('校对第2行：销售额'), '32');
+  expect(screen.getByText('校对合计：销售额 57%')).toBeVisible();
+  await user.click(apply); expect(screen.getByLabelText('CSV 数据')).toHaveValue('月份,销售额\n一月,25\n二月,32');
+  await user.click(screen.getByRole('button', { name: '重新校对' }));
+  expect(screen.getByText('估读：25%')).toBeVisible(); expect(screen.getByLabelText('校对第2行：销售额')).toHaveValue('32');
 });

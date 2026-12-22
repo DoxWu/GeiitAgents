@@ -18,7 +18,8 @@ export function ChartImageImport({ disabled, contextKey, onDraft, onBusyChange }
   const profile = profileId === ACCOUNT_MODEL_ID && vision ? { id: ACCOUNT_MODEL_ID, mode: 'relay', model: vision, user: store.accountModel?.userId } : store.profiles.find(item => item.id === profileId);
   const signature = JSON.stringify(profile);
   const cloud = profile && profile.mode !== 'local';
-  useEffect(() => { if (!profile) setProfileId(store.profiles[0]?.id ?? (vision ? ACCOUNT_MODEL_ID : '')); }, [store.profiles, profile, vision]);
+  const hasProfile = !!profile;
+  useEffect(() => { if (!hasProfile) setProfileId(store.profiles[0]?.id ?? (vision ? ACCOUNT_MODEL_ID : '')); }, [store.profiles, hasProfile, vision]);
   useEffect(() => {
     controller.current?.abort(); setConsent(false); setError('');
   }, [contextKey, image, instruction, signature]);
@@ -57,7 +58,7 @@ export function ChartImageImport({ disabled, contextKey, onDraft, onBusyChange }
   return <details className="mt-5 rounded border border-line p-4">
     <summary className="cursor-pointer font-medium">从图表图片生成</summary>
     <div className="mt-4 grid min-w-0 gap-4 sm:grid-cols-2">
-      <div className="sm:col-span-2 flex items-center gap-1 text-sm"><span>上传图表 → 模型识别 → 编辑与复核 → 保存新图表</span><Hint label="图片转图表">支持 PNG、JPEG、WebP，原图最多 64 MiB；大图在本机缩小后发送。图片和补充要求发往所选视觉模型；云端调用可能计费。模型可能估读数值，请对照原图复核；原图不会自动存入任务。</Hint></div>
+      <div className="sm:col-span-2 flex items-center gap-1 text-sm"><span>上传图表 → 模型识别 → 校对读数 → 保存新图表</span><Hint label="图片转图表">支持 PNG、JPEG、WebP，原图最多 64 MiB；大图在本机缩小后发送。图片和补充要求发往所选视觉模型；云端调用可能计费。模型可能估读数值，请对照原图复核；原图不会自动存入任务。</Hint></div>
       <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
         <button className="work-command" disabled={disabled} onClick={() => fileInput.current?.click()}><ImagePlus size={16} />{reading ? '读取图片中…' : image ? '更换图表图片' : '选择图表图片'}</button>
         <input ref={fileInput} hidden type="file" accept="image/png,image/jpeg,image/webp" aria-label="选择图表图片文件" disabled={disabled} onChange={event => { void open(event.target.files?.[0]); event.target.value = ''; }} />

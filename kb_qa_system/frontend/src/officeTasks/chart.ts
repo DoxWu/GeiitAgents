@@ -69,7 +69,7 @@ export function parseChartCsv(source: string, forImport = false): ChartData {
   return { headers, rows };
 }
 
-export function checkChart(input: ChartInput, forImport = false): CheckedChart {
+export function chartStructure(input: ChartInput, forImport = false) {
   const clean: ChartInput = { ...input, title: input.title.trim(), unit: input.unit.trim() };
   if (!clean.title || clean.title.length > 80 || clean.unit.length > 20 || /[\r\n\t]/.test(clean.title + clean.unit) || hasControl(clean.title + clean.unit)) throw new Error('图表标题需要 1–80 字符，单位最多 20 字符，不能包含换行或控制字符。');
   if (!['bar', 'horizontal_bar', 'line', 'pie', 'scatter'].includes(clean.chartType)) throw new Error('请选择有效的图表类型。');
@@ -84,6 +84,11 @@ export function checkChart(input: ChartInput, forImport = false): CheckedChart {
   clean.valueColumns = valueColumns;
   if (clean.chartType === 'pie' && valueColumns.length !== 1) throw new Error('饼图只能选择一个数值系列。');
   if (!Number.isInteger(clean.categoryColumn) || clean.categoryColumn < 0 || clean.categoryColumn >= data.headers.length) throw new Error('请选择有效的分类列和数值列。');
+  return { clean, data, valueColumns };
+}
+
+export function checkChart(input: ChartInput, forImport = false): CheckedChart {
+  const { clean, data, valueColumns } = chartStructure(input, forImport);
   const labels = data.rows.map((row, index) => {
     const label = row[clean.categoryColumn].trim();
     if (clean.chartType === 'scatter') {

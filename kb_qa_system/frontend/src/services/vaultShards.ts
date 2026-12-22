@@ -8,7 +8,7 @@ const split = new Set(['conversations', 'taskRuns', 'imageTasks', 'artifacts', '
   'referenceDocuments', 'personalItems', 'fileEditVersions', 'workflows']);
 const maxParts = 20_000;
 const tooLarge = () => new Error('本机工作台数据超过 192 MiB 快照上限，请导出备份后清理历史。');
-interface Manifest { fields: [string, string | string[]][]; images: string[] }
+interface Manifest { fields: [string, string | string[]][]; images: string[]; templates?: string[] }
 // Plaintext lookup is session-local, just like the unlocked data. Only random
 // object IDs and authenticated ciphertext enter IndexedDB; no filenames/hashes.
 export type ShardCache = Map<string, { id: string; bytes: number }>;
@@ -24,6 +24,13 @@ export function freezeShards(data: VaultData, previous: ShardCache) {
   };
   function field(value: unknown) {
     return add(JSON.stringify(value, function (key, child) {
+      // Keep an immutable Office original in a separate shard across keystrokes
+      // and duplicated projects. The manifest field is optional for older vaults.
+      if (key === 'source' && typeof child === 'string' && child.startsWith('UEsD') && ['docx','pptx','xlsx'].includes(this.format) && Number.isInteger(this.bytes)) {
+        const id = add(child), templates = manifest.templates ??= [];
+        if (!templates.includes(id)) templates.push(id);
+        return { vaultTemplateId: id };
+      }
       if (key !== 'dataUrl' || !this.mimeType || typeof child !== 'string' || !child.startsWith('data:image/')) return child;
       const first = !parts.has(child), id = add(child);
       if (first) manifest.images.push(id);
@@ -82,7 +89,7 @@ export async function sealShards(snapshot: ReturnType<typeof freezeShards>, curr
 export async function readShards(storage: VaultStorage, vault: string, stored: string, ciphertext: string, key: CryptoKey, guard: () => void) {
   if (!storage.readShards || ciphertext.length > 6 * 1024 * 1024) throw new Error();
   const manifest: Manifest = JSON.parse(await open(key, vault, 'manifest', decodeBase64(ciphertext)));
-  const ids = [...new Set([...manifest.images, ...manifest.fields.flatMap(([, ref]) => ref)])];
+  const ids = [...new Set([...manifest.images, ...(manifest.templates ?? []), ...manifest.fields.flatMap(([, ref]) => ref)])];
   if (ids.length > maxParts || ids.some(id => typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id))) throw new Error();
   const parts: ShardCache = new Map(), contents = new Map<string, string>();
   let total = 0;
@@ -99,9 +106,14 @@ export async function readShards(storage: VaultStorage, vault: string, stored: s
       contents.set(id, value); parts.set(value, { id, bytes });
     }
   }
-  const images = new Set(manifest.images);
+  const images = new Set(manifest.images), templates = new Set(manifest.templates);
   function field(id: string) {
     return JSON.parse(contents.get(id)!, function (name, child) {
+      if (name === 'source' && child?.vaultTemplateId) {
+        const original = contents.get(child.vaultTemplateId);
+        if (!templates.has(child.vaultTemplateId) || !original?.startsWith('UEsD')) throw new Error();
+        return original;
+      }
       if (name !== 'dataUrl' || !this.mimeType || !child?.vaultAssetId) return child;
       const image = contents.get(child.vaultAssetId);
       if (!images.has(child.vaultAssetId) || !image?.startsWith('data:image/')) throw new Error();

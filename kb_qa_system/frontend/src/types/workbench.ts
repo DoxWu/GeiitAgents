@@ -145,8 +145,10 @@ export interface WorkArtifact {
   createdAt: string;
 }
 
-export type ProjectKind = 'document' | 'web' | 'chart' | 'slides' | 'chat';
-export interface EditorProject { id: string; kind: ProjectKind; title: string; updatedAt: string; content: string; images: WorkImage[] }
+export type ProjectKind = 'document' | 'web' | 'chart' | 'slides' | 'chat' | 'template';
+export type TemplateFormat = 'docx' | 'pptx' | 'xlsx';
+export interface OfficeOriginal { format: TemplateFormat; name: string; source: string; bytes: number }
+export interface EditorProject { id: string; kind: ProjectKind; template?: OfficeOriginal; title: string; updatedAt: string; content: string; images: WorkImage[] }
 export interface VaultData {
   editorProjects?: EditorProject[];
   imageDraft?: import('@/officeTasks/composition').ImageStudioDraft | null;

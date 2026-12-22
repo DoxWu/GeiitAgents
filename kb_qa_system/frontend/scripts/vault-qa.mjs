@@ -73,7 +73,7 @@ export async function readFixtureSnapshot(page, password, raw, key = vaultKey) {
     if (envelope.version !== 2) throw new Error('Unknown fixture version');
     const part = (bytes, id) => open(bytes.slice(0, 12), bytes.slice(12), JSON.stringify(['geiit-private-workbench-v2', key, id]));
     const index = JSON.parse(await part(decode(envelope.ciphertext), 'manifest'));
-    const ids = [...new Set([...index.images, ...index.fields.flatMap(([, ids]) => ids)])];
+    const ids = [...new Set([...index.images, ...(index.templates ?? []), ...index.fields.flatMap(([, ids]) => ids)])];
     const rows = window.__qaFault?.candidate === raw ? await window.__qaFault.pendingParts : await new Promise((resolve, reject) => {
       const request = indexedDB.open('geiit-private-vault-v1', 1);
       request.onerror = () => reject(request.error);
@@ -90,7 +90,8 @@ export async function readFixtureSnapshot(page, password, raw, key = vaultKey) {
     });
     const values = new Map();
     for (const row of rows) values.set(row.key[2], await part(row.value, row.key[2]));
-    const read = id => JSON.parse(values.get(id), (name, value) => name === 'dataUrl' && value?.vaultAssetId ? values.get(value.vaultAssetId) : value);
+    const read = id => JSON.parse(values.get(id), (name, value) => name === 'source' && value?.vaultTemplateId ? values.get(value.vaultTemplateId)
+      : name === 'dataUrl' && value?.vaultAssetId ? values.get(value.vaultAssetId) : value);
     return Object.fromEntries(index.fields.map(([name, ref]) => [name, Array.isArray(ref) ? ref.map(read) : read(ref)]));
   }, { password, raw, key });
 }

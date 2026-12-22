@@ -8,7 +8,12 @@ export interface ServerImageModel { id: string; model: string }
 
 export async function listServerImageModels(): Promise<ServerImageModel[]> {
   const result = await apiClient.get<{ models: ServerImageModel[] }>('/private-models/server-images');
-  return result.models;
+  // Older deployments may return an empty body or a bare array. Never feed
+  // an undefined catalogue into embedded generators (including PowerPoint).
+  const models = Array.isArray(result) ? result : result?.models;
+  if (!Array.isArray(models)) return [];
+  return models.filter((item): item is ServerImageModel => typeof item?.id === 'string' && !!item.id.trim()
+    && typeof item.model === 'string' && !!item.model.trim());
 }
 
 interface ServerImageResponse { data_url: string; additional_images?: string[]; model?: string; recovery_ticket?: string }

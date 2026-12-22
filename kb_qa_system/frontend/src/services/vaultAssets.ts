@@ -9,7 +9,11 @@ export function vaultImageBytes(data: WithImages, extra: WorkImage[] = []): numb
     if (!image || seen.has(image.dataUrl)) return;
     seen.add(image.dataUrl); sum += image.bytes;
   };
-  for (const project of data.editorProjects ?? []) project.images.forEach(add);
+  for (const project of data.editorProjects ?? []) {
+    project.images.forEach(add);
+    // Count copies separately: portable backups serialize one original per project.
+    if (project.template) sum += project.template.bytes;
+  }
   for (const conversation of data.conversations) for (const msg of conversation.messages) msg.images?.forEach(add);
   const inputs = (input?: import('@/workflows/definition').WorkflowInput) => {
     for (const file of input?.files ?? []) if (file.kind === 'input_image') add(file.image);

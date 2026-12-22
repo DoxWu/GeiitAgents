@@ -7,7 +7,7 @@ import { DocumentArtifact } from './DocumentArtifact';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
 import { readLocalDocument } from '@/localKnowledge/documentImport';
 import { readWorkImages } from '@/services/workbenchImages';
-import type { WorkImage } from '@/types/workbench';
+import type { EditorProject, TemplateFormat, WorkImage } from '@/types/workbench';
 import type { TaskRun } from '@/types/workbench';
 import type { DocumentOutputFormat } from '@/officeTasks/document';
 import { finishLabel } from '@/services/modelStream';
@@ -19,11 +19,20 @@ import { MAX_VAULT_IMAGE_BYTES, MAX_IMAGES_PER_TASK } from '@/services/workbench
 const statusText: Record<TaskRun['status'], string> = { running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 
 const PptxDesigner = lazy(() => import('./PptxDesigner').then(m => ({ default: m.PptxDesigner })));
-export function DocumentTasks() {
+const OfficeTemplateEditor = lazy(() => import('./OfficeTemplateEditor'));
+export function DocumentTasks({ active = true }: { active?: boolean }) {
   const store = useWorkbenchStore();
   const capture = useWorkbenchFence(), fileRequest = useRef(0), navigationVersion = useRef(0);
   const [selectedId, setSelectedId] = useState(() => store.taskRuns.find(item => item.type === 'document.generate-markdown')?.id ?? '');
   const [outputFormat, onFormat] = useState<DocumentOutputFormat>('docx');
+  const [templateId, setTemplateId] = useState<string | null>(null);
+  const templates = (store.editorProjects ?? []).filter(item => item.kind === 'template');
+  const filling = templateId !== null;
+  function selectTemplate(item?: EditorProject) {
+    fileRequest.current++; navigationVersion.current++;
+    setConsent(false); setError(''); setSelectedId(''); setTemplateId(item?.id ?? '');
+    if (item?.template) onFormat(item.template.format);
+  }
   const [pptVisited, setPptVisited] = useState(false), [pptSource, setPptSource] = useState<TaskRun>(), [pptSession, setPptSession] = useState(0);
   const [profileId, setProfileId] = useState('');
   const [title, setTitle] = useState('');
@@ -49,7 +58,7 @@ export function DocumentTasks() {
   useEffect(() => { if (!profileId) setProfileId(store.profiles[0]?.id ?? (store.accountModel ? ACCOUNT_MODEL_ID : '')); }, [profileId, store.profiles, store.accountModel]);
   useEffect(() => { setConsent(false); }, [profileId, sourceContent, sourceName, instruction, title, outputFormat, referenceImages, textOnly, connectionSignature]);
   useEffect(() => {
-    if (!store.unlocked) { fileRequest.current++; setTitle(''); setInstruction(''); setSourceName(''); setSourceContent(''); setReferenceImages([]); setWarnings([]); setConsent(false); setError(''); }
+    if (!store.unlocked) { setTemplateId(null); fileRequest.current++; setTitle(''); setInstruction(''); setSourceName(''); setSourceContent(''); setReferenceImages([]); setWarnings([]); setConsent(false); setError(''); }
   }, [store.unlocked]);
   async function open(file?: File) {
     if (!file) return;
@@ -87,11 +96,12 @@ export function DocumentTasks() {
   }
   const project = useProject('document', title, { title, instruction, outputFormat, sourceName, sourceContent, textOnly }, referenceImages, (draft, images) => {
     if (![draft.title, draft.instruction, draft.sourceName, draft.sourceContent].every(x => typeof x === 'string')) throw new Error();
-    fileRequest.current++; navigationVersion.current++; setSelectedId(''); setTitle(draft.title); setInstruction(draft.instruction);
+    fileRequest.current++; navigationVersion.current++; setTemplateId(null); setSelectedId(''); setTitle(draft.title); setInstruction(draft.instruction);
     setSourceName(draft.sourceName); setSourceContent(draft.sourceContent); onFormat(draft.outputFormat); setReferenceImages(images);
     setTextOnly(!!draft.textOnly); setConsent(false); setError(''); setWarnings([]);
-  }, newTask, creating && outputFormat !== 'pptx');
+  }, newTask, creating && !filling && outputFormat !== 'pptx');
   function reuse(item: TaskRun) {
+    setTemplateId(null);
     project.fresh();
     fileRequest.current++; navigationVersion.current++;
     if (item.outputFormat === 'pptx' || ['pptx-design.json', 'pptx-layout.json'].includes(item.sourceName ?? '')) {
@@ -102,25 +112,30 @@ export function DocumentTasks() {
     setProfileId(item.profileId); setConsent(false); setWarnings([]); setError(''); setSelectedId('');
   }
   function newTask() {
+    setTemplateId(null);
     project.fresh();
     fileRequest.current++; navigationVersion.current++; setSelectedId(''); setTitle(''); setInstruction(''); setSourceName(''); setSourceContent('');
     setReferenceImages([]); setWarnings([]); setConsent(false); setError(''); setPptSource(undefined); setPptSession(value => value + 1);
   }
   return <section className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[260px_minmax(0,1fr)]" aria-label="文档任务">
     <aside className="flex max-h-52 min-h-0 flex-col border-b border-line md:max-h-none md:border-b-0 md:border-r" aria-label="文档任务列表">
-      <div className="shrink-0 border-b border-line p-3"><button className={`work-command w-full justify-center ${creating ? 'bg-brand text-white' : ''}`} aria-current={creating ? 'page' : undefined} onClick={newTask}><Plus size={16} />新建文档任务</button></div>
+      <div className="shrink-0 border-b border-line p-3"><button className={`work-command w-full justify-center ${creating && !templateId ? 'bg-brand text-white' : ''}`} aria-current={creating && !templateId ? 'page' : undefined} onClick={newTask}><Plus size={16} />新建文档任务</button></div>
       <div className="min-h-0 flex-1 overflow-auto p-3">
+      {!!templates.length && <details className="mb-3 text-sm" open={!!templateId || undefined}><summary className="cursor-pointer px-2">模板任务 · {templates.length}</summary>
+        {templates.map(p => <button key={p.id} type="button" aria-current={templateId === p.id ? 'page' : undefined} className={`mt-1 block w-full rounded p-2 text-left hover:bg-muted ${templateId === p.id ? 'bg-muted' : ''}`} onClick={() => selectTemplate(p)}>
+          <span className="block truncate font-medium">{p.title.trim() || p.template?.name}</span><span className="text-xs text-ink-secondary">{p.template?.format.toUpperCase()} · {new Date(p.updatedAt).toLocaleDateString()}</span></button>)}
+      </details>}
       {!!project.saved.length && <details className="mb-3 px-2 text-sm"><summary>未提交草稿 · {project.saved.length}</summary>{project.saved.map(p => <button key={p.id} type="button" className="work-command w-full truncate" onClick={() => project.load(p)}>{p.title}</button>)}</details>}
       <div className="mb-2 flex items-center gap-2 px-2"><ClipboardList size={17} /><h2 className="text-sm font-semibold">历史任务</h2></div>
       {!documentTasks.length && <p className="px-2 py-6 text-sm text-ink-tertiary">尚无任务记录</p>}
-      {documentTasks.map(item => <button key={item.id} aria-current={task?.id === item.id ? 'page' : undefined} className={`mb-1 block w-full rounded p-2 text-left ${task?.id === item.id ? 'bg-muted' : 'hover:bg-muted'}`} onClick={() => { fileRequest.current++; navigationVersion.current++; setSelectedId(item.id); setConsent(false); setError(''); }}>
+      {documentTasks.map(item => <button key={item.id} aria-current={task?.id === item.id ? 'page' : undefined} className={`mb-1 block w-full rounded p-2 text-left ${task?.id === item.id ? 'bg-muted' : 'hover:bg-muted'}`} onClick={() => { fileRequest.current++; navigationVersion.current++; setTemplateId(null); setSelectedId(item.id); setConsent(false); setError(''); }}>
         <span className="block truncate text-sm font-medium">{item.title}</span><span className="mt-1 flex items-center gap-1 text-xs text-ink-secondary">
           {item.status === 'running' ? <Loader2 size={12} className="animate-spin" /> : item.status === 'succeeded' ? <CheckCircle2 size={12} /> : <XCircle size={12} />}{statusText[item.status]} · {['pptx-design.json', 'pptx-layout.json'].includes(item.sourceName ?? '') ? 'PPTX' : (item.outputFormat ?? 'markdown').toUpperCase()}</span>
       </button>)}</div>
     </aside>
     <div className="min-h-0 min-w-0 overflow-auto p-4 sm:p-6">
       <div className="mx-auto max-w-4xl">
-        <div className="flex items-center gap-1"><h1 className="text-xl font-semibold">{creating ? '新建文档任务' : '文档任务详情'}</h1><Hint label="文档生成">从左侧新建任务，选择格式、模板与参考材料。历史任务展示执行记录和成果；复用输入会进入新建界面。任务保存在本机加密库，导出文件为明文，请先审阅。</Hint></div>
+        <div className="flex items-center gap-1"><h1 className="text-xl font-semibold">{templateId ? '填写文档模板' : creating ? '新建文档任务' : '文档任务详情'}</h1><Hint label="文档生成">从左侧新建任务，选择格式、模板与参考材料。历史任务展示执行记录和成果；复用输入会进入新建界面。任务保存在本机加密库，导出文件为明文，请先审阅。</Hint></div>
           {error && <p role="alert" className="text-sm text-danger">{error}</p>}
       <div>
         {task && <section className="py-6" aria-label="任务详情">
@@ -139,10 +154,15 @@ export function DocumentTasks() {
         </section>}
       </div>
       <div hidden={!creating}>
-        {outputFormat !== 'pptx' && <div className="mt-4">{project.picker}</div>}
-        <label className="work-label mt-5 max-w-md">输出文件类型<select aria-label="输出文件类型" className="work-input" value={outputFormat} onChange={e => { onFormat(e.target.value as DocumentOutputFormat); if (e.target.value === 'pptx') setPptVisited(true); }}><option value="docx">Word 文档 (.docx)</option><option value="pptx">PowerPoint 演示文稿 (.pptx)</option><option value="xlsx">Excel 工作簿 (.xlsx)</option><option value="xls">Excel 兼容工作簿 (.xls)</option><option value="markdown">Markdown</option><option value="html">网页文件 (.html)</option></select></label>
-        <div hidden={outputFormat !== 'pptx'} className="mt-5 min-w-0">{pptVisited && <Suspense fallback={<p className="p-4">加载PPT设计器…</p>}><PptxDesigner embedded sourceTask={pptSource} newSession={pptSession} /></Suspense>}</div>
-        <div hidden={outputFormat === 'pptx'}>
+        <label className="work-label mt-5 max-w-md">输出文件类型<select aria-label="输出文件类型" className="work-input" value={outputFormat} onChange={e => { if (filling) setTemplateId(['docx','pptx','xlsx'].includes(e.target.value) ? '' : null); onFormat(e.target.value as DocumentOutputFormat); if (!filling && e.target.value === 'pptx') setPptVisited(true); }}><option value="docx">Word 文档 (.docx)</option><option value="pptx">PowerPoint 演示文稿 (.pptx)</option><option value="xlsx">Excel 工作簿 (.xlsx)</option><option value="xls">Excel 兼容工作簿 (.xls)</option><option value="markdown">Markdown</option><option value="html">网页文件 (.html)</option></select></label>
+        {['docx','pptx','xlsx'].includes(outputFormat) && <div role="group" aria-label="文档制作方式" className="mt-4 flex flex-wrap gap-2">
+          <button type="button" className={'work-command ' + (!filling ? 'bg-muted' : '')} aria-pressed={!filling} onClick={() => { setTemplateId(null); if (outputFormat === 'pptx') setPptVisited(true); }}>自由生成</button>
+          <button type="button" className={'work-command ' + (filling ? 'bg-muted' : '')} aria-pressed={filling} onClick={() => { if (!filling) selectTemplate(); }}><FileUp size={15} />填写已有模板</button>
+        </div>}
+        {filling && active && store.unlocked && <Suspense fallback={<p className="p-4">正在打开模板…</p>}><OfficeTemplateEditor key={templateId || outputFormat} format={outputFormat as TemplateFormat} project={templates.find(t => t.id === templateId)} select={selectTemplate} /></Suspense>}
+        {!filling && outputFormat !== 'pptx' && <div className="mt-4">{project.picker}</div>}
+        <div hidden={filling || outputFormat !== 'pptx'} className="mt-5 min-w-0">{pptVisited && <Suspense fallback={<p className="p-4">加载PPT设计器…</p>}><PptxDesigner embedded sourceTask={pptSource} newSession={pptSession} /></Suspense>}</div>
+        <div hidden={filling || outputFormat === 'pptx'}>
         <form className="mt-5 grid gap-4 border-b border-line pb-6" onSubmit={start}>
           <fieldset disabled={submitting} className="grid gap-4 sm:grid-cols-2">
             <label className="work-label">文档标题<input className="work-input" required maxLength={100} value={title} onChange={e => setTitle(e.target.value)} /></label>
