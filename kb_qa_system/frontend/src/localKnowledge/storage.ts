@@ -1,4 +1,6 @@
 import type { LocalIndex } from './core';
+import type { IndexJob, Step } from './indexJob';
+import { decodeJob, encodeStep, jobRange, type Header } from './checkpoint';
 const DB = 'geiit-local-knowledge-v1';
 function open(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -28,28 +30,65 @@ async function readRecord(): Promise<LocalIndex | EncryptedIndex | null> {
     tx.onabort = tx.onerror = () => { db.close(); reject(tx.error); };
   });
 }
-// A single transaction swaps the full index only when the expected version is still active.
-export async function commitIndex(index: LocalIndex | null, expected: string | null, password?: string, removeProtection = false): Promise<void> {
-  let record: LocalIndex | EncryptedIndex | null = index;
+async function readPending(withParts: boolean): Promise<{ head: Header | null; parts: unknown[] }> {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('index', 'readonly');
+    const store = tx.objectStore('index');
+    const head = store.get('pending');
+    const parts = withParts ? store.getAll(jobRange()) : null;
+    tx.oncomplete = () => { db.close(); resolve({ head: head.result ?? null, parts: parts?.result ?? [] }); };
+    tx.onabort = tx.onerror = () => { db.close(); reject(tx.error); };
+  });
+}
+export async function loadJob(index: LocalIndex, password?: string): Promise<IndexJob | string | null> {
+  const { head, parts } = await readPending(true);
+  if (!head) return null;
+  try { return await decodeJob(index, head, parts, password); }
+  catch { return head.revision; } // A broken checkpoint must never prevent opening the completed index.
+}
+// A single transaction advances the cursor together with any newly searchable documents.
+// Check both revisions: a paused rebuild can change without changing the active index.
+async function commit(index: LocalIndex | null | undefined, expected: string | null, password: string | undefined,
+  removeProtection: boolean, previous: string | null, job: IndexJob | null, replacePlan = false): Promise<void> {
+  let record: LocalIndex | EncryptedIndex | null | undefined = index;
   if (index && password) {
     const { exportBackup } = await import('./backup');
     const data = await (await exportBackup(index, password)).arrayBuffer();
     record = { protectedIndex: true, revision: index.revision, data };
   }
+  const before = job?.vectors.length && !replacePlan ? (await readPending(false)).head : null;
+  if (before && before.revision !== previous) throw new Error('另一个窗口已更新任务，请重新进入。');
+  if (job && job.base !== (index?.revision ?? expected)) throw new Error('索引和进度版本不一致。');
+  const encoded = job ? await encodeStep(job, before, password) : null;
   const db = await open();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('index', 'readwrite');
     const store = tx.objectStore('index');
     let conflict = false;
-    const request = store.get('active');
-    request.onsuccess = () => {
-      if ((request.result?.revision ?? null) !== expected) { conflict = true; tx.abort(); return; }
-      if (request.result?.protectedIndex && !password && !removeProtection) { conflict = true; tx.abort(); return; }
-      if (record) store.put(record, 'active'); else store.delete('active');
+    const active = store.get('active');
+    const pending = store.get('pending');
+    pending.onsuccess = () => {
+      if ((active.result?.revision ?? null) !== expected || (pending.result?.revision ?? null) !== previous
+        || (active.result?.protectedIndex && !password && !removeProtection)
+        || (encoded && !!active.result?.protectedIndex !== !!password)) {
+        conflict = true; tx.abort(); return;
+      }
+      if (record) store.put(record, 'active'); else if (record === null) store.delete('active');
+      if (!before) store.delete(jobRange());
+      if (encoded) {
+        store.put(encoded.part, encoded.key); store.put(encoded.head, 'pending');
+      } else store.delete('pending');
     };
     tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onabort = tx.onerror = () => { db.close(); reject(new Error(conflict ? '本地库已被另一个窗口修改，请重新进入后重试。' : '本地存储失败，原索引已保留。请检查磁盘配额。')); };
+    tx.onabort = tx.onerror = () => { db.close(); reject(new Error(conflict ? '本地库已被另一个窗口修改或有待处理进度，请重新进入后重试。' : '本地存储失败，原索引已保留。请检查磁盘配额。')); };
   });
 }
-export const MODEL_CACHE = 'geiit-local-models-v1';
+export function commitIndex(index: LocalIndex | null, expected: string | null, password?: string, removeProtection = false, discard: string | null = null) {
+  return commit(index, expected, password, removeProtection, discard, null);
+}
+export function commitStep(expected: string, previous: string | null, step: Step, password?: string) {
+  return commit(step.index, expected, password, false, previous, step.job, step.replacePlan);
+}
+export { MODEL_CACHE } from './core';
 export const SESSION_LOCK = 'geiit-local-knowledge-session-v1';

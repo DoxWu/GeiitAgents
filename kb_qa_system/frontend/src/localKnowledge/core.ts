@@ -10,6 +10,7 @@ export const DEFAULT_PROFILE: EmbeddingProfile = {
   dtype: 'q8', dimensions: 384, maxTokens: 512, pooling: 'mean', normalize: true,
   queryPrefix: 'query: ', passagePrefix: 'passage: ',
 };
+export const MODEL_CACHE = 'geiit-local-models-v1';
 export const LIMITS = { fileBytes: 2 * 1024 * 1024, totalBytes: 10 * 1024 * 1024, documents: 100, chunks: 2000 };
 export const LOCAL_DOCUMENT_EXTENSION = /\.(md|markdown|txt|pdf|docx|pptx)$/i;
 export interface LocalDocument { id: string; name: string; text: string; bytes: number; importWarnings?: string[] }

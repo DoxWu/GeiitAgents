@@ -1,7 +1,7 @@
 import { AutoModel, AutoTokenizer, env, FeatureExtractionPipeline, type FeatureExtractionPipeline as FeatureExtractor } from '@huggingface/transformers';
 import wasmUrl from '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.wasm?url';
 import wasmModuleUrl from '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs?url';
-import { fingerprint, LIMITS, splitText, validateProfile, validateVector, type EmbeddingProfile, type Chunk } from './core';
+import { splitText, validateProfile, validateVector, type EmbeddingProfile } from './core';
 import { prepareResources } from './resources';
 import type { Reply, Request } from './protocol';
 
@@ -60,30 +60,17 @@ self.onmessage = async (event: MessageEvent<Request>) => {
     else if (request.type === 'query') {
       if (!request.text.trim()) throw new Error('请输入查询内容。');
       reply({ id: request.id, type: 'result', result: await embed(profile.queryPrefix + request.text.trim()) });
+    } else if (request.type === 'plan') {
+      const ends = splitText(request.text, profile, count).map(part => part.end);
+      reply({ id: request.id, type: 'result', result: ends });
     } else {
-      const documents = request.documents;
-      if (documents.length > LIMITS.documents || documents.reduce((s, d) => s + d.bytes, 0) > LIMITS.totalBytes) throw new Error('首版最多支持 100 个文件、合计 10 MiB 文本。');
-      const fp = fingerprint(profile);
-      const base = request.base?.fingerprint === fp ? request.base : null;
-      const chunks: Chunk[] = [];
-      for (let n = 0; n < documents.length; n++) {
-        const document = documents[n];
-        const previous = base?.documents.find(d => d.id === document.id && d.text === document.text);
-        if (previous) chunks.push(...base!.chunks.filter(c => c.documentId === document.id));
-        else {
-          const parts = splitText(document.text, profile, count);
-          if (chunks.length + parts.length > LIMITS.chunks) throw new Error('首版最多支持 2000 个片段，请减少文件。');
-          for (let i = 0; i < parts.length; i++) {
-            report(`索引 ${n + 1}/${documents.length} · ${document.name} · 片段 ${i + 1}/${parts.length}`);
-            chunks.push({ documentId: document.id, ...parts[i], vector: await embed(profile.passagePrefix + parts[i].text) });
-          }
-        }
-        if (chunks.length > LIMITS.chunks) throw new Error('片段数量超出上限。');
+      const vectors: number[][] = [];
+      for (const [i, text] of request.passages.entries()) {
+        report(request.label + ' · 片段 ' + (i + 1) + '/' + request.passages.length);
+        try { vectors.push(await embed(profile.passagePrefix + text)); }
+        catch (error) { throw new Error(request.names[i] + '：' + (error instanceof Error ? error.message : '向量生成失败')); }
       }
-      reply({ id: request.id, type: 'result', result: {
-        version: 1, revision: crypto.randomUUID(), fingerprint: fp, profile,
-        documents, chunks, updatedAt: new Date().toISOString(),
-      } });
+      reply({ id: request.id, type: 'result', result: vectors });
     }
   } catch (error) {
     reply({ id: request.id, type: 'error', message: error instanceof Error ? error.message : '本地模型处理失败。' });

@@ -15,6 +15,8 @@ const stressParagraphs = Number(process.env.LOCAL_KB_BENCH_PARAGRAPHS || 120);
 if (scale === 'stress' && (!Number.isInteger(stressParagraphs) || stressParagraphs < 25 || stressParagraphs > 180)) {
   throw new Error('LOCAL_KB_BENCH_PARAGRAPHS must be an integer between 25 and 180 for stress runs.');
 }
+const heapMiB = Number(process.env.LOCAL_KB_BENCH_HEAP_MIB || 0);
+if (heapMiB && (!Number.isInteger(heapMiB) || heapMiB < 128 || heapMiB > 8192)) throw new Error('Expected V8 old-space limit in MiB (128–8192).');
 const rounds = Math.max(1, Math.min(5, Number(process.env.LOCAL_KB_BENCH_ROUNDS) || 2));
 const datasetMode = process.env.LOCAL_KB_BENCH_DATASET === 'multi-cpr-sample';
 const datasetDir = path.resolve(process.env.LOCAL_KB_BENCH_DATASET_DIR || '../../.tools/multi-cpr-review-sample');
@@ -151,7 +153,8 @@ async function sampleMemory(stage) {
 
 const requests = [], apiAttempts = [], externalAttempts = [], pageErrors = [];
 const sourceOrigin = new URL(baseUrl).origin;
-const context = await chromium.launchPersistentContext(profile, { headless: true, serviceWorkers: 'block', viewport: { width: 1280, height: 900 } });
+const context = await chromium.launchPersistentContext(profile, { headless: true, serviceWorkers: 'block', viewport: { width: 1280, height: 900 },
+  args: heapMiB ? ['--js-flags=--max-old-space-size=' + heapMiB] : [] });
 await context.addInitScript(() => { try { localStorage.clear(); } catch { /* about:blank has no storage origin */ } });
 const page = await context.newPage();
 for (const old of context.pages()) if (old !== page) await old.close();
@@ -180,6 +183,8 @@ try {
   const cacheEntries = await page.evaluate(async () => (await (await caches.open('geiit-local-models-v1')).keys()).length);
   if (!cacheEntries) throw new Error('Default E5 cache is empty. Run the opt-in local knowledge verification once before benchmarking.');
   results.model.cacheEntries = cacheEntries;
+  results.environment.v8OldSpaceLimitMiB = heapMiB || null;
+  results.environment.reportedHeapLimitBytes = await page.evaluate(() => performance.memory?.jsHeapSizeLimit ?? null);
   await sampleMemory('before-enable');
   const enableStart = performance.now();
   await page.getByRole('button', { name: '启用模型 / 按配置重建' }).click();
@@ -190,6 +195,7 @@ try {
   const files = documents.map(document => ({ name: document.name, mimeType: document.name.endsWith('.md') ? 'text/markdown' : 'text/plain', buffer: Buffer.from(document.text) }));
   const indexStart = performance.now();
   await page.getByLabel('选择本地文档').setInputFiles(files);
+  await page.getByRole('button', { name: '开始建立索引' }).click({ timeout: 120000 });
   const progress = setInterval(async () => console.log('Benchmark:', await page.getByRole('status').first().textContent().catch(() => 'waiting')), 30000);
   try { await Promise.race([
     expect(page.getByRole('status').first()).toContainText('导入完成', { timeout: 900000 }),

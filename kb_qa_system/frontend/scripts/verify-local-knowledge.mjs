@@ -70,6 +70,7 @@ try {
     { name: '合同.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: await word.generateAsync({ type: 'nodebuffer' }) },
     { name: '周报.pptx', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', buffer: await slides.generateAsync({ type: 'nodebuffer' }) },
   ]);
+  await page.getByRole('button', { name: '开始建立索引' }).click({ timeout: 120000 });
   await expect(page.getByRole('status')).toContainText('导入完成', { timeout: 120000 });
   metrics.index6DocumentsMs = Date.now() - indexStart;
   const extracted = await page.evaluate(async () => new Promise((resolve, reject) => {
@@ -123,11 +124,13 @@ try {
   await expect(second.getByRole('alert')).toContainText('另一个窗口');
   await second.close();
   await page.getByLabel('选择本地文档').setInputFiles({ name: '取消测试.txt', mimeType: 'text/plain', buffer: Buffer.from('这是一份需要中途取消的长文档，用于确认原索引保留。'.repeat(4000)) });
-  await expect(page.getByRole('status')).toContainText('索引', { timeout: 60000 });
+  await page.getByRole('button', { name: '开始建立索引' }).click({ timeout: 120000 });
+  await expect(page.getByRole('status')).toContainText('索引 · 已提交', { timeout: 60000 });
   await page.getByRole('button', { name: '取消并关闭模型' }).click();
   await expect(page.getByRole('button', { name: '删除 取消测试.txt', exact: true })).toHaveCount(0);
   await page.reload();
   await expect(page.getByText('6 个文件 · 6 个片段')).toBeVisible();
+  await expect(page.getByRole('button', { name: '启用模型并继续导入' })).toBeVisible();
   const backup = page.getByRole('region', { name: '本地知识库备份与恢复' });
   await backup.getByLabel('备份口令', { exact: true }).fill('fixture-only-password');
   await backup.getByLabel('确认备份口令（仅导出）').fill('fixture-only-password');

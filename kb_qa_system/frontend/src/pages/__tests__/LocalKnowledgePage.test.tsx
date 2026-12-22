@@ -3,20 +3,22 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import LocalKnowledgePage from '../LocalKnowledgePage';
 import { DEFAULT_PROFILE, fingerprint, type LocalIndex } from '@/localKnowledge/core';
-const mock = vi.hoisted(() => ({ init: vi.fn(), build: vi.fn(), query: vi.fn(), stop: vi.fn(), create: vi.fn(), load: vi.fn(), commit: vi.fn(), read: vi.fn() }));
+const mock = vi.hoisted(() => ({ init: vi.fn(), plan: vi.fn(), embed: vi.fn(), step: vi.fn(), pending: vi.fn(), query: vi.fn(), stop: vi.fn(), create: vi.fn(), load: vi.fn(), commit: vi.fn(), read: vi.fn() }));
 vi.mock('@/localKnowledge/documentImport', () => ({ readLocalDocument: mock.read }));
 vi.mock('@/localKnowledge/client', () => ({ LocalEmbeddingClient: class {
   constructor() { mock.create(); }
-  init = mock.init; build = mock.build; query = mock.query; stop = mock.stop;
+  init = mock.init; plan = mock.plan; embed = mock.embed; query = mock.query; stop = mock.stop;
 } }));
-vi.mock('@/localKnowledge/storage', () => ({ loadIndex: mock.load, commitIndex: mock.commit, MODEL_CACHE: 'test-models', SESSION_LOCK: 'test-lock' }));
+vi.mock('@/localKnowledge/storage', () => ({ loadIndex: mock.load, commitIndex: mock.commit, commitStep: mock.step, loadJob: mock.pending, MODEL_CACHE: 'test-models', SESSION_LOCK: 'test-lock' }));
 const original: LocalIndex = { version: 1, revision: 'old', profile: DEFAULT_PROFILE, fingerprint: fingerprint(DEFAULT_PROFILE),
   documents: [{ id: 'doc', name: 'private.txt', text: 'private content', bytes: 15 }], chunks: [], updatedAt: '' };
 function mount() { return render(<MemoryRouter><LocalKnowledgePage /></MemoryRouter>); }
 async function enable() { const button = screen.getByRole('button', { name: '启用模型 / 按配置重建' }); await waitFor(() => expect(button).toBeEnabled()); fireEvent.click(button); }
 beforeEach(() => {
   vi.clearAllMocks(); mock.load.mockResolvedValue(null); mock.init.mockResolvedValue(undefined); mock.commit.mockResolvedValue(undefined);
-  mock.build.mockResolvedValue({ ...original, documents: [], revision: 'empty' });
+  mock.pending.mockResolvedValue(null); mock.step.mockResolvedValue(undefined);
+  mock.plan.mockImplementation(async (text: string) => [text.length]);
+  mock.embed.mockImplementation(async (texts: string[]) => texts.map(() => [1, ...Array(383).fill(0)]));
   Object.defineProperty(navigator, 'locks', { configurable: true, value: { request: vi.fn(async (_name, _options, callback) => callback({ name: 'test' })) } });
 });
 afterEach(cleanup);
@@ -58,7 +60,7 @@ describe('local knowledge opt-in UI', () => {
     expect(mock.commit).not.toHaveBeenCalled();
   });
   it('preserves old index when a model rebuild fails', async () => {
-    mock.load.mockResolvedValue(original); mock.build.mockRejectedValue(new Error('模型不兼容'));
+    mock.load.mockResolvedValue(original); mock.embed.mockRejectedValueOnce(new Error('模型不兼容'));
     mount(); await waitFor(() => expect(screen.getByTitle('private.txt')).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: '自定义兼容 ONNX 模型' }));
     fireEvent.change(screen.getByLabelText('本地向量模型配置（JSON）'), { target: { value: JSON.stringify({ ...DEFAULT_PROFILE, pooling: 'cls' }) } });
@@ -66,20 +68,41 @@ describe('local knowledge opt-in UI', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('模型不兼容');
     expect(mock.commit).not.toHaveBeenCalled(); expect(screen.getByTitle('private.txt')).toBeInTheDocument();
   });
+  it('can search the old model and resume a saved rebuild without racing the session lock', async () => {
+    const profile = { ...DEFAULT_PROFILE, queryPrefix: 'new: ' };
+    mock.load.mockResolvedValue(original);
+    mock.pending.mockResolvedValue({ version: 1, base: 'old', revision: 'checkpoint', kind: 'rebuild',
+      profile, fingerprint: fingerprint(profile), published: 0, skipped: [], vectors: [],
+      entries: [{ document: original.documents[0], ends: [15] }] });
+    const request = vi.fn(async (_name, _options, callback) => callback(request.mock.calls.length === 1 ? { name: 'session' } : null));
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: { request } });
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: '启用原模型检索' }));
+    await screen.findByText('本地 CPU 模型已就绪');
+    fireEvent.click(screen.getByRole('button', { name: '启用模型并继续重建' }));
+    await screen.findByText('重建完成，已切换到新索引');
+    expect(mock.init.mock.calls.map(([p]) => p.queryPrefix)).toEqual([DEFAULT_PROFILE.queryPrefix, 'new: ']);
+    expect(mock.step.mock.calls[0][2].index.profile).toEqual(profile);
+    expect(mock.read).not.toHaveBeenCalled(); expect(mock.plan).not.toHaveBeenCalled();
+  });
   it('atomically switches only after successful rebuild', async () => {
-    const updated = { ...original, revision: 'new' }; mock.load.mockResolvedValue(original); mock.build.mockResolvedValue(updated);
+    mock.load.mockResolvedValue(original);
     mount(); await waitFor(() => expect(screen.getByTitle('private.txt')).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: '自定义兼容 ONNX 模型' }));
     fireEvent.change(screen.getByLabelText('本地向量模型配置（JSON）'), { target: { value: JSON.stringify({ ...DEFAULT_PROFILE, queryPrefix: '' }) } });
-    await enable(); await waitFor(() => expect(mock.commit).toHaveBeenCalledWith(updated, 'old'));
+    await enable(); await screen.findByText('重建完成，已切换到新索引');
+    expect(mock.step.mock.calls[0][2]).not.toHaveProperty('index');
+    expect(mock.step.mock.calls[1][2]).toMatchObject({ job: null, index: { documents: original.documents, profile: { queryPrefix: '' } } });
   });
   it('imports by extracted text size and retains omission warnings after reload', async () => {
     mock.load.mockResolvedValue(original); mount(); await enable();
     await screen.findByText('本地 CPU 模型已就绪');
     const doc = { id: 'pdf', name: '报销.pdf', text: '报销需发票', bytes: 15, importWarnings: ['图片不会保留'] };
-    mock.read.mockResolvedValue(doc); mock.build.mockResolvedValue({ ...original, documents: [...original.documents, doc], revision: 'new' });
+    mock.read.mockResolvedValue(doc);
     fireEvent.change(screen.getByLabelText('选择本地文档'), { target: { files: [{ name: '报销.pdf', size: 10_000_000 }, { name: '另一份.pdf', size: 10_000_000 }] } });
-    await waitFor(() => expect(mock.commit).toHaveBeenCalledWith(expect.objectContaining({ revision: 'new' }), 'old'));
+    fireEvent.click(await screen.findByRole('button', { name: '开始建立索引' }));
+    await screen.findByText(/导入完成/);
+    expect(mock.step.mock.calls[1][2].index.documents).toHaveLength(2);
     expect(screen.getByText('图片不会保留')).toBeInTheDocument();
     cleanup(); mock.load.mockResolvedValue({ ...original, documents: [doc] }); mount();
     expect(await screen.findByText('图片不会保留')).toBeInTheDocument();
@@ -88,12 +111,13 @@ describe('local knowledge opt-in UI', () => {
   it('keeps the original and commits valid documents when a later file fails to parse', async () => {
     mock.load.mockResolvedValue(original); mount(); await enable(); await screen.findByText('本地 CPU 模型已就绪');
     const ok = { ...original.documents[0], id: 'new', name: 'ok.txt' };
-    mock.build.mockResolvedValueOnce({ ...original, documents: [...original.documents, ok], revision: 'new' });
     mock.read.mockResolvedValueOnce(ok).mockRejectedValueOnce(new Error('PDF 受密码保护'));
     fireEvent.change(screen.getByLabelText('选择本地文档'), { target: { files: [new File(['x'], 'ok.txt'), new File(['x'], 'locked.pdf')] } });
     expect(await screen.findByRole('alert')).toHaveTextContent('locked.pdf：PDF 受密码保护');
-    expect(mock.build).toHaveBeenCalledWith([...original.documents, ok], original);
-    await waitFor(() => expect(mock.commit).toHaveBeenCalledWith(expect.objectContaining({ revision: 'new' }), 'old'));
+    expect(mock.embed).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: '开始建立索引' }));
+    await screen.findByText(/导入完成/);
+    expect(mock.step.mock.calls[1][2].index.documents).toHaveLength(2);
     expect(await screen.findByTitle('ok.txt')).toBeInTheDocument();
     expect(screen.getByTitle('private.txt')).toBeInTheDocument();
   });
@@ -105,7 +129,7 @@ describe('local knowledge opt-in UI', () => {
     await waitFor(() => expect(mock.read).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole('button', { name: '取消并关闭模型' })); finish(original.documents[0]);
     await waitFor(() => expect(mock.stop).toHaveBeenCalled());
-    expect(mock.read).toHaveBeenCalledTimes(1); expect(mock.build).not.toHaveBeenCalled(); expect(mock.commit).not.toHaveBeenCalled();
+    expect(mock.read).toHaveBeenCalledTimes(1); expect(mock.embed).not.toHaveBeenCalled(); expect(mock.commit).not.toHaveBeenCalled();
   });
   it('rejects excessive extracted text before starting the index build', async () => {
     const documents = Array.from({ length: 5 }, (_, n) => ({ ...original.documents[0], id: `d${n}`, bytes: 2 * 1024 * 1024 }));
@@ -113,6 +137,6 @@ describe('local knowledge opt-in UI', () => {
     mock.read.mockResolvedValue({ id: 'new', name: 'new.pdf', text: 'extra', bytes: 5 });
     fireEvent.change(screen.getByLabelText('选择本地文档'), { target: { files: [new File(['x'], 'new.pdf')] } });
     expect(await screen.findByRole('alert')).toHaveTextContent('提取文本合计超过 10 MiB');
-    expect(mock.build).not.toHaveBeenCalled(); expect(mock.commit).not.toHaveBeenCalled();
+    expect(mock.embed).not.toHaveBeenCalled(); expect(mock.commit).not.toHaveBeenCalled();
   });
 });

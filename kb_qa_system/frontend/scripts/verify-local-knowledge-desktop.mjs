@@ -36,6 +36,7 @@ try {
   } finally { clearInterval(log); }
   metrics.coldEnableMs = Date.now() - start;
   await page.getByLabel('选择本地文档').setInputFiles({ name: '桌面验证.txt', mimeType: 'text/plain', buffer: Buffer.from('新员工需要完成安全培训，并向人事提交紧急联系人。') });
+  await page.getByRole('button', { name: '开始建立索引' }).click({ timeout: 120000 });
   await expect(page.getByRole('status')).toContainText('导入完成', { timeout: 60000 });
   await page.getByLabel('本地检索问题').fill('新员工需要提交什么信息？');
   await page.getByRole('button', { name: '本地检索', exact: true }).click();

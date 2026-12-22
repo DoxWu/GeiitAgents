@@ -1,4 +1,4 @@
-import type { EmbeddingProfile, LocalDocument, LocalIndex } from './core';
+import type { EmbeddingProfile } from './core';
 import type { Reply, Request } from './protocol';
 
 // Constructed only by an explicit enable action. Importing this module creates no Worker.
@@ -25,12 +25,16 @@ export class LocalEmbeddingClient {
     if (this.pending) return Promise.reject(new Error('请等待当前任务完成。'));
     return new Promise((resolve, reject) => {
       this.pending = { id: request.id, resolve, reject };
-      this.worker.postMessage(request);
+      try { this.worker.postMessage(request); }
+      catch (error) { this.pending = null; reject(error); }
     });
   }
   async init(profile: EmbeddingProfile) { await this.request({ id: ++this.counter, type: 'init', profile }); }
-  async build(documents: LocalDocument[], base: LocalIndex | null) {
-    return (await this.request({ id: ++this.counter, type: 'build', documents, base })).result as LocalIndex;
+  async plan(text: string) {
+    return (await this.request({ id: ++this.counter, type: 'plan', text })).result as number[];
+  }
+  async embed(passages: string[], label: string, names: string[]) {
+    return (await this.request({ id: ++this.counter, type: 'embed', passages, label, names })).result as number[][];
   }
   async query(text: string) {
     return (await this.request({ id: ++this.counter, type: 'query', text })).result as number[];

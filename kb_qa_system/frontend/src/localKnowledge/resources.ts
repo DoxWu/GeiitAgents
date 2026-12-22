@@ -1,5 +1,4 @@
-import { DEFAULT_PROFILE, type EmbeddingProfile } from './core';
-import { MODEL_CACHE } from './storage';
+import { DEFAULT_PROFILE, MODEL_CACHE, type EmbeddingProfile } from './core';
 const DEFAULT_HASHES: Record<string, string> = {
   'config.json': 'cb99455288675345e1a4f411438d5d0adbba5fbd3a67ea4fb03c015433b996c1',
   'tokenizer_config.json': 'a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b',

@@ -85,6 +85,7 @@ try {
   ]); } finally { clearInterval(progress); }
   console.log('Local model ready.');
   await page.getByLabel('选择本地文档').setInputFiles({ name: '测试报销制度.md', mimeType: 'text/markdown', buffer: Buffer.from('这是一份自动化测试专用虚构制度。员工报销必须提交发票、付款凭证和主管审批记录；出差结束后十个工作日内提交财务。') });
+  await page.getByRole('button', { name: '开始建立索引' }).click({ timeout: 120000 });
   await expect(page.getByRole('status').first()).toContainText('导入完成', { timeout: 60000 });
   await page.getByLabel('本地检索问题').fill('报销需要哪些材料，何时提交？');
   await page.getByRole('button', { name: '本地检索', exact: true }).click();

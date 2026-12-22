@@ -70,7 +70,7 @@ function decode64(value: unknown, max: number): Uint8Array<ArrayBuffer> {
   try { const bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0)); if (bytes.length > max) return fail(); return bytes; }
   catch { return fail(); }
 }
-async function derive(password: string, salt: Uint8Array<ArrayBuffer>) {
+export async function deriveLocalKey(password: string, salt: Uint8Array<ArrayBuffer>) {
   if (password.length < 4 || password.length > 256) throw new Error('备份口令需要 4–256 个字符，建议使用较长口令。');
   const material = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: ITERATIONS, hash: 'SHA-256' }, material,
@@ -81,7 +81,7 @@ export async function exportBackup(index: LocalIndex, password: string): Promise
   const payload = encoder.encode(JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), index: clean }));
   if (payload.byteLength > MAX_PAYLOAD_BYTES) throw new Error('备份超过 128 MiB，请减少本地库文档。');
   const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await derive(password, salt);
+  const key = await deriveLocalKey(password, salt);
   const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode(FORMAT + ':1') }, key, payload);
   return new Blob([JSON.stringify({ format: FORMAT, version: 1, kdf: 'PBKDF2-SHA256', iterations: ITERATIONS,
     cipher: 'AES-256-GCM', salt: base64(salt), iv: base64(iv), ciphertext: base64(new Uint8Array(encrypted)) })], { type: 'application/json' });
@@ -96,7 +96,7 @@ export async function importBackup(file: Blob, password: string): Promise<LocalI
   const salt = decode64(envelope.salt, 16), iv = decode64(envelope.iv, 12);
   const ciphertext = decode64(envelope.ciphertext, MAX_PAYLOAD_BYTES + 16);
   if (salt.length !== 16 || iv.length !== 12 || ciphertext.length < 17) return fail();
-  const key = await derive(password, salt);
+  const key = await deriveLocalKey(password, salt);
   let plain: ArrayBuffer;
   try { plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode(FORMAT + ':1') }, key, ciphertext); }
   catch { throw new Error('备份口令不正确或文件已损坏，原知识库未更改。'); }
