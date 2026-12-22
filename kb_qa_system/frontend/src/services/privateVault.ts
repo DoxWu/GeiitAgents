@@ -88,6 +88,7 @@ export class PrivateVault {
           || data.referenceDocuments !== undefined && !Array.isArray(data.referenceDocuments)
           || data.personalItems !== undefined && !Array.isArray(data.personalItems)
           || data.personalDrafts !== undefined && !Array.isArray(data.personalDrafts)
+          || data.reminderLinks !== undefined && !Array.isArray(data.reminderLinks)
           || data.reminderDrafts !== undefined && !Array.isArray(data.reminderDrafts)
           || data.reminderTemplates !== undefined && !Array.isArray(data.reminderTemplates)
           || data.organizerRuns !== undefined && !Array.isArray(data.organizerRuns)) throw new Error();
@@ -101,6 +102,10 @@ export class PrivateVault {
           data.workflowSchedules?.forEach(item => validateWorkflowSchedule(item));
           if (data.workflowDraft) validateWorkflow(data.workflowDraft, true);
           data.taskRuns?.forEach(t => { if (t.workflow) { validateWorkflow(t.workflow.definition); validateWorkflowInput(t.workflow.input); } });
+        }
+        if (data.reminderLinks?.length || data.reminderDrafts?.some(d => d.itemId !== undefined)) {
+          const { validateReminderLinks } = await import('@/personal/reminderLinks');
+          validateReminderLinks(data.reminderLinks ?? [], data.personalItems ?? [], data.reminderDrafts ?? []);
         }
         if (data.imageDraft) validateImageStudio(data.imageDraft);
         if (data.editorProjects !== undefined) validateEditorProjects(data.editorProjects);

@@ -103,6 +103,10 @@ try {
     await (await import('./office-resume-qa.mjs')).trialOfficeResume(page, password);
     checks.push('resume interrupted office work, private revision and duplicate prevention');
   }
+  if (process.argv.includes('--reminder-links')) {
+    await (await import('./reminder-links-qa.mjs')).trialReminderLinks(page, password);
+    checks.push('local links, offline draft, lost create response, encrypted reopen and isolated server scheduling');
+  }
   if (process.argv.includes('--templates')) {
     await (await import('./office-templates-qa.mjs')).trialTemplates(page, password);
     checks.push('Office template downloads, fill, encrypted reopen and package round trips');

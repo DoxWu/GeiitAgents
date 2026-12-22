@@ -44,6 +44,8 @@ import type { OfficeToolInput } from '@/officeTasks/toolRunner';
 import type { DocxFormatOptions, DocxStyle } from '@/officeTasks/docxStyles';
 import { completeToolModel, probeToolCallModel } from '@/services/officeToolModel';
 import { probeVisionModel } from '@/services/visionCapability';
+import type { ServerReminder } from '@/api/personal';
+import { MAX_REMINDER_LINKS, refreshedLinks, reminderReceipt, type ReminderLink } from '@/personal/reminderLinks';
 import { reminderOwner, validateReminderDraft, validateReminderTemplate, type ReminderDraft, type ReminderTemplate } from '@/personal/reminderDraft';
 import { withTextBatch, assertTextDirectory, assertVersionCapacity, draftText, readDirectoryText, snapshotText, textFormat, validateDraft, writeDirectoryText, type FileEditDraft, type FileEditVersion, type Newline, type TextSnapshot } from '@/fileOrganizer/textEdit';
 
@@ -155,12 +157,16 @@ interface WorkbenchState {
   commitFileEdit: (directory: OrganizerDirectoryHandle, editId: string, acknowledged: boolean) => Promise<void>;
   inspectFileEdit: (directory: OrganizerDirectoryHandle, id: string, acknowledged: boolean) => Promise<void>;
   removeFileEditVersion: (id: string) => Promise<void>;
+  reminderLinks: ReminderLink[];
+  linkReminder: (owner: string, itemId: string, row: ServerReminder) => Promise<void>;
+  unlinkReminder: (link: ReminderLink) => Promise<void>;
+  syncReminderLinks: (owner: string, rows: ServerReminder[]) => Promise<void>;
   reminderDrafts: ReminderDraft[];
   reminderTemplates: ReminderTemplate[];
   reminderDraftSaving: boolean;
   stageReminderDraft: (draft: ReminderDraft) => void;
   flushReminderDraft: () => Promise<void>;
-  removeReminderDraft: (owner: string) => Promise<void>;
+  removeReminderDraft: (owner: string, confirmed?: ServerReminder) => Promise<void>;
   saveReminderTemplate: (template: ReminderTemplate) => Promise<void>;
   removeReminderTemplate: (owner: string, id: string) => Promise<void>;
   organizerRuns: OrganizerRun[];
@@ -303,7 +309,7 @@ function mergeImageDraft(task: ImageStudioTask, tasks: ImageStudioTask[]) {
 
 function vaultSnapshot(): VaultData {
   const state = useWorkbenchStore.getState();
-  return { editorProjects: state.editorProjects, imageTasks: state.imageTasks, imageDraft: state.imageDraft, capabilities: state.capabilities, pptxDraft: state.pptxDraft, agents: state.agents, workflows: state.workflows, workflowDraft: state.workflowDraft, workflowSchedules: state.workflowSchedules, profiles: secrets, conversations: state.conversations, taskRuns: state.taskRuns, toolRuns: state.toolRuns, artifacts: state.artifacts, referenceDocuments: state.referenceDocuments, personalItems: state.personalItems, personalDrafts: state.personalDrafts, organizerRuns: state.organizerRuns, reminderDrafts: state.reminderDrafts, reminderTemplates: state.reminderTemplates, fileEditDraft: state.fileEditDraft, fileEditVersions: state.fileEditVersions };
+  return { editorProjects: state.editorProjects, imageTasks: state.imageTasks, imageDraft: state.imageDraft, capabilities: state.capabilities, pptxDraft: state.pptxDraft, agents: state.agents, workflows: state.workflows, workflowDraft: state.workflowDraft, workflowSchedules: state.workflowSchedules, profiles: secrets, conversations: state.conversations, taskRuns: state.taskRuns, toolRuns: state.toolRuns, artifacts: state.artifacts, referenceDocuments: state.referenceDocuments, personalItems: state.personalItems, personalDrafts: state.personalDrafts, organizerRuns: state.organizerRuns, reminderLinks: state.reminderLinks, reminderDrafts: state.reminderDrafts, reminderTemplates: state.reminderTemplates, fileEditDraft: state.fileEditDraft, fileEditVersions: state.fileEditVersions };
 }
 
 async function pollWorkflowSchedules() {
@@ -449,7 +455,7 @@ function eraseMemory() {
   clearWorkflowDraftTimer();
   clearWorkflowScheduleTimer();
   workflowSchedulesInFlight.clear();
-  useWorkbenchStore.setState({ unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], editorProjects: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], referenceDocuments: [], workflowSchedules: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderDrafts: [], reminderTemplates: [], organizerRuns: [], organizerBusy: organizerInFlight, fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, vaultTransferBusy: false, vaultRestorePreview: null, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
+  useWorkbenchStore.setState({ unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], editorProjects: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], referenceDocuments: [], workflowSchedules: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderLinks: [], reminderDrafts: [], reminderTemplates: [], organizerRuns: [], organizerBusy: organizerInFlight, fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, vaultTransferBusy: false, vaultRestorePreview: null, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
 }
 
 // Edits and restores share the same task lock, immutable append and persistence semantics.
@@ -813,9 +819,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!record || !['succeeded', 'not-applied', 'not-started'].includes(record.status)) throw new Error('请先核验未完成的文本记录并保留恢复版本。');
     set(state => ({ fileEditVersions: state.fileEditVersions.filter(r => r.id !== id) })); await persist(true);
   },
-  reminderDrafts: [], reminderTemplates: [], reminderDraftSaving: false,
+  reminderLinks: [], reminderDrafts: [], reminderTemplates: [], reminderDraftSaving: false,
+  linkReminder: async (owner, itemId, row) => {
+    requireReminderOwner(owner);
+    if (!get().personalItems.some(item => item.id === itemId)) throw new Error('本机记录不存在，请重新选择。');
+    const links = get().reminderLinks;
+    if (links.some(link => link.owner === owner && link.requestId === row.request_id)) throw new Error('这条提醒已有本机关联，请先解除关联。');
+    if (get().reminderDrafts.some(d => d.owner === owner && d.attempt?.kind === 'create' && d.attempt.payload.request_id === row.request_id)) throw new Error('请先核查原提交，避免重复关联。');
+    if (links.length >= MAX_REMINDER_LINKS) throw new Error('本机关联已满，请先解除不需要的关联。');
+    set({ reminderLinks: [reminderReceipt(owner, itemId, row), ...links] });
+    await persist(true);
+  },
+  unlinkReminder: async link => {
+    requireReminderOwner(link.owner);
+    const links = get().reminderLinks.filter(item => !(item.owner === link.owner && item.requestId === link.requestId && item.itemId === link.itemId));
+    if (links.length === get().reminderLinks.length) throw new Error('关联已更改，请重新查看。');
+    set({ reminderLinks: links });
+    await persist(true);
+  },
+  syncReminderLinks: async (owner, rows) => {
+    requireReminderOwner(owner);
+    const links = refreshedLinks(get().reminderLinks, owner, rows);
+    if (links === get().reminderLinks) return;
+    set({ reminderLinks: links });
+    await persist(true);
+  },
   stageReminderDraft: draft => {
     requireReminderOwner(draft.owner); validateReminderDraft(draft);
+    if (draft.itemId !== undefined) {
+      if (draft.original || draft.attempt?.kind === 'edit' || !get().personalItems.some(item => item.id === draft.itemId)) throw new Error('关联的本机记录无效。');
+      if (!draft.attempt && get().reminderLinks.length >= MAX_REMINDER_LINKS) throw new Error('本机关联已满，请先解除不需要的关联。');
+    }
     if (!get().reminderDrafts.some(item => item.owner === draft.owner) && get().reminderDrafts.length >= 20) throw new Error('本机最多保存 20 个账号的提醒草稿。');
     reminderDraftVersion++;
     set(state => ({ reminderDrafts: [structuredClone(draft), ...state.reminderDrafts.filter(item => item.owner !== draft.owner)], reminderDraftSaving: true }));
@@ -828,10 +862,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
     if (version === reminderDraftVersion) set({ reminderDraftSaving: false });
   },
-  removeReminderDraft: async owner => {
-    requireReminderOwner(owner); clearReminderTimer(); reminderDraftVersion++;
+  removeReminderDraft: async (owner, confirmed) => {
+    requireReminderOwner(owner);
     const original = get().reminderDrafts.find(item => item.owner === owner), epoch = generation;
-    set(state => ({ reminderDrafts: state.reminderDrafts.filter(item => item.owner !== owner), reminderDraftSaving: true }));
+    let links = get().reminderLinks;
+    const attempt = original?.attempt;
+    if (confirmed && (!attempt || (attempt.kind === 'create' ? attempt.payload.request_id !== confirmed.request_id
+      : attempt.id !== confirmed.id || original?.original?.request_id !== confirmed.request_id))) {
+      throw new Error('返回的提醒与原提交不一致，已保留核查记录。');
+    }
+    if (confirmed && original?.itemId) {
+      const previous = links.find(link => link.owner === owner && link.requestId === confirmed.request_id);
+      if (previous && (previous.itemId !== original.itemId || previous.reminderId !== confirmed.id)) throw new Error('本机关联已改变，请核对提醒。');
+      if (!previous) {
+        if (links.length >= MAX_REMINDER_LINKS) throw new Error('提醒已提交，请清理本机关联后再核查原提交。');
+        links = [reminderReceipt(owner, original.itemId, confirmed), ...links];
+      }
+    }
+    // Save the receipt and retire the pending request in the same encrypted snapshot.
+    clearReminderTimer(); reminderDraftVersion++;
+    set(state => ({ reminderLinks: confirmed ? refreshedLinks(links, owner, [confirmed]) : links, reminderDrafts: state.reminderDrafts.filter(item => item.owner !== owner), reminderDraftSaving: true }));
     try { await get().flushReminderDraft(); }
     catch (error) {
       if (original && epoch === generation && get().unlocked && !get().reminderDrafts.some(item => item.owner === owner)) set(state => ({ reminderDrafts: [original, ...state.reminderDrafts], reminderDraftSaving: true }));
@@ -1051,7 +1101,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const item = get().personalItems.find(value => value.id === id);
     if (!item || item.revision !== expectedRevision) throw new Error('记录已改变，请重新打开后删除。');
     const epoch = generation;
-    set(state => ({ personalItems: state.personalItems.filter(value => value.id !== id) }));
+    // Deleting a local item never changes the schedule or discards an uncertain submission.
+    set(state => ({ personalItems: state.personalItems.filter(value => value.id !== id),
+      reminderLinks: state.reminderLinks.filter(link => link.itemId !== id),
+      reminderDrafts: state.reminderDrafts.map(draft => draft.itemId === id ? { ...draft, itemId: undefined } : draft) }));
     await persist(true);
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定，请重新解锁查看删除结果。');
   },
@@ -1108,7 +1161,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           ? { ...schedule, enabled: false, status: 'error' as const, nextRunAt: undefined, lastError: '本机 MCP 不能用于定时或事件触发，请改为手动运行。', updatedAt: unlockedAt }
           : schedule;
       });
-    set({ unlocked: true, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: data.imageDraft ?? null, imageTasks: data.imageTasks ?? [], editorProjects: data.editorProjects ?? [], capabilities: data.capabilities ?? [], pptxDraft: data.pptxDraft ?? null, agents: (data.agents ?? []).map(validateAgent), workflows: data.workflows ?? [], referenceDocuments: data.referenceDocuments ?? [], workflowSchedules: recoveredSchedules, workflowDraft: data.workflowDraft ?? null, workflowDraftSaving: false, profiles: publicProfiles(), conversations: data.conversations, taskRuns, toolRuns, artifacts: data.artifacts ?? [], personalItems: data.personalItems ?? [], personalDrafts: data.personalDrafts ?? [], personalDraftSaving: false, reminderDrafts: data.reminderDrafts ?? [], reminderTemplates: data.reminderTemplates ?? [], organizerRuns, organizerBusy: organizerInFlight, fileEditDraft: data.fileEditDraft ?? null, fileEditVersions, fileEditSaving: false,
+    set({ unlocked: true, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: data.imageDraft ?? null, imageTasks: data.imageTasks ?? [], editorProjects: data.editorProjects ?? [], capabilities: data.capabilities ?? [], pptxDraft: data.pptxDraft ?? null, agents: (data.agents ?? []).map(validateAgent), workflows: data.workflows ?? [], referenceDocuments: data.referenceDocuments ?? [], workflowSchedules: recoveredSchedules, workflowDraft: data.workflowDraft ?? null, workflowDraftSaving: false, profiles: publicProfiles(), conversations: data.conversations, taskRuns, toolRuns, artifacts: data.artifacts ?? [], personalItems: data.personalItems ?? [], personalDrafts: data.personalDrafts ?? [], personalDraftSaving: false, reminderLinks: data.reminderLinks ?? [], reminderDrafts: data.reminderDrafts ?? [], reminderDraftSaving: false, reminderTemplates: data.reminderTemplates ?? [], organizerRuns, organizerBusy: organizerInFlight, fileEditDraft: data.fileEditDraft ?? null, fileEditVersions, fileEditSaving: false,
       currentId: data.conversations[0]?.id ?? null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {}, storageError: null });
     if (taskRuns.some((task, index) => task !== (data.taskRuns ?? [])[index]) || toolRuns.some((tool, index) => tool !== (data.toolRuns ?? [])[index]) || organizerRuns.some((run, index) => run !== data.organizerRuns?.[index]) || fileEditVersions.some((r, i) => r !== data.fileEditVersions?.[i])) await persist();
     if (recoveredSchedules.some((item, index) => item !== workflowSchedules[index])) await persist();
@@ -1143,7 +1196,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     for (const controller of controllers.values()) controller.abort();
     for (const controller of artifactOperations.values()) controller.abort();
     clearWorkflowScheduleTimer();
-    set({ unlocked: false, locking: true, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], editorProjects: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], referenceDocuments: [], workflowSchedules: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderDrafts: [], reminderTemplates: [], reminderDraftSaving: false, organizerRuns: [], fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
+    set({ unlocked: false, locking: true, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], editorProjects: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], referenceDocuments: [], workflowSchedules: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderLinks: [], reminderDrafts: [], reminderTemplates: [], reminderDraftSaving: false, organizerRuns: [], fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
     secrets = [];
     const completion = (async () => {
       try { await lockingVault?.flush(); } catch {

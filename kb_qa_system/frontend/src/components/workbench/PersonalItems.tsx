@@ -5,6 +5,10 @@ import { PrivateMarkdown } from './LocalMarkdown';
 import { exportPersonalItems, isOverdue, personalMarkdown, selectedPersonalItems, type PersonalInput, type PersonalItem, type PersonalSelection, type Priority, type TodoStatus } from '@/personal/items';
 import { exportPersonalDrafts, personalDraft, type PersonalDraft } from '@/personal/itemDraft';
 import { readMarkdownNote } from '@/personal/markdownImport';
+import { useAuthStore } from '@/store/authStore';
+import { reminderOwner } from '@/personal/reminderDraft';
+import { draftForItem, type ReminderLink } from '@/personal/reminderLinks';
+import { LinkedReminders } from './LinkedReminders';
 import { ServerReminders } from './ServerReminders';
 const PersonalImport = lazy(() => import('./PersonalImport').then(module => ({ default: module.PersonalImport })));
 
@@ -16,15 +20,26 @@ function download(content: string, name: string, type = 'text/markdown;charset=u
 }
 export function PersonalItems() {
   const [view, setView] = useState<'local' | 'reminders' | 'import'>('local');
-  if (view === 'import') return <Suspense fallback={<p className="p-6">正在加载本机导入…</p>}><PersonalImport onBack={() => setView('local')} /></Suspense>;
-  if (view === 'reminders') return <div className="flex min-h-0 flex-1 flex-col"><div className="flex shrink-0 gap-2 border-b border-line px-4 py-3"><button className="work-command" onClick={() => setView('local')}>本机记录</button><button className="work-command bg-muted" onClick={() => setView('reminders')}><Bell size={16} />邮件提醒</button></div><ServerReminders /></div>;
-  return <LocalPersonalItems onOpenReminders={() => setView('reminders')} onOpenImport={() => setView('import')} />;
+  const [returnId, setReturnId] = useState<string>();
+  const [focus, setFocus] = useState<ReminderLink>();
+  function back(id = returnId) { setReturnId(id); setFocus(undefined); setView('local'); }
+  if (view === 'import') return <Suspense fallback={<p className="p-6">正在加载本机导入…</p>}><PersonalImport onBack={() => back()} /></Suspense>;
+  if (view === 'reminders') return <div className="flex min-h-0 flex-1 flex-col"><div className="flex shrink-0 gap-2 border-b border-line px-4 py-3"><button className="work-command" onClick={() => back()}>本机记录</button><button className="work-command bg-muted" onClick={() => setView('reminders')}><Bell size={16} />邮件提醒</button></div><ServerReminders suggestedItemId={returnId} focus={focus} onOpenItem={back} /></div>;
+  return <LocalPersonalItems returnId={returnId} onOpenReminders={(id, link) => { setReturnId(id); setFocus(link); setView('reminders'); }} onOpenImport={() => setView('import')} />;
 }
-function LocalPersonalItems({ onOpenReminders, onOpenImport }: { onOpenReminders: () => void; onOpenImport: () => void }) {
+function LocalPersonalItems({ returnId, onOpenReminders, onOpenImport }: { returnId?: string; onOpenReminders: (id?: string, link?: ReminderLink) => void; onOpenImport: () => void }) {
   const store = useWorkbenchStore();
-  const [draft, setDraft] = useState<PersonalDraft>(() => structuredClone(store.personalDrafts[0] ?? personalDraft()));
+  const owner = useAuthStore(state => state.isAuthenticated && state.user ? reminderOwner(state.user.id, state.user.email) : undefined);
+  const links = store.reminderLinks.filter(link => link.owner === owner);
+  const reminderDraft = store.reminderDrafts.find(item => item.owner === owner);
+  const linkedIds = new Set(links.map(link => link.itemId));
+  const [draft, setDraft] = useState<PersonalDraft>(() => {
+    const target = store.personalItems.find(item => item.id === returnId);
+    const savedDraft = store.personalDrafts.find(item => item.id === returnId);
+    return structuredClone(savedDraft ?? (target ? personalDraft(target) : store.personalDrafts[0] ?? personalDraft()));
+  });
   const [kind, setKind] = useState<'note' | 'todo'>(draft.input.kind);
-  const [query, setQuery] = useState(''), [filter, setFilter] = useState('all'), [archiveView, setArchiveView] = useState('active');
+  const [query, setQuery] = useState(''), [filter, setFilter] = useState('all'), [archiveView, setArchiveView] = useState(store.personalItems.find(item => item.id === returnId)?.archivedAt ? 'archived' : 'active');
   const [selection, setSelection] = useState<PersonalSelection[]>([]);
   const [draftSelection, setDraftSelection] = useState<string[]>([]);
   const [unstaged, setUnstaged] = useState(false), unstagedRef = useRef(false);
@@ -89,8 +104,26 @@ function LocalPersonalItems({ onOpenReminders, onOpenImport }: { onOpenReminders
       if (mounted.current) setNotice('已复制为新草稿。原草稿仍保留，确认保存后可自行丢弃。');
     });
   }
+  function startReminder() {
+    if (!owner || !saved || !mayLeave()) return;
+    void action(async () => {
+      const state = useWorkbenchStore.getState();
+      if (!state.reminderDrafts.some(d => d.owner === owner)) {
+        state.stageReminderDraft(draftForItem(owner, saved));
+        await state.flushReminderDraft();
+      }
+      if (mounted.current) onOpenReminders(saved.id);
+    });
+  }
+  function unlink(link: ReminderLink) {
+    if (!window.confirm('解除这条本机关联？服务器仍会按原计划发送邮件。要停止发送，请在提醒中选择“取消”。')) return;
+    void action(async () => {
+      await store.unlinkReminder(link);
+      if (mounted.current) setNotice('已解除本机关联，服务器计划未变。');
+    });
+  }
   async function remove() {
-    if (!saved || !window.confirm('删除此已保存记录？可先导出；未保存草稿会保留，可另存为新记录。')) return;
+    if (!saved || !window.confirm('删除此已保存记录？会解除本机的所有提醒关联，保留草稿和待核查记录。服务器邮件不会取消。')) return;
     await action(async () => { await store.removePersonalItem(saved.id, saved.revision); if (mounted.current) { setSelection([]); if (!dirty) display(personalDraft(undefined, kind)); setNotice('已删除。'); } });
   }
   async function archive(references: PersonalSelection[], archived: boolean) {
@@ -102,7 +135,7 @@ function LocalPersonalItems({ onOpenReminders, onOpenImport }: { onOpenReminders
         const item = useWorkbenchStore.getState().personalItems.find(item => item.id === draft.id);
         if (mounted.current && item && !dirty && item.revision !== draft.baseRevision) { display(personalDraft(item)); setSelection([]); }
       }
-      if (mounted.current) { setSelection([]); setNotice(archived ? '所选记录已归档。' : '所选记录已恢复。'); }
+      if (mounted.current) { setSelection([]); setNotice(archived ? '所选记录已归档。' + (references.some(ref => linkedIds.has(ref.id)) ? '服务器提醒计划未变。' : '') : '所选记录已恢复。'); }
     });
   }
   function exportSelected(format: 'markdown' | 'json') {
@@ -132,7 +165,7 @@ function LocalPersonalItems({ onOpenReminders, onOpenImport }: { onOpenReminders
       <button className={`work-command ${kind === 'note' ? 'bg-muted' : ''}`} disabled={busy} onClick={() => tab('note')}>笔记</button>
       {kind === 'note' && <><button className="work-command" disabled={busy} onClick={() => markdownInput.current?.click()}><FileUp size={16} />导入 Markdown 笔记</button><input ref={markdownInput} className="hidden" aria-label="Markdown 笔记文件" type="file" accept=".md,.markdown,text/markdown" disabled={busy} onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) void importMarkdown(file); }} /></>}
       <button className="work-command" disabled={busy} onClick={() => select()}><Plus size={16} />{kind === 'note' ? '新建笔记' : '新建待办'}</button>
-      <button className="work-command ml-auto" disabled={busy} onClick={() => { if (mayLeave()) onOpenReminders(); }}><Bell size={16} />邮件提醒</button>
+      <button className="work-command ml-auto" disabled={busy} onClick={() => { if (mayLeave()) onOpenReminders(saved?.id); }}><Bell size={16} />邮件提醒</button>
     </div>
     <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[280px_minmax(0,1fr)]">
       <aside className="max-h-80 overflow-auto border-b border-line p-3 md:max-h-none md:border-b-0 md:border-r">
@@ -150,7 +183,7 @@ function LocalPersonalItems({ onOpenReminders, onOpenImport }: { onOpenReminders
         </fieldset>
         {items.map(item => <div className={`mb-1 flex items-start gap-2 rounded p-2 ${draft.id === item.id ? 'bg-muted' : 'hover:bg-muted'}`} key={item.id}>
           <input type="checkbox" className="mt-1" aria-label={'选择记录：' + item.title} disabled={busy} checked={selection.some(value => value.id === item.id)} onChange={event => setSelection(current => event.target.checked ? [...current, { id: item.id, revision: item.revision }] : current.filter(value => value.id !== item.id))} />
-          <button disabled={busy} className="min-w-0 flex-1 text-left" onClick={() => select(item)}><span className="block truncate text-sm font-medium">{item.title}</span>{item.archivedAt && <span className="text-xs text-ink-secondary">已归档 · </span>}
+          <button disabled={busy} className="min-w-0 flex-1 text-left" onClick={() => select(item)}><span className="block truncate text-sm font-medium">{item.title}</span>{(linkedIds.has(item.id) || reminderDraft?.itemId === item.id) && <span className="mr-1 inline-flex items-center gap-1 text-xs text-brand"><Bell size={12} />{linkedIds.has(item.id) ? '已关联' : reminderDraft?.attempt ? '待核查' : '提醒草稿'}</span>}{item.archivedAt && <span className="text-xs text-ink-secondary">已归档 · </span>}
             {item.kind === 'todo' && <span className={`text-xs ${isOverdue(item, now) ? 'text-danger' : 'text-ink-secondary'}`}>{statusLabels[item.status]}{isOverdue(item, now) ? ' · 已逾期' : ''}{item.priority === 'high' ? ' · 高优先级' : ''}{item.dueAt ? ` · ${new Date(item.dueAt).toLocaleString()}` : ''}</span>}
           </button>
         </div>)}
@@ -158,12 +191,14 @@ function LocalPersonalItems({ onOpenReminders, onOpenImport }: { onOpenReminders
       </aside>
       <div className="min-h-0 min-w-0 overflow-auto p-4 sm:p-6"><div className="mx-auto max-w-4xl">
         <h1 className="text-xl font-semibold">{kind === 'note' ? '个人笔记' : '个人待办'}</h1>
-        <p className="mt-2 text-sm text-ink-secondary">记录和编辑草稿仅保存在本机加密库，不上传或调用模型。截止时间用于排序和逾期提示；归档不会取消独立创建的邮件提醒。所有导出文件均为明文。</p>
+        <p className="mt-2 text-sm text-ink-secondary">本机加密保存 · 记录导出为明文。修改、完成或归档不改变服务器邮件计划。</p>
         <p className="mt-3 text-xs text-ink-secondary" aria-label="本机编辑草稿保存状态">{unstaged ? '当前编辑尚未进入草稿，请重试或导出后再离开。' : store.storageError ? '本机修改尚未确认保存，请重试本机保存。' : store.personalDraftSaving ? '正在加密保存草稿…' : dirty ? '草稿已加密保存，切换记录、刷新或锁库后可继续。' : '输入后自动保存为独立草稿；保存记录才会更新正式内容。'}</p>
         {(store.storageError || store.personalDraftSaving || unstaged) && <button className="work-command mt-3" disabled={busy} onClick={() => void action(async () => { if (unstaged) { store.stagePersonalDraft(draft); setUnstaged(false); unstagedRef.current = false; } await store.flushPersonalDrafts(); if (mounted.current) setNotice('本机记录和草稿已重新保存。'); })}>重试本机保存</button>}
         {conflict && <p role="alert" className="mt-3 text-sm text-danger">已保存记录已改变或被删除。当前草稿仍保留，请载入最新记录或另存为新记录。</p>}
         {saved?.archivedAt && <p className="mt-3 text-sm">此记录已归档，恢复后才能修改。</p>}
         {draftCapacityReached && <p role="alert" className="mt-3 text-sm text-danger">已达到 100 条草稿上限。请先保存或丢弃已有草稿，再开始新的编辑。</p>}
+        {saved && <LinkedReminders item={saved} signedIn={!!owner} draft={reminderDraft} links={links.filter(link => link.itemId === saved.id)}
+          disabled={busy} create={startReminder} open={link => { if (mayLeave()) onOpenReminders(saved.id, link); }} unlink={unlink} />}
         <form onSubmit={event => void save(event)}><fieldset disabled={busy || !!saved?.archivedAt || draftCapacityReached} className="mt-5 grid min-w-0 gap-4 sm:grid-cols-2">
           <label className="work-label sm:col-span-2">标题<input required maxLength={120} className="work-input" value={input.title} onChange={event => edit({ title: event.target.value })} /></label>
           <label className="work-label sm:col-span-2">内容（Markdown）<textarea aria-label="笔记或待办内容" maxLength={20000} className="work-input min-h-48 resize-y" value={input.content} onChange={event => edit({ content: event.target.value })} /></label>

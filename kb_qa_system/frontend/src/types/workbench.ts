@@ -162,6 +162,7 @@ export interface VaultData {
   fileEditDraft?: import('@/fileOrganizer/textEdit').FileEditDraft | null;
   fileEditVersions?: import('@/fileOrganizer/textEdit').FileEditVersion[];
   personalDrafts?: import('@/personal/itemDraft').PersonalDraft[];
+  reminderLinks?: import('@/personal/reminderLinks').ReminderLink[];
   reminderDrafts?: import('@/personal/reminderDraft').ReminderDraft[];
   reminderTemplates?: import('@/personal/reminderDraft').ReminderTemplate[];
   organizerRuns?: import('@/fileOrganizer/history').OrganizerRun[];

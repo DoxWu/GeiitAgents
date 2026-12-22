@@ -2,7 +2,7 @@
 
 个人记录接口位于 `/api/v1/personal`，只服务正式账号。客户端本机 Note/Todo 使用独立的 AES-GCM 本地库，不会因为调用这些接口而自动上传；下面的接口是用户明确选择的服务端记录和邮件提醒。
 
-本机笔记/待办已支持独立加密编辑草稿、归档/恢复、选中记录的 Markdown/JSON 导出，见 [本机记录草稿与归档](LOCAL_PERSONAL_DRAFTS.md)。这些操作不调用下面的 HTTP 接口，也不会取消或修改服务端提醒。JSON 导出尚无导入还原入口。
+本机笔记/待办已支持独立加密编辑草稿、归档/恢复、选中记录的 Markdown/JSON 导出，见 [本机记录草稿与归档](LOCAL_PERSONAL_DRAFTS.md)。这些操作不调用下面的 HTTP 接口，也不会取消或修改服务端提醒。本机记录与草稿可通过[JSON 导入预检](PERSONAL_JSON_IMPORT.md)恢复。
 
 所有响应都带 `Cache-Control: no-store`。记录按当前账号隔离，找不到其他账号的 ID 时返回 `404 record_not_found`，数据库暂时不可用时返回 `503 personal_storage_unavailable`。
 
@@ -38,7 +38,7 @@
 - `PATCH /todos/{id}`：必须带 `revision`
 - `DELETE /todos/{id}`
 
-`due_at` 接受带时区的 ISO 8601 时间，服务端保存 UTC。更新时若 `revision` 不匹配返回 `409 revision_conflict`。Todo 进入 `completed` 或 `cancelled` 后，关联的未发送提醒会被取消。
+`due_at` 接受带时区的 ISO 8601 时间，服务端保存 UTC。更新时若 `revision` 不匹配返回 `409 revision_conflict`。**服务端 Todo** 进入 `completed` 或 `cancelled` 后，通过服务端 `todo_id` 绑定的未发送提醒会被取消。工作台的[本机关联](REMINDER_DRAFTS_AND_TEMPLATES.md)只在本机密钥库记录提醒标识，创建时不传 `todo_id`；修改或删除本机事项不会改变服务器计划。
 
 ## Reminder
 

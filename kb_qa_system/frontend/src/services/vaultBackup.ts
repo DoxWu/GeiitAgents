@@ -12,6 +12,7 @@ const ITERATIONS = 600000;
 const encoder = new TextEncoder(), aad = encoder.encode(FORMAT + ':1');
 export interface VaultBackupSummary {
   editorProjects?: number;
+  reminderLinks?: number;
   restoreSteps?: string[];
   localMcpCredentials?: number;
   capabilities?: number; hasImageDraft?: boolean;
@@ -28,11 +29,12 @@ export function summarizeVault(data: VaultData, exportedAt: string): VaultBackup
   if (data.capabilities?.some(item => item.transport === 'stdio')) restoreSteps.push('在桌面版重新检查本机 MCP 安装、启动参数和授权。');
   if (interrupted) restoreSteps.push('在长任务或文档历史中核对 ' + interrupted + ' 个中断任务，确认后再继续。');
   if (data.organizerRuns?.length || data.fileEditDraft) restoreSteps.push('重新选择本机目录并核对实际文件，历史记录不能恢复目录权限。');
+  if (data.reminderLinks?.length || data.reminderDrafts?.some(d => d.attempt)) restoreSteps.push('登录原账号核查关联提醒和未确认提交；备份只恢复本机记录，不改变服务器投递。');
   if (data.workflowSchedules?.length) restoreSteps.push('复核工作流触发器的修订、账号与待处理事件。');
   if (data.conversations.some(c => c.kind === 'knowledge-answer')) restoreSteps.push('知识库回答是快照；需要继续检索时，请单独恢复本地知识库。');
   return { exportedAt, editorProjects: data.editorProjects?.length ?? 0, restoreSteps, localMcpCredentials: localMcpCredentials(data), capabilities: data.capabilities?.length ?? 0, hasImageDraft: Boolean(data.imageDraft || data.imageTasks?.length), workflows: data.workflows?.length ?? 0, profiles: data.profiles.length, apiKeys: data.profiles.filter(p => p.apiKey).length, conversations: data.conversations.length, messages: data.conversations.reduce((n, c) => n + c.messages.length, 0),
     tasks: data.taskRuns?.length ?? 0, artifacts: data.artifacts?.length ?? 0, agents: data.agents?.length ?? 0, hasPptxDraft: Boolean(data.pptxDraft), personalItems: data.personalItems?.length ?? 0, personalDrafts: data.personalDrafts?.length ?? 0,
-    reminderDrafts: data.reminderDrafts?.length ?? 0, reminderTemplates: data.reminderTemplates?.length ?? 0, organizerRuns: data.organizerRuns?.length ?? 0, fileEditVersions: data.fileEditVersions?.length ?? 0, fileEditDrafts: data.fileEditDraft ? 1 : 0 };
+    reminderLinks: data.reminderLinks?.length ?? 0, reminderDrafts: data.reminderDrafts?.length ?? 0, reminderTemplates: data.reminderTemplates?.length ?? 0, organizerRuns: data.organizerRuns?.length ?? 0, fileEditVersions: data.fileEditVersions?.length ?? 0, fileEditDrafts: data.fileEditDraft ? 1 : 0 };
 }
 /** Covers nested immutable agent/workflow/task snapshots as well as the library. */
 function localMcpCredentials(value: unknown, redact = false): number {

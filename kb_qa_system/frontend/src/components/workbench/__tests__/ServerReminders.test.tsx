@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const { auth, api } = vi.hoisted(() => ({
   auth: {
     isAuthenticated: false,
-    user: null as { email: string } | null,
+    user: null as { email: string; id?: number } | null,
   },
   api: {
     getPersonalCapabilities: vi.fn(),
@@ -34,6 +34,8 @@ vi.mock('@/store/workbenchStore', async () => {
 import { useWorkbenchStore as store } from '@/store/workbenchStore';
 
 import { ServerReminders } from "../ServerReminders";
+import { reminderOwner } from '@/personal/reminderDraft';
+import { reminderReceipt } from '@/personal/reminderLinks';
 
 const reminder = {
   id: 7,
@@ -96,6 +98,37 @@ describe("ServerReminders", () => {
     render(<ServerReminders />);
     await waitFor(() => expect(screen.getByText(/邮件提醒功能当前未启用/)).toBeInTheDocument());
     expect(screen.getByRole("button", { name: "保存提醒" })).toBeDisabled();
+  });
+
+  it('saves local text while the initial capability check is pending and after it fails', async () => {
+    auth.isAuthenticated = true; auth.user = { email: 'owner@example.test' };
+    let offline!: (error: Error) => void;
+    api.getPersonalCapabilities.mockImplementationOnce(() => new Promise((_, reject) => { offline = reject; }));
+    render(<ServerReminders />);
+    fireEvent.change(screen.getByLabelText('提醒主题'), { target: { value: '离线内容' } });
+    fireEvent.change(screen.getByLabelText('提醒内容'), { target: { value: '保存到本机' } });
+    expect(store.getState().reminderDrafts[0].form).toMatchObject({ subject: '离线内容', body: '保存到本机' });
+    expect(screen.getByRole('button', { name: '保存提醒' })).toBeDisabled();
+    await act(async () => offline(new Error('offline')));
+    expect(screen.getByLabelText('提醒主题')).toHaveValue('离线内容');
+    expect(screen.getByRole('button', { name: '保存提醒' })).toBeDisabled();
+    expect(api.createServerReminder).not.toHaveBeenCalled();
+  });
+
+  it('never suggests a new reminder when the targeted lookup fails or crosses accounts', async () => {
+    auth.isAuthenticated = true; auth.user = { id: 1, email: 'first@example.test' };
+    const focus = reminderReceipt(reminderOwner(1, auth.user.email), 'local-note', reminder);
+    api.getReminderByRequest.mockRejectedValueOnce(new Error('record_not_found'));
+    const view = render(<ServerReminders focus={focus} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('本机关联仍会保留');
+    expect(screen.queryByText('还没有服务端提醒。')).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存提醒' })).toBeNull();
+    expect(api.listServerReminders).not.toHaveBeenCalled();
+    auth.user = { id: 2, email: 'second@example.test' };
+    view.rerender(<ServerReminders focus={focus} />);
+    await screen.findByText('还没有服务端提醒。');
+    expect(api.getReminderByRequest).toHaveBeenCalledTimes(1);
+    expect(api.createServerReminder).not.toHaveBeenCalled();
   });
 
   it('keeps reminder creation available when only the initial list request fails', async () => {

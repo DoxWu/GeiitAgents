@@ -9,6 +9,7 @@ import { validateProfile } from './workbenchModel';
 import { sha256Text } from '@/officeTasks/document';
 import { validatePersonalInput } from '@/personal/items';
 import { validatePersonalDraft } from '@/personal/itemDraft';
+import { MAX_REMINDER_LINKS, validateReminderLinks } from '@/personal/reminderLinks';
 import { validateReminderDraft, validateReminderTemplate } from '@/personal/reminderDraft';
 import { textBytes, validateDraft, validateTextName, MAX_VERSION_BYTES } from '@/fileOrganizer/textEdit';
 import { validFileName } from '@/fileOrganizer/plan';
@@ -78,7 +79,10 @@ const attempt: Check = value => {
   else if (kind === 'edit') obj({ kind: one('edit'), id: num(undefined, 1), payload: obj({ ...Object.fromEntries(Object.entries(reminderFields).map(([k, v]) => [k, optional(v)])), revision: num(undefined, 1), status: optional(one('active')) }) })(value);
   else fail();
 };
-const reminderDraft = obj({ owner: str(3000, 1), form: obj({ subject: str(200), body: str(100000), timezone: str(64), time: str(30), recurrence, selected: str(40), reactivate: bool }), original: optional(serverReminder), attempt: optional(attempt), conflict: optional(bool), updatedAt: date });
+const reminderLink = obj({ owner: str(3000, 1), itemId: id, requestId: id, reminderId: num(undefined, 1), revision: num(undefined, 1),
+  subject: str(200, 1), status: one('active', 'paused', 'cancelled', 'completed'), recurrence, nextRunAt: nullable(date),
+  timezone: str(64, 1), archived: bool, serverUpdatedAt: date, syncedAt: date });
+const reminderDraft = obj({ owner: str(3000, 1), itemId: optional(id), form: obj({ subject: str(200), body: str(100000), timezone: str(64), time: str(30), recurrence, selected: str(40), reactivate: bool }), original: optional(serverReminder), attempt: optional(attempt), conflict: optional(bool), updatedAt: date });
 const reminderTemplate = obj({ id, owner: str(3000, 1), name: str(60, 1), subject: str(200, 1), body: str(100000, 1), timezone: str(64, 1), recurrence });
 const directory = { directoryName: str(1000, 1), directoryIdentity: optional(hash) };
 const organizer = obj({ id, ...directory, destinationName: optional(str(1000, 1)), destinationIdentity: optional(hash), kind: one('rename', 'move', 'undo'), undoOf: optional(id), status: one('running', 'succeeded', 'failed', 'interrupted', 'needs-attention', 'undone'), createdAt: date, updatedAt: date,
@@ -89,7 +93,7 @@ const fileDraft = obj({ id, editId: id, ...directory, name: filename, before: sn
 const fileVersion = obj({ id, draftId: id, ...directory, name: filename, before: snapshot, after: snapshot, batch: optional(obj({ id, index: num(19), total: num(20, 1) })), status: one('not-started', 'running', 'succeeded', 'not-applied', 'interrupted', 'needs-attention'), createdAt: date, updatedAt: date, restoredFrom: optional(id), error: optional(str(100000)), inspection: optional(obj({ outcome: one('before', 'after', 'different'), checkedAt: date })), merge: optional(fileMerge) });
 const referenceDocument = obj({ id, name: str(255, 1), content: str(100000, 1), createdAt: date, updatedAt: date });
 const schema = obj({ editorProjects: optional(validateEditorProjects), imageTasks: optional(value => { validateImageTasks(value); }), imageDraft: optional(nullable(value => { validateImageStudio(value); })), capabilities: optional(arr(value => { validateCapability(value); }, 100)), pptxDraft: optional(nullable(value => { validatePptxDesign(value); })), agents: optional(arr(agent, 100)), workflows: optional(arr(workflow, 30)), workflowSchedules: optional(arr(workflowSchedule, 30)), workflowDraft: optional(nullable(workflowDraft)), profiles: arr(profile, 30), conversations: arr(conversation, 5000), taskRuns: optional(arr(task, 100)), toolRuns: optional(arr(tool, 30000)), artifacts: optional(arr(artifact, 5000)), referenceDocuments: optional(arr(referenceDocument, 20)),
-  personalItems: optional(arr(personalItem, 500)), personalDrafts: optional(arr(personalDraft, 100)), reminderDrafts: optional(arr(reminderDraft, 20)), reminderTemplates: optional(arr(reminderTemplate, 100)), organizerRuns: optional(arr(organizer, 100)), fileEditDraft: optional(nullable(fileDraft)), fileEditVersions: optional(arr(fileVersion, 50)) });
+  personalItems: optional(arr(personalItem, 500)), personalDrafts: optional(arr(personalDraft, 100)), reminderLinks: optional(arr(reminderLink, MAX_REMINDER_LINKS)), reminderDrafts: optional(arr(reminderDraft, 20)), reminderTemplates: optional(arr(reminderTemplate, 100)), organizerRuns: optional(arr(organizer, 100)), fileEditDraft: optional(nullable(fileDraft)), fileEditVersions: optional(arr(fileVersion, 50)) });
 
 function unique(values: { id: string }[]) { if (new Set(values.map(v => v.id)).size !== values.length) fail(); }
 function safeSvg(content: string) {
@@ -141,6 +145,7 @@ export async function validateVaultBackup(value: unknown): Promise<VaultData> {
     if (vaultImageBytes(data) > MAX_VAULT_IMAGE_BYTES) fail();
     for (const p of data.personalItems ?? []) validatePersonalInput(p);
     for (const d of data.personalDrafts ?? []) { validatePersonalDraft(d); if (d.input.kind === 'todo' && (!d.input.status || !d.input.priority || d.input.dueAt === undefined)) fail(); }
+    validateReminderLinks(data.reminderLinks ?? [], data.personalItems ?? [], data.reminderDrafts ?? []);
     for (const d of data.reminderDrafts ?? []) validateReminderDraft(d);
     if (new Set((data.reminderDrafts ?? []).map(d => d.owner)).size !== (data.reminderDrafts ?? []).length) fail();
     for (const t of data.reminderTemplates ?? []) validateReminderTemplate(t);
