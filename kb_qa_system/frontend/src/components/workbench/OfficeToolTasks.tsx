@@ -1,3 +1,4 @@
+import { OfficeResume } from './OfficeResume';
 import { TaskNavigation } from './TaskNavigation';
 import { Hint } from './Hint';
 import { useTaskNavigation } from '@/hooks/useTaskNavigation';
@@ -13,7 +14,7 @@ import { ReferenceLibrary } from './ReferenceLibrary';
 
 const statusText: Record<TaskStatus, string> = { running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 const toolText: Record<string, string> = { 'model.tools': '请求模型', 'office.inspect_csv': '读取 CSV', 'office.render_chart': '生成图表', 'office.create_document': '创建文档', 'office.search_wikipedia': '搜索维基百科', 'document.export-docx': '导出 Word' };
-export function OfficeToolTasks({ focus }: {focus?: { id: string }} = {}) {
+export function OfficeToolTasks({ focus, active = true }: { focus?: { id: string }; active?: boolean } = {}) {
   const store = useWorkbenchStore(), userId = useAuthStore(s => s.isAuthenticated ? s.user?.id : undefined);
   const [input, setInput] = useState<OfficeToolInput>({ title: '', instruction: '', sourceContent: '', csv: '' });
   const [profileId, setProfileId] = useState(''), [allowCloud, setAllowCloud] = useState(false), [busy, setBusy] = useState(false);
@@ -26,7 +27,7 @@ export function OfficeToolTasks({ focus }: {focus?: { id: string }} = {}) {
   const chosen = profileId || store.profiles[0]?.id || (store.accountModel ? ACCOUNT_MODEL_ID : '');
   const chosenProfile = store.profiles.find(profile => profile.id === chosen);
   const cloud = chosen === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(chosenProfile?.mode || '');
-  useEffect(() => { setAllowCloud(false); setAllowWebSearch(false); }, [chosen, chosenProfile, userId, store.accountModel]);
+  useEffect(() => { setAllowCloud(false); setAllowWebSearch(false); }, [active, chosen, chosenProfile, userId, store.accountModel]);
   useEffect(() => {
     if (!focus || !useWorkbenchStore.getState().taskRuns.some(t => t.type === 'office.tools' && t.id === focus.id)) return;
     setSelected(focus.id); setSelectedArtifact('');
@@ -87,19 +88,20 @@ export function OfficeToolTasks({ focus }: {focus?: { id: string }} = {}) {
     <div className="min-h-0 min-w-0 overflow-auto p-4 sm:p-6"><div className="mx-auto max-w-4xl">
       <h1 className="text-xl font-semibold">多步骤办公助手</h1>
       <AgentSequence />
-      <div><Hint label="多步骤办公助手">让模型按目标读取本次 CSV/XLSX 表格、生成图表和 Markdown 文档。文档可分别编辑、比较和恢复版本，所有成果保存到本机加密库。需要模型支持工具调用；最多 6 轮模型请求、8 次工具执行，可随时停止。</Hint></div>
+      <div><Hint label="多步骤办公助手">让模型按目标读取本次 CSV/XLSX 表格、生成图表和 Markdown 文档。文档可分别编辑、比较和恢复版本，所有成果保存到本机加密库。需要模型支持工具调用；单次运行最多 6 轮请求，任务累计最多 8 次工具调用。可停止后从断点续跑。</Hint></div>
       <TaskNavigation hasTask={Boolean(task)} onResult={taskNavigation.showResult} onInput={taskNavigation.showInput} />
       {error && <p role="alert" className="mt-4 text-sm text-danger">{error}</p>}
       <div ref={taskNavigation.resultRef} tabIndex={-1} className="scroll-mt-28 outline-none sm:scroll-mt-20">
       {task && <section aria-label="多步骤任务详情" className="mt-6 flex min-w-0 flex-col border-t border-line pt-4">
         <h2 className="break-words text-lg font-medium">{task.title} · {statusText[task.status]}</h2>
         <div className="my-3 flex flex-wrap gap-2">{task.status === 'running' ? <button className="work-command" onClick={() => store.cancelTask(task.id)}>停止此任务</button> : <>
-          <button className="work-command" disabled={busy} onClick={() => { if (task.officeInput) { change(task.officeInput); setImportedSheet(''); setProfileId(task.profileId); taskNavigation.showInput(); } }}>复用输入（新任务）</button>
+          <button className="work-command" disabled={busy || !task.officeInput} onClick={() => { if (task.officeInput) { change(task.officeInput); setImportedSheet(''); setProfileId(task.profileId); taskNavigation.showInput(); } }}>复用输入（新任务）</button>
           <button className="work-command" onClick={() => { if (window.confirm('删除此任务、执行记录和全部成果？')) void store.removeTask(task.id).catch(e => setError(e instanceof Error ? e.message : '删除失败。')); }}>删除此任务</button>
         </>}</div>
         {task.error && <p className="text-sm text-danger">{task.error}</p>}
+        {active && <OfficeResume key={task.id + task.status} task={task} />}
         <p className="mt-3 text-xs text-ink-secondary">已保存 {roots.length} 个成果{artifacts.length > roots.length ? `，共 ${artifacts.length} 个版本` : ''}；失败或中断任务中的成果需自行核对。文档修改不会更改已完成工具的原始结果。</p>
-        <div className={task.status === 'running' ? 'order-1 mt-3' : 'order-2 mt-5'}><h3 className="font-medium">执行过程</h3><ol className="mt-3 grid gap-2">{task.toolRunIds.map(id => store.toolRuns.find(tool => tool.id === id)).filter(Boolean).map(tool => <li key={tool!.id} className="rounded border border-line p-2 text-sm"><details><summary>{toolText[tool!.tool] || tool!.tool} · {statusText[tool!.status]}</summary>
+        <div className={task.status === 'running' ? 'order-1 mt-3' : 'order-2 mt-5'}><h3 className="font-medium">执行过程</h3><ol className="mt-3 grid gap-2">{task.toolRunIds.map(id => store.toolRuns.find(tool => tool.id === id)).filter(Boolean).map(tool => <li key={tool!.id} className="rounded border border-line p-2 text-sm"><details><summary>{toolText[tool!.tool] || tool!.tool} · {statusText[tool!.status]}{tool!.officeReusedFrom ? ' · 复用历史结果' : ''}{tool!.officeCalls?.length ? ' · ' + tool!.officeCalls.length + ' 个工具调用' : ''}</summary>
           {tool!.arguments && <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all text-xs">{tool!.arguments}</pre>}{tool!.result && <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all text-xs">{tool!.result}</pre>}{tool!.error && <p>{tool!.error}</p>}</details></li>)}</ol></div>
         {store.storageError && <button className="work-command mt-3" onClick={() => void store.retryStorage().catch(e => setError(e instanceof Error ? e.message : '保存失败。'))}>重试本机保存</button>}
         <div className={task.status === 'running' ? 'order-2' : 'order-1'}>

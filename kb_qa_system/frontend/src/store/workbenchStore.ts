@@ -37,6 +37,7 @@ import type { PersonalImportChoice, PersonalImportPlan, PersonalImportPreview, P
 import type { OrganizerDirectoryHandle } from '@/fileOrganizer/apply';
 import { assertRunDirectories, undoPlan, type OrganizerRun } from '@/fileOrganizer/history';
 import type { RenamePlan } from '@/fileOrganizer/plan';
+import { prepareOfficeResume } from '@/officeTasks/officeCheckpoint';
 import type { OfficeToolInput } from '@/officeTasks/toolRunner';
 import type { DocxFormatOptions, DocxStyle } from '@/officeTasks/docxStyles';
 import { completeToolModel, probeToolCallModel } from '@/services/officeToolModel';
@@ -211,6 +212,7 @@ interface WorkbenchState {
   saveKnowledgeAnswer: (answer: KnowledgeAnswerArtifact) => Promise<string>;
   startDocumentTask: (profileId: string, input: DocumentTaskInput, allowCloud: boolean) => Promise<string>;
   startOfficeToolTask: (profileId: string, input: OfficeToolInput, allowCloud: boolean, allowWebSearch?: boolean) => Promise<string>;
+  resumeOfficeToolTask: (taskId: string, profileId: string, allowCloud: boolean, allowWebSearch?: boolean) => Promise<string>;
   startChartTask: (input: ChartInput, requestId: string) => Promise<string>;
   extractChartImage: (profileId: string, image: WorkImage, instruction: string, allowCloud: boolean, signal: AbortSignal) => Promise<ChartImageDraft>;
   reviewChartImage: (taskId: string, artifactId: string, profileId: string, image: WorkImage, allowCloud: boolean, signal: AbortSignal) => Promise<void>;
@@ -434,6 +436,7 @@ function eraseMemory() {
   generation++;
   for (const controller of controllers.values()) controller.abort();
   controllers.clear();
+  accountRequests.clear();
   for (const controller of artifactOperations.values()) controller.abort();
   artifactOperations.clear();
   secrets = [];
@@ -485,6 +488,95 @@ async function appendArtifactVersion(sourceId: string, change: { kind: 'edit'; c
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
     return id;
   } finally { if (artifactOperations.get(task.id) === controller) artifactOperations.delete(task.id); }
+}
+
+async function executeOfficeTask(profileId: string, source: OfficeToolInput | string, allowCloud: boolean, allowWebSearch = false): Promise<string> {
+  const get = useWorkbenchStore.getState, set = useWorkbenchStore.setState;
+  const epoch = generation;
+  if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
+  const original = typeof source === 'string' ? get().taskRuns.find(task => task.id === source) : undefined;
+  const profile = get().profiles.find(item => item.id === profileId), secret = secrets.find(item => item.id === profileId);
+  const account = profileId === ACCOUNT_MODEL_ID, accountModel = get().accountModel;
+  const userId = useAuthStore.getState().user?.id;
+  const { validateOfficeToolInput, runOfficeTools } = await import('@/officeTasks/toolRunner');
+  if (epoch !== generation || !get().unlocked || !vault) throw new Error('密钥库已锁定。');
+  const input = typeof source === 'string' ? original?.officeInput : source;
+  if (!input) throw new Error('找不到原任务或任务输入，请检查任务记录。');
+  const clean = validateOfficeToolInput(input);
+  const resume = original ? prepareOfficeResume(original, get().toolRuns, get().artifacts) : undefined;
+  if (resume) {
+    for (const artifact of resume.outputs) {
+      if (await sha256Text(artifact.content) !== artifact.sha256) throw new Error('原始成果校验失败，请检查记录或复用输入新建任务。');
+    }
+  }
+  if (epoch !== generation || !get().unlocked || !vault) throw new Error('密钥库已锁定。');
+  if (get().storageError) throw new Error('请先重试本机保存。');
+  if (get().vaultTransferBusy) throw new Error('请等待工作台备份完成。');
+  if (original && (!get().taskRuns.includes(original) || controllers.has('task:' + original.id) || artifactOperations.has(original.id))) {
+    throw new Error('任务已更新或正在运行、保存或导出，请核对后再试。');
+  }
+  if (!resume?.summary) {
+    if (account) {
+      if (!accountModel || accountModel !== get().accountModel || !useAuthStore.getState().isAuthenticated || accountModel.userId !== useAuthStore.getState().user?.id) throw new Error('当前账号没有可用的云端模型。');
+    } else if (!profile || !secret || !get().profiles.includes(profile) || !secrets.includes(secret)) throw new Error('请选择已保存的模型连接。');
+    if (profile?.mode === 'relay' && (userId !== useAuthStore.getState().user?.id || !useAuthStore.getState().isAuthenticated)) throw new Error('请登录后重新授权云端转发。');
+    if ((account || ['relay', 'direct'].includes(profile?.mode || '')) && !allowCloud) throw new Error('本次多轮请求会发送任务材料及工具结果到云端，需要明确授权。');
+  }
+  if (controllers.size >= 3) throw new Error('最多同时运行 3 个模型请求。');
+  if (!original && get().taskRuns.length >= 100) throw new Error('最多保留 100 个办公任务，请先删除旧任务。');
+  const id = original?.id ?? crypto.randomUUID(), token = 'task:' + id, now = new Date().toISOString(), controller = new AbortController();
+  controllers.set(token, controller); if (!resume?.summary && (account || profile?.mode === 'relay')) accountRequests.add(token);
+  const guard = () => { if (controller.signal.aborted || epoch !== generation || !get().unlocked) throw new DOMException('任务已取消或密钥库已锁定', 'AbortError'); };
+  const task: TaskRun = original ? { ...original, profileId: resume?.summary ? original.profileId : profileId,
+    status: 'running', updatedAt: now, error: undefined, summary: undefined } : {
+    id, type: 'office.tools', officeInput: clean, title: clean.title, instruction: clean.instruction, profileId,
+    status: 'running', createdAt: now, updatedAt: now, toolRunIds: [], artifactIds: [] };
+  set(state => ({ taskRuns: original ? state.taskRuns.map(item => item === original ? task : item) : [task, ...state.taskRuns] }));
+  const timeout = setTimeout(() => controller.abort(), 360000);
+  try {
+    await persist(true); guard();
+    const summary = await runOfficeTools(id, clean, controller.signal, async messages => {
+      guard();
+      const round = new AbortController(), abort = () => round.abort();
+      controller.signal.addEventListener('abort', abort, { once: true });
+      const roundTimeout = setTimeout(abort, 120000);
+      try {
+        const reply = await completeToolModel(account ? null : profile!, secret?.apiKey || '', messages, round.signal, allowWebSearch);
+        guard(); if (round.signal.aborted) throw new Error('本轮模型请求已超时。'); return reply;
+      } catch (error) {
+        guard();
+        if (round.signal.aborted) throw new Error('本轮模型请求已超时；已保存成果保留。');
+        throw error;
+      } finally { clearTimeout(roundTimeout); controller.signal.removeEventListener('abort', abort); }
+    }, async ({ step, artifact }) => {
+      guard();
+      const current = get().taskRuns.find(item => item.id === id)!;
+      if (current.toolRunIds.length >= 300 && !current.toolRunIds.includes(step.id)) throw new Error('执行记录已满，请复用输入新建任务。');
+      if (artifact && current.artifactIds.length >= 50) throw new Error('每个任务最多保留 50 个版本或成果，请新建任务。');
+      set(state => ({
+        toolRuns: [...state.toolRuns.filter(item => item.id !== step.id), step],
+        artifacts: artifact ? [artifact, ...state.artifacts] : state.artifacts,
+        taskRuns: state.taskRuns.map(task => task.id !== id ? task : { ...task, updatedAt: new Date().toISOString(),
+          toolRunIds: task.toolRunIds.includes(step.id) ? task.toolRunIds : [...task.toolRunIds, step.id], artifactIds: artifact ? [...task.artifactIds, artifact.id] : task.artifactIds }),
+      }));
+      await persist(true); guard();
+    }, allowWebSearch, resume);
+    guard();
+    set(state => ({ taskRuns: state.taskRuns.map(task => task.id === id ? { ...task, status: 'succeeded', summary, updatedAt: new Date().toISOString() } : task) }));
+    await persist(true); guard(); return id;
+  } catch (error) {
+    if (epoch === generation && get().unlocked && get().taskRuns.find(task => task.id === id)?.status !== 'succeeded') {
+      const status = controller.signal.aborted ? 'cancelled' as const : 'failed' as const, stoppedAt = new Date().toISOString();
+      const message = controller.signal.aborted ? '任务已取消或超时；已保存成果保留。' : error instanceof Error ? error.message : '多步骤任务失败。';
+      set(state => ({ taskRuns: state.taskRuns.map(task => task.id === id ? { ...task, status, error: message, updatedAt: stoppedAt } : task),
+        toolRuns: state.toolRuns.map(tool => tool.taskId === id && tool.status === 'running' ? { ...tool, status, error: message, finishedAt: stoppedAt } : tool) }));
+      await persist();
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    if (controllers.get(token) === controller) { controllers.delete(token); accountRequests.delete(token); }
+  }
 }
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
@@ -1452,64 +1544,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       preview.dispose(); clearTimeout(timeout); controllers.delete(token); accountRequests.delete(token); await disconnectLocalMcpSession(id).catch(() => {});
     }
   },
-  startOfficeToolTask: async (profileId, input, allowCloud, allowWebSearch = false) => {
-    const epoch = generation;
-    if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
-    const { validateOfficeToolInput, runOfficeTools } = await import('@/officeTasks/toolRunner');
-    if (epoch !== generation || !get().unlocked || !vault) throw new Error('密钥库已锁定。');
-    const clean = validateOfficeToolInput(input), profile = get().profiles.find(item => item.id === profileId), secret = secrets.find(item => item.id === profileId);
-    const account = profileId === ACCOUNT_MODEL_ID;
-    if (account) {
-      if (!get().accountModel || !useAuthStore.getState().isAuthenticated || get().accountModel?.userId !== useAuthStore.getState().user?.id) throw new Error('当前账号没有可用的云端模型。');
-    } else if (!profile || !secret) throw new Error('请选择已保存的模型连接。');
-    if ((account || ['relay', 'direct'].includes(profile?.mode || '')) && !allowCloud) throw new Error('本次多轮请求会发送任务材料及工具结果到云端，需要明确授权。');
-    if (controllers.size >= 3) throw new Error('最多同时运行 3 个模型请求。');
-    if (get().taskRuns.length >= 100) throw new Error('最多保留 100 个办公任务，请先删除旧任务。');
-    const id = crypto.randomUUID(), token = `task:${id}`, now = new Date().toISOString(), controller = new AbortController();
-    controllers.set(token, controller); if (account || profile?.mode === 'relay') accountRequests.add(token);
-    const guard = () => { if (controller.signal.aborted || epoch !== generation || !get().unlocked) throw new DOMException('任务已取消或密钥库已锁定', 'AbortError'); };
-    set(state => ({ taskRuns: [{ id, type: 'office.tools', officeInput: clean, title: clean.title, instruction: clean.instruction, profileId,
-      status: 'running', createdAt: now, updatedAt: now, toolRunIds: [], artifactIds: [] }, ...state.taskRuns] }));
-    const timeout = setTimeout(() => controller.abort(), 360000);
-    try {
-      await persist(true); guard();
-      const summary = await runOfficeTools(id, clean, controller.signal, async messages => {
-        guard();
-        const round = new AbortController(), abort = () => round.abort();
-        controller.signal.addEventListener('abort', abort, { once: true });
-        const roundTimeout = setTimeout(abort, 120000);
-        try {
-          const reply = await completeToolModel(account ? null : profile!, secret?.apiKey || '', messages, round.signal, allowWebSearch);
-          guard(); if (round.signal.aborted) throw new Error('本轮模型请求已超时。'); return reply;
-        } catch (error) {
-          guard();
-          if (round.signal.aborted) throw new Error('本轮模型请求已超时；已保存成果保留。');
-          throw error;
-        } finally { clearTimeout(roundTimeout); controller.signal.removeEventListener('abort', abort); }
-      }, async ({ step, artifact }) => {
-        guard();
-        set(state => ({
-          toolRuns: [...state.toolRuns.filter(item => item.id !== step.id), step],
-          artifacts: artifact ? [artifact, ...state.artifacts] : state.artifacts,
-          taskRuns: state.taskRuns.map(task => task.id !== id ? task : { ...task, updatedAt: new Date().toISOString(),
-            toolRunIds: task.toolRunIds.includes(step.id) ? task.toolRunIds : [...task.toolRunIds, step.id], artifactIds: artifact ? [...task.artifactIds, artifact.id] : task.artifactIds }),
-        }));
-        await persist(true); guard();
-      }, allowWebSearch);
-      guard();
-      set(state => ({ taskRuns: state.taskRuns.map(task => task.id === id ? { ...task, status: 'succeeded', summary, updatedAt: new Date().toISOString() } : task) }));
-      await persist(true); guard(); return id;
-    } catch (error) {
-      if (epoch === generation && get().unlocked && get().taskRuns.find(task => task.id === id)?.status !== 'succeeded') {
-        const status = controller.signal.aborted ? 'cancelled' as const : 'failed' as const, stoppedAt = new Date().toISOString();
-        const message = controller.signal.aborted ? '任务已取消或超时；已保存成果保留。' : error instanceof Error ? error.message : '多步骤任务失败。';
-        set(state => ({ taskRuns: state.taskRuns.map(task => task.id === id ? { ...task, status, error: message, updatedAt: stoppedAt } : task),
-          toolRuns: state.toolRuns.map(tool => tool.taskId === id && tool.status === 'running' ? { ...tool, status, error: message, finishedAt: stoppedAt } : tool) }));
-        await persist();
-      }
-      throw error;
-    } finally { clearTimeout(timeout); controllers.delete(token); accountRequests.delete(token); await disconnectLocalMcpSession(id).catch(() => {}); }
-  },
+  startOfficeToolTask: executeOfficeTask,
+  resumeOfficeToolTask: (taskId, profileId, allowCloud, allowWebSearch) => executeOfficeTask(profileId, taskId, allowCloud, allowWebSearch),
   stageWorkflowDraft: definition => {
     if (!get().unlocked || !vault) return false;
     try {

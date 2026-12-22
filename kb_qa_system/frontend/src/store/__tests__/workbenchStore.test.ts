@@ -949,6 +949,7 @@ it('stops after failed checkpoint persistence and preserves the artifact without
   expect(store.getState().artifacts).toHaveLength(1);
   expect(store.getState().taskRuns[0].status).toBe('failed');
   expect(completeToolModel).toHaveBeenCalledTimes(1);
+  await expect(store.getState().resumeOfficeToolTask(store.getState().taskRuns[0].id, profile.id, false)).rejects.toThrow('重试本机保存');
   spy.mockRestore(); await store.getState().retryStorage();
   await store.getState().lock(); await store.getState().unlock(password);
   expect(store.getState().artifacts).toHaveLength(1);
@@ -983,4 +984,54 @@ it('keeps completed tool outputs but marks an interrupted task on vault lock, wi
   await store.getState().unlock(password);
   expect(store.getState().taskRuns[0].status).toBe('interrupted'); expect(store.getState().artifacts).toHaveLength(1);
   expect(completeToolModel).toHaveBeenCalledTimes(2);
+});
+
+it('continues the same encrypted task without replaying exports or leaking manual versions into the model transcript', async () => {
+  vi.mocked(completeToolModel).mockResolvedValueOnce(documentToolReply).mockRejectedValueOnce(new Error('offline'));
+  await expect(store.getState().startOfficeToolTask(profile.id, officeInput, false)).rejects.toThrow('offline');
+  const original = store.getState().artifacts[0];
+  const edited = await store.getState().saveArtifactVersion(original.id, '# 仅限人工校对');
+  vi.mocked(exportDocx).mockResolvedValue({ bytes: new ArrayBuffer(12), warnings: [], converterVersion: 'fixture' });
+  await store.getState().exportArtifactDocx(edited);
+  const task = store.getState().taskRuns[0];
+  await store.getState().lock(); await store.getState().unlock(password);
+  vi.mocked(completeToolModel).mockImplementationOnce(async (_profile, _key, messages) => {
+    expect(messages.map(item => item.role)).toEqual(['system', 'user', 'assistant', 'tool']);
+    expect(JSON.stringify(messages)).not.toMatch(/仅限人工校对|export-docx/);
+    expect(JSON.parse(messages.at(-1)!.content!).artifact_id).toBe(original.id);
+    return { content: null, tool_calls: [{ ...documentToolReply.tool_calls[0], id: 'another-id' }] };
+  }).mockResolvedValueOnce({ content: '续跑已完成', tool_calls: [] });
+  expect(await store.getState().resumeOfficeToolTask(task.id, profile.id, false)).toBe(task.id);
+  const { taskRuns, toolRuns, artifacts } = store.getState();
+  expect(taskRuns).toEqual([expect.objectContaining({ id: task.id, createdAt: task.createdAt, status: 'succeeded', summary: '续跑已完成', artifactIds: [original.id, edited] })]);
+  expect(taskRuns[0].toolRunIds.slice(0, task.toolRunIds.length)).toEqual(task.toolRunIds);
+  expect(artifacts).toHaveLength(2); expect(exportDocx).toHaveBeenCalledTimes(1);
+  const reuse = toolRuns.find(step => step.officeReusedFrom)!;
+  expect(reuse.outputArtifactId).toBe(original.id);
+  const backup = { profiles: [], conversations: [], taskRuns, toolRuns, artifacts };
+  await expect(validateVaultBackup(backup)).resolves.toBeDefined();
+  const invalid = structuredClone(backup);
+  invalid.toolRuns.find(step => step.officeReusedFrom)!.officeReusedFrom = 'wrong-record';
+  await expect(validateVaultBackup(invalid)).rejects.toThrow('备份内容无效');
+  await expect(store.getState().resumeOfficeToolTask(task.id, profile.id, false)).rejects.toThrow('仅失败');
+  expect(completeToolModel).toHaveBeenCalledTimes(4);
+});
+
+it('requires new cloud consent, verifies file content before sending, and admits only one concurrent resume', async () => {
+  vi.mocked(completeToolModel).mockResolvedValueOnce(documentToolReply).mockRejectedValueOnce(new Error('offline'));
+  await expect(store.getState().startOfficeToolTask(profile.id, officeInput, false)).rejects.toThrow('offline');
+  const id = store.getState().taskRuns[0].id, files = store.getState().artifacts;
+  login();
+  await store.getState().saveProfile({ ...profile, mode: 'relay', baseUrl: 'https://models.example/v1' }, 'fixture-key');
+  const resume = (consent: boolean) => store.getState().resumeOfficeToolTask(id, profile.id, consent);
+  await expect(resume(false)).rejects.toThrow('明确授权');
+  store.setState({ artifacts: [{ ...files[0], content: 'changed' }] });
+  await expect(resume(true)).rejects.toThrow('校验失败');
+  store.setState({ artifacts: files });
+  expect(completeToolModel).toHaveBeenCalledTimes(2);
+  vi.mocked(completeToolModel).mockResolvedValueOnce({ content: '完成', tool_calls: [] });
+  const outcomes = await Promise.allSettled([resume(true), resume(true)]);
+  expect(outcomes.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+  expect(completeToolModel).toHaveBeenCalledTimes(3);
+  expect(store.getState().taskRuns).toHaveLength(1);
 });

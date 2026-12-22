@@ -1,3 +1,5 @@
+import { officeCheckpoint } from '@/officeTasks/officeCheckpoint';
+import { OFFICE_TOOL_NAMES } from '@/officeTasks/toolProtocol';
 import { validateEditorProjects } from './editorProjects';
 import { vaultImageBytes } from './vaultAssets';
 import { validateImageStudio, validateImageTasks } from '@/officeTasks/composition';
@@ -55,7 +57,9 @@ const workflowSchedule: Check = value => { validateWorkflowSchedule(value); };
 const task = obj({ id, type: one('document.generate-markdown', 'chart.generate', 'office.tools', 'workflow.run'), workflow: optional(obj({ definition: workflow, input: workflowInput })), officeInput: optional(obj({ ...documentInput, csv: optional(str(100000)) })), chartInput: optional(chartInput), chartReview: optional(chartReview), summary: optional(str(1_000_000)),
   title: str(1000), profileId: str(200), instruction: str(10000), outputFormat: optional(one('markdown', 'html', 'docx', 'pptx', 'xlsx', 'xls')), sourceName: optional(str(255)), sourceContent: optional(str(100000)), referenceImages: optional(arr(originalImage, MAX_IMAGES_PER_TASK)), status, createdAt: date, updatedAt: date, error: optional(str(100000)), toolRunIds: arr(id, 300), artifactIds: arr(id, 50), resumedFromTaskId: optional(id), resumeFromNodeId: optional(id) });
 const finishReason = optional(one('stop', 'length', 'content_filter', 'tool_calls', 'unknown'));
+const officeCall = obj({ id: str(100, 1), type: one('function'), function: obj({ name: one(...OFFICE_TOOL_NAMES), arguments: str(100000) }) });
 const tool = obj({ id, taskId: id, workflowNodeId: optional(id), finishReason, tool: one('agent.capability', 'model.complete', 'workflow.condition', 'workflow.build_presentation', 'workflow.export_file', 'workflow.function', 'workflow.trigger', 'workflow.loop-iteration', 'document.edit', 'document.restore', 'document.export-docx', 'document.export-pptx', 'document.export-xlsx', 'document.export-xls', 'chart.check', 'chart.render', 'model.tools', 'office.inspect_csv', 'office.render_chart', 'office.create_document', 'office.search_wikipedia'),
+  officeCalls: optional(arr(officeCall, 4)), officeReusedFrom: optional(id), searchAttempted: optional(bool),
   callId: optional(id), arguments: optional(str(1_000_000)), result: optional(str(1_000_000)), sourceArtifactId: optional(id), previousArtifactId: optional(id), outputArtifactId: optional(id), outputSha256: optional(hash), outputName: optional(str(300)), converterVersion: optional(str(100)), warnings: optional(arr(str(10000), 100)), status, model: optional(str(1000)), startedAt: date, finishedAt: optional(date), error: optional(str(100000)) });
 const artifact = obj({ id, taskId: id, finishReason, kind: one('markdown', 'svg'), version: num(50, 1), parentArtifactId: optional(id), restoredFromArtifactId: optional(id), name: str(300, 1), mimeType: one('text/markdown', 'image/svg+xml'), content: str(1_000_001), sha256: hash, createdAt: date });
 const itemInput = { kind: one('note', 'todo'), title: str(120), content: str(20000), tags: arr(str(30), 8), status: optional(one('open', 'done', 'cancelled')), priority: optional(one('normal', 'high', 'low')), dueAt: optional(nullable(date)) };
@@ -151,6 +155,11 @@ export async function validateVaultBackup(value: unknown): Promise<VaultData> {
       if ((t.type === 'workflow.run') !== Boolean(t.workflow)) fail();
       if (t.chartReview && (t.type !== 'chart.generate' || !data.profiles.some(profile => profile.id === t.chartReview!.profileId)
         || !t.artifactIds.some(artifactId => artifacts.get(artifactId)?.sha256 === t.chartReview!.artifactSha256))) fail();
+      const recordedPlans = t.toolRunIds.some(id => {
+        const step = tools.get(id);
+        return step && (step.officeCalls || step.officeReusedFrom || step.searchAttempted !== undefined);
+      });
+      if (recordedPlans) officeCheckpoint(t, tools, artifacts);
       if (t.workflow) {
         if (t.resumeFromNodeId && !t.workflow.definition.nodes.some(node => node.id === t.resumeFromNodeId)) fail();
         const steps = t.toolRunIds.map(id => tools.get(id)).filter(step => step?.workflowNodeId);

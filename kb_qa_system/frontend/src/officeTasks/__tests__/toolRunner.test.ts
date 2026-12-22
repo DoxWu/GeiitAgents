@@ -1,5 +1,7 @@
 import { webcrypto } from 'node:crypto';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import { prepareOfficeResume } from '../officeCheckpoint';
+import type { TaskRun, ToolRun, WorkArtifact } from '@/types/workbench';
 import { executeOfficeTool, runOfficeTools, type ToolCheckpoint } from '../toolRunner';
 import { normalizeToolReply, validateToolMessages, type ToolCall, type ToolMessage, type ToolReply } from '../toolProtocol';
 const input = { title: '报告', instruction: '检查 CSV，绘制图表并写报告', csv: '月份,销售额\n一月,120\n二月,180' };
@@ -154,4 +156,82 @@ it('checks the transcript for missing, orphaned or repeated tool results', () =>
   expect(() => validateToolMessages(valid)).not.toThrow();
   expect(() => validateToolMessages([...valid, modelMessage])).toThrow('重复');
   expect(normalizeToolReply({ content: 'ok', debug: 'fixture-secret' })).toEqual({ content: 'ok', tool_calls: [] });
+});
+
+function journal() {
+  const records = new Map<string, ToolRun>(), files: WorkArtifact[] = [];
+  const task: TaskRun = { id: 'task', type: 'office.tools', title: input.title, instruction: input.instruction, officeInput: input,
+    createdAt: '', updatedAt: '', status: 'interrupted', profileId: 'fixture', toolRunIds: [], artifactIds: [] };
+  const save = async ({ step, artifact }: ToolCheckpoint) => {
+    if (!records.has(step.id)) task.toolRunIds.push(step.id);
+    records.set(step.id, step);
+    if (artifact) { files.push(artifact); task.artifactIds.push(artifact.id); }
+  };
+  return { records, files, task, save, restore: () => prepareOfficeResume(task, [...records.values()], files) };
+}
+
+it('resumes pending tools in order after a mid-round stop, then finalizes an already saved summary locally', async () => {
+  const j = journal(), stop = new AbortController();
+  const first = vi.fn().mockResolvedValue(reply(doc(), call('csv', 'inspect_csv', {})));
+  await expect(runOfficeTools('task', input, stop.signal, first, async event => {
+    await j.save(event); if (event.artifact) stop.abort();
+  })).rejects.toMatchObject({ name: 'AbortError' });
+  const saved = j.restore();
+  expect(saved.pending.map(c => c.id)).toEqual(['csv']);
+  const model = vi.fn(async (messages: ToolMessage[]) => {
+    validateToolMessages(messages);
+    expect(messages.slice(-2).map(message => message.tool_call_id)).toEqual(['doc', 'csv']);
+    expect(JSON.parse(messages.at(-1)!.content!).rows[1][1]).toBe('180');
+    return { content: '完成', tool_calls: [] };
+  });
+  await runOfficeTools('task', input, new AbortController().signal, model, j.save, false, saved);
+  expect(j.files).toHaveLength(1);
+  expect(await runOfficeTools('task', input, new AbortController().signal, model, j.save, false, j.restore())).toBe('完成');
+  expect(model).toHaveBeenCalledTimes(1);
+});
+
+it('does not repeat an in-flight search under another ID, including after another restart', async () => {
+  const j = journal(), stop = new AbortController(), search = (id: string) => call(id, 'search_wikipedia', { query: '甲' });
+  vi.stubGlobal('fetch', vi.fn(async () => { stop.abort(); throw new DOMException('cancelled', 'AbortError'); }));
+  await expect(runOfficeTools('task', input, stop.signal, vi.fn().mockResolvedValue(reply(search('s1'), doc())), j.save, true)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(j.restore().searches).toBe(1);
+  const model = vi.fn().mockImplementationOnce(async (messages: ToolMessage[]) => {
+    validateToolMessages(messages);
+    expect(messages.at(-2)?.content).toContain('未重复联网');
+    return reply(search('new-id'));
+  }).mockRejectedValueOnce(new Error('offline'));
+  await expect(runOfficeTools('task', input, new AbortController().signal, model, j.save, true, j.restore())).rejects.toThrow('offline');
+  expect(j.restore().searches).toBe(1);
+  await runOfficeTools('task', input, new AbortController().signal, vi.fn().mockResolvedValueOnce(reply(search('third')))
+    .mockResolvedValueOnce({ content: '完成', tool_calls: [] }), j.save, true, j.restore());
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(j.files).toHaveLength(1);
+});
+
+it.each([true, false])('keeps historical search data with search permission now %s and honors cumulative limits', async allow => {
+  const j = journal(), search = (id: string) => call(id, 'search_wikipedia', { query: id });
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ query: { search: [{ title: '已保存摘要', snippet: '资料' }] } }))));
+  const model = vi.fn().mockResolvedValueOnce(reply(search('a'), doc(), search('b'))).mockRejectedValueOnce(new Error('offline'));
+  await expect(runOfficeTools('task', input, new AbortController().signal, model, j.save, true)).rejects.toThrow('offline');
+  const finish = vi.fn().mockImplementationOnce(async (messages: ToolMessage[]) => {
+    validateToolMessages(messages);
+    expect(JSON.stringify(messages)).toContain('已保存摘要');
+    expect(messages.flatMap(m => m.tool_calls ?? []).map(c => c.id)).toEqual(allow ? ['a', 'doc', 'b'] : ['doc']);
+    return reply({ ...search('a'), id: 'same' }, search('c'), search('d'));
+  }).mockResolvedValueOnce({ content: '完成', tool_calls: [] });
+  await runOfficeTools('task', input, new AbortController().signal, finish, j.save, allow, j.restore());
+  expect(fetch).toHaveBeenCalledTimes(allow ? 3 : 2);
+  expect(j.restore().searches).toBe(allow ? 3 : 2);
+  expect([...j.records.values()].find(step => step.callId === 'same')?.officeReusedFrom).toBeTruthy();
+});
+
+it('recovers complete old call counts but refuses to guess missing legacy arguments', async () => {
+  const j = journal();
+  const model = vi.fn().mockResolvedValueOnce(reply(doc())).mockRejectedValueOnce(new Error('offline'));
+  await expect(runOfficeTools('task', input, new AbortController().signal, model, j.save)).rejects.toThrow('offline');
+  const step = j.records.get(j.task.toolRunIds[0])!;
+  delete step.officeCalls; step.result = '模型提出 1 个工具调用。';
+  expect(j.restore().outputs).toEqual(j.files);
+  step.result = '模型提出 2 个工具调用。';
+  expect(() => j.restore()).toThrow('旧版任务');
 });

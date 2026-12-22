@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import type { TaskRun, TaskStatus, WorkArtifact } from '@/types/workbench';
 import { useWorkbenchFence } from '@/hooks/useWorkbenchFence';
+import { OfficeResume } from './OfficeResume';
 import { WorkflowFiles } from './WorkflowFiles';
 import { downloadRunFile, saveRunSlides } from './runFileActions';
 import { artifactSeries } from '@/officeTasks/artifactSeries';
@@ -49,7 +50,7 @@ function Combine({ task, artifacts }: { task: TaskRun; artifacts: WorkArtifact[]
   </fieldset>;
 }
 
-export function LongTaskRuns({ open }: { open:(task: TaskRun) => void }) {
+export function LongTaskRuns({ open, active = true }: { active?: boolean; open:(task: TaskRun) => void }) {
   const { taskRuns, artifacts, toolRuns, cancelTask } = useWorkbenchStore();
   const [query, setQuery] = useState(''), [filter, setFilter] = useState('');
   const tasks = taskRuns.filter(t => (t.type === 'workflow.run' || t.type === 'office.tools') && (!filter || t.status === filter)
@@ -68,6 +69,7 @@ export function LongTaskRuns({ open }: { open:(task: TaskRun) => void }) {
         {task.error && <p className="break-all text-sm text-danger">{task.error}</p>}
         <div className="flex flex-wrap gap-2"><button className="work-command" onClick={() => open(task)}>查看步骤与成果</button>
           {task.status === 'running' && <button className="work-command" onClick={() => cancelTask(task.id)}>停止任务</button>}</div>
+        {active && <OfficeResume key={task.status} task={task} />}
         {task.type === 'workflow.run' && task.status !== 'running' && <WorkflowFiles task={task} steps={toolRuns} />}
         {task.status !== 'running' && latest.length > 0 && <details><summary className="cursor-pointer text-sm">将成果组合为演示</summary>
           <Combine key={latest.map(a => a.id).join(':')} task={task} artifacts={latest} /></details>}

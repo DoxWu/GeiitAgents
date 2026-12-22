@@ -41,6 +41,6 @@ export function ToolArtifact({ artifact, versions, running }: { artifact: WorkAr
       {artifact.kind === 'markdown' && <button className="work-command" disabled={busy || running} onClick={() => void docx()}>{busy ? '正在导出…' : '导出 Word'}</button>}
       {versions && artifact.kind === 'markdown' && <button className="work-command" disabled={busy || running} aria-expanded={manageVersions} onClick={() => setManageVersions(current => !current)}>{manageVersions ? '关闭版本管理' : '编辑与版本管理'}</button>}</div>
     {error && <p role="status" className="text-sm">{error}</p>}
-    {manageVersions && versions && !running && <DocumentArtifact versions={versions} />}
+    {manageVersions && versions && <fieldset hidden={running} disabled={running} className="min-w-0"><DocumentArtifact versions={versions} /></fieldset>}
   </section>;
 }

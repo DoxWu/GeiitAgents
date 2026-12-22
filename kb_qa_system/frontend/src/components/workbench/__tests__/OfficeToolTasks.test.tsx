@@ -15,7 +15,7 @@ vi.mock('@/officeTasks/pdfImport', () => ({ importPdfReference: vi.fn() }));
 vi.mock('@/store/workbenchStore', async () => {
   const { create } = await import('zustand');
   return { ACCOUNT_MODEL_ID: 'account', useWorkbenchStore: create(() => ({ profiles: [], accountModel: null, taskRuns: [], toolRuns: [], artifacts: [], storageError: null,
-    startOfficeToolTask: vi.fn(), cancelTask: vi.fn(), removeTask: vi.fn(), retryStorage: vi.fn() })) };
+    startOfficeToolTask: vi.fn(), resumeOfficeToolTask: vi.fn(), cancelTask: vi.fn(), removeTask: vi.fn(), retryStorage: vi.fn() })) };
 });
 vi.mock('@/store/authStore', async () => {
   const { create } = await import('zustand');
@@ -113,4 +113,32 @@ it.each(['edit', 'unmount'] as const)('ignores late file contents after %s', asy
   await act(async () => finish(new TextEncoder().encode('迟到的文件内容').buffer));
   if (reason === 'edit') expect(screen.getByLabelText('参考材料（可选）')).toHaveValue('用户新输入');
   expect(store.getState().startOfficeToolTask).not.toHaveBeenCalled();
+});
+
+it('keeps resume consent separate from new tasks and clears it on connection changes, closing and submitting', async () => {
+  const input = { title: '原任务', instruction: '写总结', sourceContent: '原始资料' };
+  const now = new Date().toISOString();
+  store.setState({ taskRuns: [{ ...input, type: 'office.tools', officeInput: input, id: 'old', status: 'interrupted', profileId: 'missing',
+    createdAt: now, updatedAt: now, toolRunIds: [], artifactIds: [] }] });
+  const page = render(<OfficeToolTasks />);
+  fireEvent.click(screen.getByLabelText(/允许本次最多 6 轮请求/));
+  fireEvent.click(screen.getByRole('button', { name: '从断点续跑' }));
+  const submit = () => screen.getByRole('button', { name: '继续原任务' });
+  expect(submit()).toBeDisabled();
+  const choose = () => fireEvent.change(screen.getByLabelText('续跑模型'), { target: { value: 'cloud' } });
+  choose(); expect(submit()).toBeDisabled();
+  const cloud = () => screen.getByLabelText(/允许本次续跑发送/);
+  const search = () => screen.getByLabelText(/允许本次续跑将搜索词/);
+  fireEvent.click(cloud()); fireEvent.click(search());
+  expect(submit()).toBeEnabled();
+  act(() => store.setState({ profiles: [{ ...store.getState().profiles[0], model: 'changed' }] }));
+  expect(submit()).toBeDisabled(); expect(search()).not.toBeChecked();
+  fireEvent.click(cloud()); fireEvent.click(search()); fireEvent.click(screen.getByRole('button', { name: '收起续跑选项' }));
+  fireEvent.click(screen.getByRole('button', { name: '从断点续跑' })); choose();
+  expect(submit()).toBeDisabled(); expect(search()).not.toBeChecked();
+  fireEvent.click(cloud()); await act(async () => fireEvent.click(submit()));
+  expect(store.getState().resumeOfficeToolTask).toHaveBeenCalledWith('old', 'cloud', true, false);
+  expect(store.getState().startOfficeToolTask).not.toHaveBeenCalled(); expect(cloud()).not.toBeChecked();
+  fireEvent.click(cloud()); page.rerender(<OfficeToolTasks active={false} />); page.rerender(<OfficeToolTasks />);
+  expect(screen.queryByRole('button', { name: '继续原任务' })).toBeNull();
 });
