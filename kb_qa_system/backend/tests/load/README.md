@@ -2,6 +2,16 @@
 
 > 本目录包含 GeiIt企业知识库后端 API 的 Locust 负载测试脚本，用于验证系统在高并发场景下的稳定性和响应速度。
 
+## 独立队列验收（无需 Locust 或真实模型）
+
+在后端测试环境中使用专门创建的本机 Redis、PostgreSQL/pgvector 和合成配置。设置 `TEST_QUEUE_REDIS_PORT` 为隔离 Redis 的回环端口；`GEIIT_OPS_TEST_ADMIN_URL` 指向一次性集群的 `ops_test` 角色，需要建库权限。不要使用业务库。设置 `TEST_QUEUE_MIX_SECONDS=60` 后从 backend 运行：
+
+```bash
+python -m pytest -s tests/test_fair_model_queue.py tests/test_fair_queue_processes.py tests/test_queue_database.py tests/test_concurrency_controls.py
+```
+
+持续负载使用两个独立进程共享 3 个通用模型名额。用户 1 借满后，7 条长任务循环补交；用户 2–4 各 1 条短任务，结束 20 ms 后再提交。两类模拟执行分别等待 600/60 ms。P50、P95、最大等待按获配样本计算，包含窗口结束后才获配的尾部请求，`completed_in_window` 只计窗口内执行完毕的请求；初始占位不计入。每个完整 10 秒区间每个用户至少完成一项，同时检查无超配、租约标识不重复、无排队残留。独立用例覆盖满队、取消、单连接数据库和双线程 Celery 文档重试。该测试不衡量供应商吞吐或生产 HTTP 容量。
+
 ---
 
 ## 目录

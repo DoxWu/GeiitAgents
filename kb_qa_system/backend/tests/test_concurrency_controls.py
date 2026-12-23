@@ -1,4 +1,5 @@
 import asyncio
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -311,6 +312,81 @@ def test_batch_document_task_dispatches_individually_with_admission(queue_db, mo
     assert dispatched == [documents[0].id, documents[1].id]
     assert queue_db.get(Document, documents[0].id).status == "processing"
     assert queue_db.get(Document, documents[2].id).status == "failed"
+
+
+def test_document_retry_keeps_admission_until_exhaustion(queue_db, monkeypatch):
+    install_admission_lock(monkeypatch)
+    monkeypatch.setattr(document_queue.settings, "DOCUMENT_MAX_OUTSTANDING_PER_USER", 1)
+    factory = sessionmaker(bind=queue_db.get_bind(), expire_on_commit=False)
+    monkeypatch.setattr(document_tasks, "SessionLocal", factory)
+    task = document_tasks.process_document_task
+    monkeypatch.setattr(task, "max_retries", 1)
+    row = add_document(queue_db, 1)
+    attempts = []
+
+    def fail(**_kwargs):
+        attempts.append(task.request.retries)
+        if task.request.retries:
+            raise RuntimeError("synthetic failure")
+        return SimpleNamespace(processing_step="failed", quality_issues=["synthetic"])
+
+    fake = SimpleNamespace(compute_file_hash=lambda _: None, process=fail)
+    monkeypatch.setitem(
+        sys.modules,
+        "app.services.document_pipeline.pipeline",
+        SimpleNamespace(get_document_pipeline=lambda: fake),
+    )
+
+    def backoff(**_kwargs):
+        # Observe the same state that an upload would see before retry delivery.
+        queue_db.refresh(row)
+        assert (row.status, row.processing_step, row.error_message) == (
+            "processing",
+            "queued",
+            None,
+        )
+        with pytest.raises(HTTPException) as denied:
+            document_queue.acquire_document_admission(queue_db, 1)
+        assert denied.value.status_code == 429
+        return 0
+
+    monkeypatch.setattr(document_tasks, "get_exponential_backoff_interval", backoff)
+    result = task.apply(args=(row.id,), task_id="job", throw=False)
+    assert result.failed() and attempts == [0, 1]
+    queue_db.refresh(row)
+    assert row.status == "failed" and row.processing_step == "failed"
+    document_queue.acquire_document_admission(queue_db, 1).release()
+
+
+def test_document_retry_publish_failure_and_stale_delivery(queue_db, monkeypatch):
+    from celery.exceptions import Reject
+
+    factory = sessionmaker(bind=queue_db.get_bind(), expire_on_commit=False)
+    monkeypatch.setattr(document_tasks, "SessionLocal", factory)
+    row = add_document(queue_db, 1)
+    task = document_tasks.process_document_task
+
+    def fail():
+        raise RuntimeError("synthetic failure")
+
+    def reject(**_kwargs):
+        raise Reject("broker unavailable", requeue=False)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "app.services.document_pipeline.pipeline",
+        SimpleNamespace(get_document_pipeline=fail),
+    )
+    monkeypatch.setattr(task, "retry", reject)
+    task.apply(args=(row.id,), task_id="original", throw=False)
+    queue_db.refresh(row)
+    assert row.status == "failed"
+    row.status, row.task_id = "processing", "replacement"
+    queue_db.commit()
+    result = task.apply(args=(row.id,), task_id="original", retries=1)
+    assert result.result["status"] == "superseded"
+    queue_db.refresh(row)
+    assert (row.status, row.task_id) == ("processing", "replacement")
 
 
 def test_streaming_rag_offloads_sync_retrieval_and_postprocessing(monkeypatch):

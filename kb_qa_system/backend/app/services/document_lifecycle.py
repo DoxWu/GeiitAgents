@@ -1,7 +1,23 @@
 """Switch an indexed replacement inside the final document transaction."""
 from datetime import datetime
+from pathlib import Path
 
 from app.models import Document, DocumentChunk
+
+
+def uploaded_file(stored: str, upload_dir: str) -> Path | None:
+    """Preserve subdirectories and never substitute another file with the same name."""
+    try:
+        root = Path(upload_dir).resolve(strict=True)
+        path = Path(stored)
+        if path.parent == Path('.'):
+            path = root / path
+        resolved = path.resolve(strict=True)
+        if resolved.is_relative_to(root) and resolved.is_file() and not path.is_symlink():
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
 
 
 def activate_replacement(db, document):

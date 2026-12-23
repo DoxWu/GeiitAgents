@@ -57,12 +57,16 @@ redis_client = redis.Redis(connection_pool=redis_pool)
     创建异步 Redis 客户端，用于 FastAPI 异步路由。
     异步客户端不会阻塞事件循环，性能更好。
 """
-async_redis_pool = aioredis.ConnectionPool.from_url(
-    settings.REDIS_URL,
-    decode_responses=True,
-    max_connections=50,
-    health_check_interval=30,
-)
+def create_async_pool(url: str) -> aioredis.BlockingConnectionPool:
+    # 128 个候补者可同时轮询或撤销，不应因 50 条连接短暂用完而直接失败。
+    # 只挂起等待连接的协程，连接和命令本身也有限时。
+    return aioredis.BlockingConnectionPool.from_url(
+        url, decode_responses=True, max_connections=50, timeout=1,
+        socket_connect_timeout=3, socket_timeout=5, health_check_interval=30,
+    )
+
+
+async_redis_pool = create_async_pool(settings.REDIS_URL)
 
 # 异步 Redis 客户端实例
 async_redis_client = aioredis.Redis(connection_pool=async_redis_pool)
@@ -595,7 +599,7 @@ end
             return False
 
     @staticmethod
-    def close() -> None:
+    async def close() -> None:
         """
         关闭 Redis 连接池（C-10 修复）
 
@@ -615,7 +619,7 @@ end
         示例：
             # main.py lifespan
             yield
-            RedisManager.close()  # 释放 Redis 连接
+            await RedisManager.close()  # 释放 Redis 连接
         """
         try:
             redis_pool.disconnect()
@@ -623,7 +627,7 @@ end
         except Exception as e:
             logger.error(f"关闭 Redis 同步连接池失败: {e}")
         try:
-            async_redis_pool.disconnect()
+            await async_redis_pool.disconnect()
             logger.info("Redis 异步连接池已关闭")
         except Exception as e:
             logger.error(f"关闭 Redis 异步连接池失败: {e}")

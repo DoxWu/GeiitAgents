@@ -27,7 +27,7 @@ from datetime import datetime
 from app.core.database import get_db
 from app.core.config import settings
 from app.core.rate_limit import rate_limit
-from app.services.request_concurrency import concurrency_limit
+from app.services.request_concurrency import chat_request_limit
 from app.core.redis import RedisManager, RedisKeys
 from app.api.deps import get_current_active_user
 from app.models.user import User
@@ -78,10 +78,7 @@ def _scoped_documents(db: Session, user: User, scope: str) -> list[int] | None:
     # 作用：防止单用户高频调用 LLM，控制成本和资源消耗
     dependencies=[
         Depends(rate_limit("ask", per_minute=settings.RATE_LIMIT_ASK_PER_MINUTE)),
-        Depends(concurrency_limit("chat", queue=True, per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
-                                   global_limit=settings.CHAT_MAX_CONCURRENT_GLOBAL), scope="request"),
-        Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
-                                   global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
+        Depends(chat_request_limit(), scope="request"),
     ],
 )
 def ask_question(
@@ -357,10 +354,7 @@ def ask_question(
     # 作用：与非流式接口共享限流配额，防止单用户高频调用 LLM
     dependencies=[
         Depends(rate_limit("ask", per_minute=settings.RATE_LIMIT_ASK_PER_MINUTE)),
-        Depends(concurrency_limit("chat", queue=True, per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
-                                   global_limit=settings.CHAT_MAX_CONCURRENT_GLOBAL), scope="request"),
-        Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
-                                   global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
+        Depends(chat_request_limit(), scope="request"),
     ],
 )
 def ask_question_stream(
@@ -714,10 +708,7 @@ def ask_question_stream(
     # 限流：复用 ask 限流配额
     dependencies=[
         Depends(rate_limit("ask", per_minute=settings.RATE_LIMIT_ASK_PER_MINUTE)),
-        Depends(concurrency_limit("chat", queue=True, per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
-                                   global_limit=settings.CHAT_MAX_CONCURRENT_GLOBAL), scope="request"),
-        Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
-                                   global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
+        Depends(chat_request_limit(), scope="request"),
     ],
 )
 def regenerate_answer_stream(

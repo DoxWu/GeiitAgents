@@ -1083,6 +1083,7 @@ def reprocess_document(
         document.processing_step = "queued"
         document.processing_progress = 0
         document.error_message = None
+        document.task_id = None
         queue_admission_token.ensure_valid()
         db.commit()
         db.refresh(document)
@@ -1096,8 +1097,9 @@ def reprocess_document(
         task = reprocess_document_task.delay(document_id)
     except Exception as e:
         logger.error(f"触发重新处理任务失败: {e}")
-        document.status = "failed"
-        document.error_message = "任务触发失败，请稍后重试"
+        db.query(Document).filter(Document.id == document_id, Document.task_id.is_(None)).update(
+            {"status": "failed", "processing_step": "failed", "error_message": "任务触发失败，请稍后重试"}
+        )
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1105,7 +1107,10 @@ def reprocess_document(
         ) from None
 
     try:
-        document.task_id = task.id
+        # 快速 worker 可能已经把所有权移交给子任务，不用父任务 ID 覆盖它。
+        db.query(Document).filter(Document.id == document_id, Document.task_id.is_(None)).update(
+            {"task_id": task.id}
+        )
         db.commit()
         db.refresh(document)
     except Exception as e:
@@ -1357,11 +1362,10 @@ def get_document_content(
             detail={"error": {"code": "DOCUMENT_NOT_FOUND", "message": "文档不存在"}}
         )
 
-    # 拼接绝对路径（防路径遍历：只用 basename，忽略任何路径前缀）
-    # 作用：document.file_path 存储的是相对路径，通过 basename 提取文件名后与 UPLOAD_DIR 拼接
-    #       防止恶意构造的 file_path 访问上传目录外的文件
-    file_abs_path = os.path.join(settings.UPLOAD_DIR, os.path.basename(document.file_path))
-    if not os.path.exists(file_abs_path):
+    from app.services.document_lifecycle import uploaded_file
+
+    file_abs_path = uploaded_file(document.file_path, settings.UPLOAD_DIR)
+    if file_abs_path is None:
         # 修复问题2：原始文件不存在时（如 Docker volume 重建、迁移导致文件丢失），
         # 回退到数据库中的 document.content（流水线已清洗的全文内容），避免 404 错误。
         # 前端通过 Content-Type: text/plain 识别回退内容，对 PDF 改用 <pre> 展示而非 iframe。

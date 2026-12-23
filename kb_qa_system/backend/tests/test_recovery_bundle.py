@@ -58,6 +58,32 @@ def test_authenticated_roundtrip_and_exclusive_backup_output(archive, tmp_path):
     assert encrypted.read_bytes() == before
 
 
+def test_legacy_cleanup_never_targets_the_original_or_a_same_named_file(tmp_path):
+    from app.services.document_lifecycle import uploaded_file
+
+    source, target = tmp_path / "old", tmp_path / "new"
+    source.mkdir()
+    target.mkdir()
+    for folder in (source, target):
+        (folder / "report.txt").write_text("fixture", encoding="utf-8")
+    assert uploaded_file(str(source / "report.txt"), str(target)) is None
+    assert uploaded_file(str(target / "missing/report.txt"), str(target)) is None
+    assert uploaded_file("report.txt", str(target)) == (target / "report.txt").resolve()
+
+
+def test_long_target_path_fails_before_database_or_workspace(archive, tmp_path, monkeypatch):
+    cfg, encrypted, _, _ = archive
+    destination = tmp_path / "restored"
+    # A portable nested source tree may exceed the DB limit after relocation.
+    manifest = archive[2]
+    manifest["documents"][0]["file"] = "uploads/" + ("x" * 165 + "/") * 3 + "report.txt"
+    monkeypatch.setattr(bundle, "_unpack", lambda *_: manifest)
+    monkeypatch.setattr(bundle, "verify_dump", lambda *_: pytest.fail("must not contact database"))
+    with pytest.raises(OpsError, match="database limit"):
+        bundle.restore_bundle(cfg, encrypted, destination, writers_stopped=True)
+    assert not destination.exists()
+
+
 @pytest.mark.parametrize(
     "failure", ["key", "source", "flip", "truncate", "terminal", "append", "length", "budget"]
 )
@@ -227,6 +253,7 @@ def test_cli_never_prints_native_errors_or_configuration(capsys, monkeypatch, tm
 
 def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, monkeypatch):  # noqa: F811
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -239,6 +266,7 @@ def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, m
     from app.core.config import settings
     from app.models import Document, DocumentChunk, Todo, User
     from app.services import rag_chain, vector_store
+    from app.tasks import document_tasks
 
     cfg, target = live
     cfg = seeded(cfg)
@@ -248,7 +276,10 @@ def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, m
     (uploads / "report.txt").write_text(
         "Orion reimbursement deadline is seven days.", encoding="utf-8"
     )
-    (uploads / "guide.pdf").write_bytes(b"%PDF-1.7\nsynthetic-download-fixture\n%%EOF")
+    (uploads / "guide.pdf").write_bytes(b"different file with the same basename")
+    (uploads / "manuals").mkdir()
+    (uploads / "manuals/guide.pdf").write_bytes(b"%PDF-1.7\nsynthetic-download-fixture\n%%EOF")
+    (uploads / "retired.txt").write_bytes(b"retired source")
     (uploads / "images_1").mkdir()
     (uploads / "images_1/image.png").write_bytes(b"synthetic-derived-image")
     configuration = app_root / "runtime.env"
@@ -287,13 +318,26 @@ def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, m
                 file_name="guide.pdf",
                 file_type="pdf",
                 file_size=45,
-                file_path="uploads/guide.pdf",
+                file_path="uploads/manuals/guide.pdf",
                 status="completed",
+            )
+            interrupted = []
+            for status in ("pending", "processing"):
+                name = f"{status}.txt"
+                (uploads / name).write_bytes(b"interrupted")
+                interrupted.append(Document(
+                    user_id=user.id, title=status, file_name=name, file_type="txt", file_size=11,
+                    file_path=str(uploads / name), status=status, processing_progress=35,
+                    task_id=f"old-{status}", processing_step="queued" if status == "pending" else "parsing",
+                ))
+            retired = Document(
+                user_id=user.id, title="Retired", file_name="retired.txt", file_type="txt", file_size=14,
+                file_path=str(uploads / "retired.txt"), status="deleted", is_deleted=True,
             )
             todo = Todo(
                 user_id=user.id, title="Complete recovery check", content="synthetic open task"
             )
-            session.add_all([doc, pdf, todo])
+            session.add_all([doc, pdf, todo, *interrupted, retired])
             session.flush()
             session.add(
                 DocumentChunk(
@@ -315,16 +359,17 @@ def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, m
             writers_stopped=True,
             app_root=app_root,
         )
-        assert result == {"status": "created", "documents": 2, "uploads": 3, "config_files": 1}
+        assert result == {"status": "created", "documents": 4, "uploads": 7, "config_files": 1}
         assert bundle.verify_bundle(cfg, encrypted)["status"] == "verified"
         assert b"synthetic-restore-key" not in encrypted.read_bytes()
 
         restored = cfg.model_copy(update={"DATABASE_URL": target})
         workspace = tmp_path / "recovered"
-        assert (
-            bundle.restore_bundle(restored, encrypted, workspace, writers_stopped=True)["status"]
-            == "restored"
-        )
+        dispatch = Mock(return_value=SimpleNamespace(id="new-job"))
+        monkeypatch.setattr(document_tasks.reprocess_document_task, "delay", dispatch)
+        result = bundle.restore_bundle(restored, encrypted, workspace, writers_stopped=True)
+        assert result["status"] == "restored" and result["documents_to_reprocess"] == 2
+        assert result["retired_files_relocated"] == 1 and "original_uploads_path" not in result
         assert (workspace / bundle.READY).is_file() and not (workspace / bundle.INCOMPLETE).exists()
         assert json.loads((workspace / bundle.READY).read_text())["restored_uploads_path"] == str(
             workspace / "uploads"
@@ -343,6 +388,13 @@ def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, m
                 relocated = session.get(Document, doc_id)
                 assert relocated.file_path == str(workspace / "uploads/report.txt")
                 assert Path(relocated.file_path).read_text(encoding="utf-8") == doc.content
+                assert session.get(Document, retired.id).file_path == str(workspace / "uploads/retired.txt")
+                for old in interrupted:
+                    row = session.get(Document, old.id)
+                    assert (row.status, row.processing_step, row.processing_progress, row.task_id) == ("failed", "failed", 0, None)
+                    assert "重新处理" in row.error_message
+            with source_sessions() as session:
+                assert [session.get(Document, old.id).status for old in interrupted] == ["pending", "processing"]
             monkeypatch.setattr(database, "SessionLocal", factory)
             monkeypatch.setattr(vector_store, "SessionLocal", factory)
             monkeypatch.setattr(settings, "UPLOAD_DIR", str(workspace / "uploads"))
@@ -352,6 +404,9 @@ def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, m
             monkeypatch.setattr(auth, "clear_login_failure", lambda *a: None)
             monkeypatch.setattr(vector_store.RedisManager, "get", lambda *a: None)
             monkeypatch.setattr(vector_store.RedisManager, "set", lambda *a, **kw: True)
+            monkeypatch.setattr(vector_store.RedisManager, "acquire_lock", lambda *a, **kw: "test-lock")
+            monkeypatch.setattr(vector_store.RedisManager, "renew_lock", lambda *a, **kw: True)
+            monkeypatch.setattr(vector_store.RedisManager, "release_lock", lambda *a, **kw: True)
             store = object.__new__(vector_store.VectorStoreService)
             store._manager = SimpleNamespace(
                 get_embedding_client_with_fallback=lambda: (client, [])
@@ -378,7 +433,7 @@ def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, m
                 download = http.get(f"/documents/{pdf_id}/content")
                 assert (
                     download.status_code == 200
-                    and download.content == (uploads / "guide.pdf").read_bytes()
+                    and download.content == (uploads / "manuals/guide.pdf").read_bytes()
                 )
                 context = rag_chain.RAGChainService().retrieve_context(
                     "Orion deadline", user_id=owner_id
@@ -392,6 +447,11 @@ def test_live_joint_recovery_login_files_vector_query_and_todo(live, tmp_path, m
                     json={"revision": tasks[0]["revision"], "status": "completed"},
                 )
                 assert updated.status_code == 200 and updated.json()["status"] == "completed"
+                dispatch.assert_not_called()
+                retry = http.post(f"/documents/{interrupted[0].id}/reprocess")
+                assert retry.status_code == 200 and retry.json()["task_id"] == "new-job"
+                assert http.post(f"/documents/{interrupted[0].id}/reprocess").status_code == 409
+                dispatch.assert_called_once_with(interrupted[0].id)
 
             with pytest.raises(OpsError, match="empty target"):
                 bundle.restore_bundle(

@@ -1,13 +1,14 @@
 """Real HTTP/SQLite transactions and filesystem failure injection."""
 import hashlib
 import importlib.util
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
@@ -72,9 +73,8 @@ def fixture(monkeypatch, tmp_path):
             if state['fail_commit']:
                 db.commit = Mock(side_effect=RuntimeError('synthetic DB failure'))
             yield db
-    def user():
-        with factory() as db:
-            return db.get(User, 1)
+    def user(db=Depends(get_db)):  # noqa: B008 - match the request's authentication session
+        return db.get(User, 1)
     app = FastAPI()
     app.include_router(auth.router)
     app.include_router(docs.router)
@@ -122,6 +122,39 @@ def test_reprocess_rechecks_status_under_lock_before_dispatch(fixture, monkeypat
         assert db.query(DocumentChunk).count() == 1
 
 
+def test_reprocess_fast_child_retains_its_task_id(fixture, monkeypatch):
+    from app.tasks import document_tasks
+
+    doc_id = seed_document(fixture)
+    with fixture.factory() as db:
+        db.get(Document, doc_id).task_id = 'previous'
+        db.commit()
+    monkeypatch.setattr(document_tasks, 'SessionLocal', fixture.factory)
+    monkeypatch.setitem(sys.modules, 'app.services.vector_store', SimpleNamespace(get_vector_store=Mock()))
+    success = SimpleNamespace(processing_step='completed', processing_progress=100, quality_score=100,
+                              chunks=[], pages=[], tables=[], images=[], quality_issues=[],
+                              total_duration_ms=1, cleaned_text='fixture')
+    pipeline = Mock()
+    pipeline.compute_file_hash.return_value = None
+    pipeline.process.return_value = success
+    monkeypatch.setitem(sys.modules, 'app.services.document_pipeline.pipeline', SimpleNamespace(get_document_pipeline=lambda: pipeline))
+    parent = document_tasks.reprocess_document_task
+    child = document_tasks.process_document_task
+
+    def dispatch(task, task_id):
+        return lambda *args, **kwargs: task.apply(args=args, kwargs=kwargs, task_id=task_id, throw=True)
+
+    monkeypatch.setattr(parent, 'delay', dispatch(parent, 'parent'))
+    monkeypatch.setattr(child, 'delay', dispatch(child, 'child'))
+    response = fixture.client.post(f'/documents/{doc_id}/reprocess')
+    assert response.status_code == 200, response.text
+    with fixture.factory() as db:
+        row = db.get(Document, doc_id)
+        assert (row.task_id, row.status) == ('child', 'completed')
+    assert child.apply(args=(doc_id,), task_id='child').result['status'] == 'superseded'
+    pipeline.process.assert_called_once()
+
+
 def test_account_commit_failure_keeps_files_and_qa(fixture):
     f = fixture
     doc_id = seed_document(f)
@@ -150,7 +183,13 @@ def test_account_delete_erases_payloads_and_queues_files(fixture, monkeypatch):
         db.add(Note(user_id=1, title='private', content='private'))
         db.add(EmailLog(recipient='user1@example.test', subject='private', html_body='private', email_type='test'))
         db.commit()
-    response = f.client.request('DELETE', '/auth/account', json={'password': 'fixture'})
+    denied = f.client.request('DELETE', '/auth/account', json={'password': 'fixture'})
+    assert denied.status_code == 409 and denied.json()['detail']['error']['code'] == 'HANDOVER_REQUIRED'
+    preview = f.client.get('/auth/account/impact').json()
+    assert preview['public_count'] == 1
+    response = f.client.request('DELETE', '/auth/account', json={
+        'password': 'fixture', 'handover_confirmation': preview['confirmation'],
+    })
     assert response.status_code == 200, response.text
     assert response.json()['file_cleanup_status'] == 'pending'
     assert (f.root / 'report.txt').exists()

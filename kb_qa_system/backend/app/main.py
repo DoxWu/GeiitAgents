@@ -260,7 +260,7 @@ async def lifespan(app: FastAPI):
     # 1. 关闭 Redis 连接池
     try:
         from app.core.redis import RedisManager
-        RedisManager.close()
+        await RedisManager.close()
     except Exception as e:
         logger.error(f"关闭 Redis 失败: {e}")
 

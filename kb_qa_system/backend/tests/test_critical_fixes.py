@@ -482,17 +482,20 @@ class TestLifespanCleanup:
         assert hasattr(RedisManager, "close"), "C-10: RedisManager 应有 close 方法"
         assert callable(RedisManager.close), "close 应可调用"
 
-    def test_redis_close_calls_disconnect(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_redis_close_calls_disconnect(self, monkeypatch):
         """验证 close 方法调用 disconnect"""
         from app.core.redis import RedisManager
 
         disconnect_called = []
         monkeypatch.setattr("app.core.redis.redis_pool.disconnect",
                             lambda: disconnect_called.append("sync"))
-        monkeypatch.setattr("app.core.redis.async_redis_pool.disconnect",
-                            lambda: disconnect_called.append("async"))
+        async def disconnect():
+            disconnect_called.append("async")
 
-        RedisManager.close()
+        monkeypatch.setattr("app.core.redis.async_redis_pool.disconnect", disconnect)
+
+        await RedisManager.close()
         assert "sync" in disconnect_called, "应关闭同步连接池"
         assert "async" in disconnect_called, "应关闭异步连接池"
 

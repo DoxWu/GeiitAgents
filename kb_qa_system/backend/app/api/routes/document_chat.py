@@ -31,7 +31,7 @@ from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.rate_limit import rate_limit
-from app.services.request_concurrency import concurrency_limit
+from app.services.request_concurrency import chat_request_limit
 from app.core.redis import RedisManager
 from app.api.deps import get_current_regular_user
 from app.models.user import User
@@ -504,10 +504,7 @@ def _document_conversation(db: Session, user: User, conversation_id: int | None)
     # 限流：每分钟最多 RATE_LIMIT_ASK_PER_MINUTE 次
     dependencies=[
         Depends(rate_limit("ask", per_minute=settings.RATE_LIMIT_ASK_PER_MINUTE)),
-        Depends(concurrency_limit("chat", queue=True, per_user=settings.CHAT_MAX_CONCURRENT_PER_USER,
-                                   global_limit=settings.CHAT_MAX_CONCURRENT_GLOBAL), scope="request"),
-        Depends(concurrency_limit("provider", queue=True, per_user=settings.MODEL_MAX_CONCURRENT_PER_USER,
-                                   global_limit=settings.MODEL_MAX_CONCURRENT_GLOBAL), scope="request"),
+        Depends(chat_request_limit(), scope="request"),
     ],
 )
 def ask_document_stream(

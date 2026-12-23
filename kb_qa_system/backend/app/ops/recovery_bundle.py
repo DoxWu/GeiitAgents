@@ -108,10 +108,10 @@ def _entry(name, path):
     return {"name": _name(name), "size": before.st_size, "sha256": digest}
 
 
-def _references(connection, uploads, app_root):
+def _references(connection, uploads, app_root, deleted=False):
     result = []
     for doc_id, stored in connection.execute(
-        "SELECT id,file_path FROM documents WHERE NOT is_deleted ORDER BY id"
+        "SELECT id,file_path FROM documents WHERE is_deleted=%s ORDER BY id", (deleted,)
     ):
         path = Path(stored)
         if not path.is_absolute():
@@ -119,6 +119,9 @@ def _references(connection, uploads, app_root):
         try:
             relative = path.resolve(strict=True).relative_to(uploads).as_posix()
         except (ValueError, OSError):
+            if deleted:
+                # A retained database tombstone need not still have a file.
+                continue
             raise OpsError("An active document has a missing or external upload") from None
         result.append({"id": doc_id, "stored_path": stored, "file": _name("uploads/" + relative)})
         if len(result) > MAX_FILES:
@@ -230,11 +233,13 @@ def _manifest(value, cfg):
         raise OpsError("Unsupported recovery bundle")
     files = value.get("files")
     documents = value.get("documents")
+    retired = value.get("retired_documents", [])
     if (
         not isinstance(files, list)
         or not 1 <= len(files) <= MAX_FILES
         or not isinstance(documents, list)
-        or len(documents) > MAX_FILES
+        or not isinstance(retired, list)
+        or len(documents) + len(retired) > MAX_FILES
         or not isinstance(value.get("database"), dict)
         or not isinstance(value["database"].get("counts"), dict)
         or not isinstance(value["database"].get("revisions"), list)
@@ -273,7 +278,7 @@ def _manifest(value, cfg):
     if "database.dump" not in names or size > cfg.BACKUP_MAX_BYTES:
         raise OpsError("Bundle is incomplete or exceeds its size limit")
     document_ids = set()
-    for doc in documents:
+    for doc in documents + retired:
         if (
             not isinstance(doc, dict)
             or type(doc.get("id")) is not int
@@ -374,6 +379,9 @@ def create_bundle(cfg, output, uploads, *, config_files, writers_stopped=False, 
             documents = _references(source, uploads, root)
             if any(doc["file"] not in sources for doc in documents):
                 raise OpsError("An active document is absent from uploads")
+            retired = [
+                doc for doc in _references(source, uploads, root, True) if doc["file"] in sources
+            ]
             pg_tool(
                 "pg_dump",
                 [
@@ -396,6 +404,7 @@ def create_bundle(cfg, output, uploads, *, config_files, writers_stopped=False, 
             "database": expected,
             "uploads_path": str(uploads),
             "documents": documents,
+            "retired_documents": retired,
             "files": [_entry(name, sources[name]) for name in sorted(sources)],
         }
         _manifest(manifest, cfg)
@@ -437,6 +446,13 @@ def restore_bundle(cfg, bundle, workspace, *, writers_stopped=False):
         _decrypt(Path(bundle), directory / "bundle.tar", cfg)
         manifest = _unpack(directory / "bundle.tar", directory / "files", cfg)
         dump = directory / "files/database.dump"
+        relocations = []
+        for key, deleted in (("documents", False), ("retired_documents", True)):
+            for doc in manifest.get(key, []):
+                restored_path = str(workspace.joinpath(*PurePosixPath(doc["file"]).parts))
+                if len(restored_path) > 500:
+                    raise OpsError("Recovery upload path exceeds the database limit")
+                relocations.append((doc, restored_path, deleted))
         verify_dump(dump, manifest["database"], cfg)
         with database_lock(cfg.DATABASE_URL, cfg) as lock:
             if not is_empty(lock):
@@ -470,34 +486,41 @@ def restore_bundle(cfg, bundle, workspace, *, writers_stopped=False):
             check_restored(cfg.DATABASE_URL, manifest["database"], cfg)
             with connect(cfg.DATABASE_URL, cfg) as target:
                 restored_paths = []
-                for doc in manifest["documents"]:
-                    parts = PurePosixPath(doc["file"]).parts[1:]
-                    restored_path = workspace.joinpath("uploads", *parts)
-                    if len(str(restored_path)) > 500:
-                        raise OpsError("Recovery upload path exceeds the database limit")
+                for doc, restored_path, deleted in relocations:
                     row = target.execute(
                         """UPDATE documents SET file_path=%s
-                        WHERE id=%s AND file_path=%s AND NOT is_deleted
+                        WHERE id=%s AND file_path=%s AND is_deleted=%s
                         RETURNING id""",
-                        (str(restored_path), doc["id"], doc["stored_path"]),
+                        (restored_path, doc["id"], doc["stored_path"], deleted),
                     ).fetchone()
                     if row is None:
                         raise OpsError("Restored document references differ from bundle")
-                    restored_paths.append((doc["id"], str(restored_path)))
-                target.commit()
+                    if not deleted:
+                        restored_paths.append((doc["id"], restored_path))
                 actual = target.execute(
                     "SELECT id,file_path FROM documents WHERE NOT is_deleted ORDER BY id"
                 ).fetchall()
                 if actual != restored_paths:
                     raise OpsError("Relocated document references differ from bundle")
+                # Redis deliveries are not part of an offline bundle. Release
+                # the admission budget without silently replaying paid work.
+                interrupted = target.execute(
+                    """UPDATE documents SET status='failed', processing_step='failed',
+                       processing_progress=0, task_id=NULL, error_message=%s
+                       WHERE NOT is_deleted AND status IN ('pending', 'processing')""",
+                    ("离线恢复未包含原处理队列，请核对原件后重新处理。",),
+                ).rowcount
             result = _summary(manifest, "restored")
+            result["documents_to_reprocess"] = interrupted
+            result["retired_files_relocated"] = len(manifest.get("retired_documents", []))
+            summary = result.copy()
             result["original_uploads_path"] = manifest["uploads_path"]
             result["restored_uploads_path"] = str(workspace / "uploads")
             # This local receipt is private and may include the original mount
             # path. Only counts/status are printed by the CLI.
             (workspace / READY).write_text(json.dumps(result), encoding="utf-8")
             (workspace / INCOMPLETE).unlink()
-            return _summary(manifest, "restored")
+            return summary
 
 
 def main(argv=None):
