@@ -355,7 +355,7 @@ app.add_middleware(
         # 原设计计划通过 Header 传递幂等键，实际实现在请求体 QuestionRequest.idempotency_key 中
         # 保留未使用的头会增加 CORS 预检开销且暴露 API 设计意图
     ],
-    expose_headers=["X-Total-Count", "X-Request-ID", "Retry-After"],
+    expose_headers=["X-Total-Count", "X-Request-ID", "Retry-After", "X-Request-Phase"],
 )
 
 # ============================================

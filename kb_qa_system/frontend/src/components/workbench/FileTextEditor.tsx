@@ -1,4 +1,5 @@
 import { Hint } from './Hint';
+import type { FileRestoreTarget } from './FileOrganizer';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { OrganizerDirectoryHandle } from '@/fileOrganizer/apply';
 import { pickOrganizerDirectory } from '@/fileOrganizer/directory';
@@ -20,8 +21,10 @@ function formatLabel(text: string) {
   const format = textFormat(text);
   return `${textBytes(text).length} 字节 · ${format.newline.toUpperCase()} · ${format.bom ? '有' : '无'} UTF-8 BOM · ${/[\r\n]$/.test(text) ? '有' : '无'}末尾换行`;
 }
-export function FileTextEditor() {
+export function FileTextEditor({ target }: { target?: FileRestoreTarget } = {}) {
   const store = useWorkbenchStore(), draft = store.fileEditDraft;
+  const version = target?.kind === 'edit' ? store.fileEditVersions.find(r => r.id === target.id) : undefined;
+  const original = version ?? (target?.kind === 'draft' && draft?.id === target.id ? draft : null);
   const history = useFileHistory(store.fileEditVersions, selectTextHistory);
   const [directory, setDirectory] = useState<OrganizerDirectoryHandle | null>(null);
   const [names, setNames] = useState<string[]>([]), [name, setName] = useState('');
@@ -51,13 +54,15 @@ export function FileTextEditor() {
     if (!mounted.current) { selected.release?.(); return; }
     handles.current.add(selected);
     try {
+      if (original && (original.directoryIdentity ? original.directoryIdentity !== selected.identity
+        : !!selected.identity || original.directoryName !== selected.name)) throw new Error('所选目录与文本记录不一致，请重新选择。');
       const found: string[] = [];
       for await (const entry of selected.values()) if (entry.kind === 'file' && /\.(md|txt)$/i.test(entry.name) && !entry.name.startsWith('.')) {
         found.push(entry.name); if (found.length > 500) throw new Error('目录超过 500 个可见 MD/TXT 文件，请先拆分目录。');
       }
       if (!mounted.current) return;
       if (directory && handles.current.delete(directory)) directory.release?.();
-      setDirectory(selected); setNames(found.sort((a, b) => a.localeCompare(b))); setName(''); setAcknowledged(false); setPreviewId('');
+      setDirectory(selected); setNames(found.sort((a, b) => a.localeCompare(b))); setName(original && found.includes(original.name) ? original.name : ''); setAcknowledged(false); setPreviewId('');
     } catch (e) { if (handles.current.delete(selected)) selected.release?.(); throw e; }
   }
   async function mergeExternalChanges() {
@@ -85,6 +90,19 @@ export function FileTextEditor() {
   }
   return <section className="min-h-0 flex-1 overflow-auto p-4 sm:p-6" aria-label="文本内容编辑"><div className="mx-auto max-w-5xl space-y-4">
     <h2 className="font-semibold">MD/TXT 内容编辑</h2>
+    {original && <div className="flex flex-wrap items-center gap-2 break-all rounded bg-muted p-3 text-sm">
+      恢复核对：{original.directoryName} / {original.name}
+      <button className="work-command" disabled={busy || !directory || !directory.identity && !acknowledged} onClick={() => directory && void act(async () => {
+        if (version) {
+          await store.inspectFileEdit(directory, version.id, acknowledged);
+          const result = useWorkbenchStore.getState().fileEditVersions.find(r => r.id === version.id)?.inspection;
+          if (mounted.current && result) setNotice(result.outcome === 'after' ? '当前文件与写入版本一致。' : result.outcome === 'before' ? '当前文件与原文一致。' : '文件已改变，请先核对版本。');
+        } else if (draft) {
+          const current = await readFileForMerge(directory, draft, acknowledged);
+          if (mounted.current) setNotice(current.sha256 === draft.before.sha256 && current.identity === draft.before.identity ? '当前文件与草稿原文一致。' : '文件已改变，请核对后再写入。');
+        }
+      })}>核验这份文件</button>
+    </div>}
     <div><Hint label="本机文本编辑">仅在你选择文件后读取内容，支持最多 256 KiB 的 UTF-8 文件。原文、草稿和写入版本加密保存在本机，不发送给模型。写入前先保存版本并复核文件；操作期间请勿用其他程序编辑同一文件。</Hint></div>
     <fieldset disabled={busy} className="space-y-3">
       <button className="work-command" onClick={() => void act(pick)}>选择文本编辑目录</button>

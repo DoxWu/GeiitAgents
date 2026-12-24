@@ -1,3 +1,4 @@
+import { ModelProgress } from './ModelProgress';
 import { useEffect, useRef, useState } from 'react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import type { TaskRun, TaskStatus, WorkArtifact } from '@/types/workbench';
@@ -64,6 +65,7 @@ export function LongTaskRuns({ open, active = true }: { active?: boolean; open:(
       const outputs = task.artifactIds.map(id => artifacts.find(a => a.taskId === task.id && a.id === id)).filter((a): a is WorkArtifact => !!a);
       const latest = outputs.filter(a => !a.parentArtifactId).map(a => artifactSeries(a, outputs)[0]);
       return <article key={task.id} className="space-y-3 rounded border border-line p-4">
+        {task.status === 'running' && <ModelProgress owner={'task:' + task.id} />}
         <div className="flex flex-wrap items-center justify-between gap-2"><b className="break-all">{task.title}</b><span className="text-sm">{statuses[task.status]}</span></div>
         <div className="text-xs text-ink-secondary">{task.type === 'workflow.run' ? '流程编排' : '自主多步骤'} · {new Date(task.updatedAt).toLocaleString()} · {task.toolRunIds.length} 条步骤记录 · {latest.length} 份成果</div>
         {task.error && <p className="break-all text-sm text-danger">{task.error}</p>}

@@ -90,10 +90,12 @@ try {
   await click('清单下一页'); await expect(page.getByText('sample-50.txt', { exact: true })).toBeVisible();
   await expect(button('应用可整理项目')).toBeDisabled(); checks.push('read-only large preview');
   if (native && process.argv.includes('--stdio')) {
-    await (await import('./stdio-qa.mjs')).trialStdio(page);
+    await (await import('./stdio-qa.mjs')).trialStdio(page, password);
     const saved = await readFixtureSnapshot(page, password, await readVaultCiphertext(page));
     expect(saved.editorProjects.some(row => row.kind === 'chart' && JSON.parse(row.content).csv.includes('"sample-one","37"'))).toBe(true);
-    checks.push('stdio discovery, approval, typed call and saved chart draft');
+    expect(saved.capabilities[0].localArgs).toEqual(['fixture-rebound']);
+    expect(saved.capabilities[0].localRebindRequired).toBeUndefined();
+    checks.push('stdio discovery, approval, typed call, saved chart draft and encrypted rebind');
   }
   if (process.argv.includes('--input-files')) {
     await (await import('./workflow-inputs-qa.mjs')).trialInputs(page, password);

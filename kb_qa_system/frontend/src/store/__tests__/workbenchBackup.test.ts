@@ -12,6 +12,10 @@ import { snapshotText } from '@/fileOrganizer/textEdit';
 import { newCompositionShape } from '@/officeTasks/composition';
 import { workImageFromDataUrl } from '@/services/workbenchImages';
 import { generatedImageFromBase64 } from '@/services/generatedImages';
+import * as mcp from '@/services/localMcp';
+import { bindingGroups, boundAgent } from '@/services/restoreBindings';
+import { newWorkflow, newWorkflowNode } from '@/workflows/definition';
+import { newAgent } from '@/agents/definition';
 
 beforeEach(async () => {
   vi.stubGlobal('crypto', webcrypto); vi.stubGlobal('TextEncoder', TextEncoder); vi.stubGlobal('TextDecoder', TextDecoder); vi.stubGlobal('Blob', NodeBlob);
@@ -19,6 +23,55 @@ beforeEach(async () => {
 });
 afterEach(async () => { vi.restoreAllMocks(); await store.getState().lock(); vi.unstubAllGlobals(); });
 async function fixture() { return (await backup.exportVaultBackup(await vaultBackupFixture(), '1234', true)).file; }
+
+it('parks restored triggers and explicitly rebinds only an exact MCP installation and tool schema', async () => {
+  const pkg = { id: crypto.randomUUID(), ecosystem: 'npm' as const, name: '@example/server', version: '1.2.3', entryPoints: ['server'] };
+  const installed = { ...pkg, id: crypto.randomUUID() };
+  const tool = { name: 'query', description: 'query', inputSchema: { type: 'object', properties: {} } };
+  const resource = { ...mcp.localMcpResource(pkg, { connectionId: crypto.randomUUID(), installationId: pkg.id, entryPoint: 'server', args: ['old'] },
+    tool, mcp.localMcpInputContract(tool), { TOKEN: 'synthetic-old' }), localSchemaHash: await mcp.schemaHash(tool) };
+  const agent = { ...newAgent(), instructions: 'Use the tool', capabilities: [resource] };
+  const node = { ...newWorkflowNode('agent', 0), agent, bindings: { context: { source: 'reference' as const, value: '' } } };
+  const local = { ...newWorkflow(), revision: 1, nodes: [newWorkflowNode('create_document', 0)] };
+  const workflow = { ...newWorkflow(), revision: 1, nodes: [node] };
+  const now = new Date().toISOString();
+  const { file } = await backup.exportVaultBackup({ profiles: [], conversations: [], capabilities: [resource],
+    agents: [agent], workflows: [workflow, local], workflowDraft: workflow,
+    workflowSchedules: [{ id: 'trigger', workflowId: local.id, workflowRevision: 1, kind: 'event', eventName: 'todo.completed',
+      input: { reference: '', csv: '' }, profileId: '', enabled: true, status: 'enabled', nextRunAt: now,
+      updatedAt: now, pendingEvents: [{ id: 'queued', sourceId: 'item', createdAt: now }] }] }, '1234');
+  const list = vi.spyOn(mcp, 'listLocalMcpPackages').mockResolvedValue([installed]);
+  const discover = vi.spyOn(mcp, 'discoverLocalMcp').mockResolvedValue([tool]);
+  const close = vi.spyOn(mcp, 'disconnectLocalMcpSession').mockResolvedValue();
+  const call = vi.spyOn(mcp, 'callLocalMcp');
+  await store.getState().prepareWorkbenchRestore(file, '1234', 'new-pass');
+  await store.getState().commitWorkbenchRestore(store.getState().vaultRestorePreview!.id);
+  await store.getState().unlock('new-pass');
+  expect(list).not.toHaveBeenCalled();
+  expect(store.getState().workflowSchedules[0]).toMatchObject({ enabled: false, status: 'paused', pendingEvents: [{ id: 'queued' }] });
+  const group = bindingGroups(store.getState())[0], frozen = store.getState().agents[0];
+  expect(group[0].localEnv).toEqual({});
+  expect(() => mcp.localMcpConfig(group[0])).toThrow('重新绑定');
+  const bind = (installationId: string) => store.getState().rebindLocalMcp(group[0], { installationId, args: ['new'], env: { T: 'synthetic' } }, new AbortController().signal);
+  await expect(bind(pkg.id)).rejects.toThrow('版本');
+  expect(discover).not.toHaveBeenCalled();
+  discover.mockResolvedValueOnce([{ ...tool, inputSchema: { ...tool.inputSchema, additionalProperties: false } }]);
+  await expect(bind(installed.id)).rejects.toThrow('结构已变化');
+  expect(store.getState().capabilities[0]).toEqual(group[0]);
+  await bind(installed.id);
+  expect(close).toHaveBeenCalledTimes(2);
+  expect(call).not.toHaveBeenCalled();
+  await store.getState().lock(); await store.getState().unlock('new-pass');
+  const state = store.getState();
+  expect(bindingGroups(state)).toEqual([]);
+  for (const r of [state.capabilities[0], state.agents[0].capabilities![0], state.workflows[0].nodes[0].agent!.capabilities![0],
+    state.workflowDraft!.nodes[0].agent!.capabilities![0], boundAgent(frozen, state).capabilities![0]]) {
+    expect(r).toMatchObject({ localPackage: installed, localArgs: ['new'], localEnv: { T: 'synthetic' } });
+  }
+  expect(frozen.capabilities![0].localRebindRequired).toBe(true);
+  const exported = await state.exportWorkbenchBackup('1234', false);
+  expect((await backup.importVaultBackup(exported.file, '1234')).data.capabilities![0].localEnv).toEqual({});
+});
 
 it('exports and restores extended generated formats and animation settings without conversion', async () => {
   const results = [generatedImageFromBase64(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>').toString('base64')), generatedImageFromBase64('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7')];

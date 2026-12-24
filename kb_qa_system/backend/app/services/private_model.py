@@ -209,7 +209,7 @@ async def stream_private(request: PrivateCompletion, api_key: str, completion=No
     if request.max_tokens is not None:
         body["max_tokens"] = request.max_tokens
     try:
-        async with asyncio.timeout(120):
+        async with asyncio.timeout(310):
             async with httpx.AsyncClient(
                 follow_redirects=False, trust_env=False, timeout=httpx.Timeout(90, connect=10),
             ) as client:

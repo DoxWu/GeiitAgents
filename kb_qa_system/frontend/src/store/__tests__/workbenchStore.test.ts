@@ -60,6 +60,26 @@ it('requires explicit cloud consent for chart image extraction before contacting
   await store.getState().extractChartImage('chart-cloud', chartImage, '', true, signal);
   expect(completeModel).toHaveBeenCalledTimes(1);
 });
+it('does not send queued chart, template or discovery requests with a replaced key', async () => {
+  const signal = new AbortController().signal;
+  const finish: (() => void)[] = [];
+  vi.mocked(completeModel).mockImplementation(() => new Promise(resolve => finish.push(() => resolve(chartImageReply))));
+  const extract = () => store.getState().extractChartImage(profile.id, chartImage, '', false, signal);
+  const first = [extract(), extract(), extract()];
+  const queued = Promise.all([
+    expect(extract()).rejects.toThrow('本次未发送'),
+    expect(store.getState().suggestTemplateFields(profile.id, [{ name: '项目', type: 'text' }], '示例', false, signal)).rejects.toThrow('本次未发送'),
+    expect(store.getState().discoverProfileModels(profile, '', false, signal)).rejects.toThrow('本次未发送'),
+  ]);
+  expect(finish).toHaveLength(3);
+  await store.getState().saveProfile(profile, 'replacement-fixture');
+  finish.forEach(done => done());
+  await Promise.all(first.map(request => expect(request).rejects.toMatchObject({ name: 'AbortError' })));
+  await queued;
+  expect(completeModel).toHaveBeenCalledTimes(3);
+  expect(discoverModels).not.toHaveBeenCalled();
+});
+
 it('rejects malformed chart model output and ignores a response after the selected connection changes', async () => {
   vi.mocked(completeModel).mockResolvedValue('{"title":');
   await expect(store.getState().extractChartImage('p1', chartImage, '', false, new AbortController().signal)).rejects.toThrow('完整');
@@ -592,12 +612,19 @@ it('does not call a model when the initial encrypted task record cannot be saved
   spy.mockRestore();
 });
 
-it('reserves the shared three-request limit before asynchronous task persistence', async () => {
-  vi.mocked(completeModel).mockResolvedValue('# done');
-  const runs = [0, 1, 2].map(index => store.getState().startDocumentTask(profile.id, { ...documentInput, title: `task ${index}` }, false));
-  await expect(store.getState().startDocumentTask(profile.id, { ...documentInput, title: 'task 4' }, false)).rejects.toThrow('最多同时');
+it('queues the fourth document and hands it the next free slot exactly once', async () => {
+  const { modelActivity } = await import('@/services/modelQueue');
+  const finish: (() => void)[] = [];
+  vi.mocked(completeModel).mockImplementation(() => new Promise(resolve => finish.push(() => resolve('# done'))));
+  const runs = [0, 1, 2, 3].map(index => store.getState().startDocumentTask(profile.id, { ...documentInput, title: `task ${index}` }, false));
+  await vi.waitFor(() => expect(modelActivity.read().filter(job => job.phase === 'waiting')).toHaveLength(1));
+  expect(finish).toHaveLength(3);
+  finish.shift()!();
+  await vi.waitFor(() => expect(finish).toHaveLength(3));
+  finish.forEach(done => done());
   await Promise.all(runs);
-  expect(completeModel).toHaveBeenCalledTimes(3);
+  expect(completeModel).toHaveBeenCalledTimes(4);
+  expect(modelActivity.read()).toEqual([]);
   expect(store.getState().taskRuns.every(task => task.status === 'succeeded')).toBe(true);
 });
 

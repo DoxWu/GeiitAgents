@@ -121,6 +121,23 @@ try {
   await page.getByRole('button', { name: '文件整理', exact: true }).click(); await page.getByRole('tab', { name: '文本内容编辑' }).click();
   await expect(page.locator('details')).toHaveCount(4); await expect(page.getByLabel('文本编辑内容')).toHaveCount(0);
   await page.screenshot({ path: path.join(run, 'history.png') });
+  if (!native) {
+    await installFixtureHooks();
+    await page.getByRole('button', { name: '工作台备份', exact: true }).click();
+    await page.getByText('文件授权 · 4 条记录', { exact: true }).click();
+    await page.getByRole('button', { name: /^版本 · text-fixture \/ a.md/ }).first().click();
+    const verify = page.getByRole('button', { name: '核验这份文件' });
+    await expect(verify).toBeDisabled();
+    await choose();
+    await verify.click();
+    await expect(page.getByRole('status')).toHaveText('当前文件与写入版本一致。');
+    await page.getByRole('button', { name: '返回恢复后检查' }).click();
+    await page.getByText('文件授权 · 4 条记录', { exact: true }).click();
+    await page.getByRole('button', { name: /^版本 · text-fixture \/ a.md/ }).first().click();
+    await expect(verify).toBeDisabled();
+    expect(await page.evaluate(() => window.__qaWriteCount)).toBe(0);
+    expect(await current()).toBe('\ufeff# Durable despite quota\r\n');
+  }
   if (!native) { await page.setViewportSize({ width: 390, height: 844 }); await page.screenshot({ path: path.join(run, 'mobile.png') }); expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true); }
   expect(errors).toEqual([]);
   const result = { passed: true, mode, nativePickers: picker, writes, draftReload: true, explicitPreview: true, conflictPreserved: true, nonOverlappingMerge: true, plaintextExport: true, bomCrlfPreserved: true, restoreAppendsRecord: true, finalSaveFailureRetryWithoutReplay: true, encryptedHistoryReload: true, pageErrors: errors };

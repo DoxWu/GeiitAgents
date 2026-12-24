@@ -3,8 +3,10 @@
 import asyncio
 import os
 import uuid
+from types import SimpleNamespace
 
 import pytest
+from fastapi import Request
 
 from app.services import request_concurrency as queue
 
@@ -38,6 +40,111 @@ async def wait_for_queue(client, count):
     async with asyncio.timeout(1.5):
         while await client.zcard(key) != count:
             await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("aged", [False, True])
+async def test_interaction_priority_is_per_user_and_expires(client, aged):
+    holder = await queue.queued_lease("provider", 1, 1, 1)
+    trace = uuid.uuid4().hex
+    async with asyncio.TaskGroup() as tasks:
+        peer = tasks.create_task(queue.queued_lease("provider", 2, 1, 1, background=True))
+        await wait_for_queue(client, 1)
+        bg = tasks.create_task(queue.queued_lease(
+            "provider", 1, 1, 1, background=True, request_id=trace
+        ))
+        await wait_for_queue(client, 2)
+        assert await queue.request_phase(1, trace, "provider") == "queued"
+        assert await queue.request_phase(2, trace, "provider") == "unknown"
+        assert await queue.request_phase(1, trace, "image") == "unknown"
+        if aged:
+            key = queue.RedisManager.make_key("concurrency:provider:waiting")
+            await client.zincrby(key, -1_000_000, (await client.zrange(key, 1, 1))[0])
+        ui = tasks.create_task(queue.queued_lease("provider", 1, 1, 1, chat=True))
+        await wait_for_queue(client, 3)
+        await holder.release()
+        first = await peer
+        assert first and not ui.done() and not bg.done()
+        await first.release()
+        preferred, other = (bg, ui) if aged else (ui, bg)
+        lease = await preferred
+        assert lease and not other.done()
+        assert await queue.request_phase(1, trace, "provider") == ("executing" if aged else "queued")
+        await lease.release()
+        await (await other).release()
+    assert await queue.request_phase(1, trace, "provider") == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle,total,code", [(0.04, 1, "idle_timeout"), (1, 0.04, "execution_timeout")])
+async def test_stalled_stream_closes_once_without_replaying(idle, total, code):
+    from app.api.routes.private_models import completion_events
+
+    calls = []
+
+    async def stream():
+        calls.append("submitted")
+        try:
+            yield "partial"
+            while True:
+                await asyncio.sleep(0.005)
+                yield ""
+        finally:
+            calls.append("closed")
+
+    events = [event async for event in completion_events(stream(), {}, "test", idle=idle, maximum=total)]
+    assert len(events) == 2 and "partial" in events[0] and code in events[1]
+    assert calls == ["submitted", "closed"]
+
+
+@pytest.mark.asyncio
+async def test_workbench_trace_tracks_only_own_request_and_is_not_a_lease(client, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    from app.api.deps import get_current_active_user
+    from app.api.routes import private_models
+
+    app = FastAPI()
+    app.include_router(private_models.router)
+    monkeypatch.setattr(queue.settings, "ENABLE_RATE_LIMIT", False)
+    submitted, finish = asyncio.Event(), asyncio.Event()
+    trace = uuid.uuid4().hex
+
+    async def user(request: Request):
+        return SimpleNamespace(id=int(request.headers.get("user", 1)), is_active=True, is_superuser=True)
+
+    async def complete(_request):
+        submitted.set()
+        await finish.wait()
+        return {"model": "fixture", "content": "ok"}
+
+    app.dependency_overrides[get_current_active_user] = user
+    monkeypatch.setattr(private_models, "complete_account", complete)
+    total = queue.settings.MODEL_MAX_CONCURRENT_GLOBAL
+    holders = [await queue.queued_lease("provider", 5, 1, total) for _ in range(total)]
+    endpoint = "/private-models/requests/" + trace
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+        async with asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(api.post(
+                "/private-models/account/complete?background=1",
+                headers={"X-Request-ID": trace},
+                json={"messages": [{"role": "user", "content": "hello"}]},
+            ))
+            await wait_for_queue(client, 1)
+            entries = await client.zrange(queue.RedisManager.make_key("concurrency:provider:waiting"), 0, -1)
+            assert entries[0].startswith(b"1:model:bg:")
+            assert (await api.get(endpoint)).json() == {"phase": "queued"}
+            assert (await api.get(endpoint, headers={"user": "2"})).json() == {"phase": "unknown"}
+            for holder in holders:
+                await holder.release()
+            await asyncio.wait_for(submitted.wait(), 2)
+            response = await api.get(endpoint)
+            assert response.json() == {"phase": "executing"}
+            assert response.headers["cache-control"] == "no-store"
+            finish.set()
+        assert task.result().status_code == 200
+        assert (await api.get(endpoint)).json() == {"phase": "unknown"}
 
 
 @pytest.mark.asyncio

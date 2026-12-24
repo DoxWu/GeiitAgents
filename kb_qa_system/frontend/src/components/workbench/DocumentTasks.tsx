@@ -1,3 +1,4 @@
+import { ModelProgress } from './ModelProgress';
 import { StudioLibrary } from './StudioLibrary';
 import { useProject } from './ProjectPicker';
 import { Hint } from './Hint';
@@ -143,6 +144,7 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
             {task.status === 'running' ? <button className="work-command" onClick={() => store.cancelTask(task.id)}><Square size={15} />停止</button> : <button className="work-command" onClick={() => reuse(task)}><RotateCcw size={15} />{pptTask ? '继续编辑与导出 PPTX' : '复用输入新建'}</button>}
             <button className="work-icon" title="删除任务" aria-label="删除任务" disabled={task.status === 'running'} onClick={() => { if (window.confirm('删除此任务、工具记录和成果？')) void store.removeTask(task.id).catch(e => setError(e instanceof Error ? e.message : '删除失败。')); }}><Trash2 size={16} /></button></div>
           {task.error && <p className="mt-3 text-sm text-danger">{task.error}</p>}
+          {task.status === 'running' && <ModelProgress owner={'task:' + task.id} />}
           {task.status === 'running' && store.generationPreviews[task.id] && <GenerationPreview value={store.generationPreviews[task.id]} label="文档生成中的预览" />}
           <details open={task.status === 'running'} className="mt-4 text-sm"><summary className="cursor-pointer">执行记录 · {tools.length}</summary>{tools.map(tool => <div className="mt-2 break-words text-xs text-ink-secondary" key={tool.id}>
             <p>{tool.tool} · {statusText[tool.status]}{tool.model ? ` · ${tool.model}` : ''}{tool.sourceArtifactId ? ` · 源版本 ${artifacts.find(item => item.id === tool.sourceArtifactId)?.version ?? '未知'}` : ''}</p>

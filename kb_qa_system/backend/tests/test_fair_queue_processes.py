@@ -118,7 +118,7 @@ def _mixed_worker(prefix, port, seconds, primary):
             async def submit(uid, stop):
                 while monotonic() < stop:
                     start = monotonic()
-                    lease = await queue.queued_lease("provider", uid, 1, 3)
+                    lease = await queue.queued_lease("provider", uid, 1, 3, background=uid == 1)
                     admitted = monotonic()
                     try:
                         if lease:

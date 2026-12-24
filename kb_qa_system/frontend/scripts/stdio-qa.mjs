@@ -24,7 +24,7 @@ lines.on('line', line => {
   console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
 });`;
 
-export async function trialStdio(page) {
+export async function trialStdio(page, password) {
   if (process.platform !== 'win32') throw new Error('Windows dev build required');
   const base = path.resolve(process.env.LOCALAPPDATA, 'com.geiit.agents.dev', 'mcp-packages');
   await mkdir(base, { recursive: true });
@@ -61,6 +61,30 @@ export async function trialStdio(page) {
     await expect(consent).not.toBeChecked();
     await page.getByLabel('明细路径').fill('result.rows'); await click('将明细存为图表草稿');
     await expect(page.getByText(/已保存到图表工具的本机草稿/)).toBeVisible();
+    if (password) {
+      const field = label => page.getByLabel(label, { exact: true });
+      await click('工作台备份');
+      await field('备份口令').fill(password); await field('确认备份口令').fill(password);
+      const [backup] = await Promise.all([page.waitForEvent('download'), click('下载加密工作台备份')]);
+      await click('锁定工作台以准备恢复');
+      await field('工作台备份文件').setInputFiles(await backup.path());
+      for (const label of ['此备份的口令', '恢复后的新解锁口令', '确认新解锁口令']) await field(label).fill(password);
+      await click('解密并预检查备份');
+      await field('我已核对备份内容并确认整体恢复到本机工作台').check();
+      await click('确认恢复工作台');
+      await expect(page.getByText(/恢复已完成。请使用/)).toBeVisible();
+      await click('返回工作台解锁');
+      await field('解锁口令').fill(password); await click('解锁');
+      await expect(page.getByText('本机密钥库已解锁', {exact:true})).toBeVisible();
+      await click('工作台备份');
+      await click('检查本机安装');
+      await expect(page.getByRole('combobox', {name:/匹配的本机安装/})).toHaveValue(id);
+      await field('启动参数（每行一项）').fill('fixture-rebound');
+      await click('检查工具结构并加密绑定');
+      await expect(page.getByText(/已核对并加密保存/)).toBeVisible();
+      await expect(page.getByText(/个连接待绑定/)).toHaveCount(0);
+      await page.getByRole('tab', { name: '对话', exact: true }).click();
+    }
     await click('锁定本机密钥库'); await page.getByLabel('解锁口令', {exact:true}).waitFor();
   } finally {
     page.off('dialog', acceptFixture);

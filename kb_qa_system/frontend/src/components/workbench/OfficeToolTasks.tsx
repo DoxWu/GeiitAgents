@@ -1,3 +1,4 @@
+import { ModelProgress } from './ModelProgress';
 import { OfficeResume } from './OfficeResume';
 import { TaskNavigation } from './TaskNavigation';
 import { Hint } from './Hint';
@@ -94,6 +95,7 @@ export function OfficeToolTasks({ focus, active = true }: { focus?: { id: string
       <div ref={taskNavigation.resultRef} tabIndex={-1} className="scroll-mt-28 outline-none sm:scroll-mt-20">
       {task && <section aria-label="多步骤任务详情" className="mt-6 flex min-w-0 flex-col border-t border-line pt-4">
         <h2 className="break-words text-lg font-medium">{task.title} · {statusText[task.status]}</h2>
+        {task.status === 'running' && <ModelProgress owner={'task:' + task.id} />}
         <div className="my-3 flex flex-wrap gap-2">{task.status === 'running' ? <button className="work-command" onClick={() => store.cancelTask(task.id)}>停止此任务</button> : <>
           <button className="work-command" disabled={busy || !task.officeInput} onClick={() => { if (task.officeInput) { change(task.officeInput); setImportedSheet(''); setProfileId(task.profileId); taskNavigation.showInput(); } }}>复用输入（新任务）</button>
           <button className="work-command" onClick={() => { if (window.confirm('删除此任务、执行记录和全部成果？')) void store.removeTask(task.id).catch(e => setError(e instanceof Error ? e.message : '删除失败。')); }}>删除此任务</button>

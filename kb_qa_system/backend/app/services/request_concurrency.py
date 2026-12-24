@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 
 from app.core.config import settings
 from app.core.redis import RedisManager, async_redis_client
@@ -109,7 +110,7 @@ if rank >= 2 * total then
 end
 if not free then return {0, delay} end
 local chatting, chat_free = slots(2 * total, chats)
-local best, load, turn = nil, nil, nil
+local best, load, turn, owner, deferred = nil, nil, nil, nil, false
 local checked = {}
 local waiting = redis.call('ZRANGE', queue, 0, -1, 'WITHSCORES')
 for i = 1, #waiting, 2 do
@@ -117,15 +118,22 @@ for i = 1, #waiting, 2 do
     local user = string.match(entry, '^([^:]+):')
     local count = active[user] or 0
     local chat = string.find(entry, ':chat:', 1, true)
-    if not checked[user] and (borrow or count < cap)
+    if (borrow or count < cap)
        and (not chat or (chat_free and (borrow or (chatting[user] or 0) < chat_cap))) then
-        checked[user] = true
-        -- A new arrival has no service history; it still joins at the back.
-        -- Serving a user moves their remaining backlog behind existing peers.
-        local last = tonumber(redis.call('ZSCORE', served, user) or 0)
-        local since = math.max(tonumber(waiting[i+1]), last)
-        if not best or count < load or (count == load and since < turn) then
-            best, load, turn = entry, count, since
+        local arrival = tonumber(waiting[i+1])
+        local background = string.find(entry, ':bg:', 1, true)
+        if not checked[user] then
+            checked[user] = true
+            -- A user's turn belongs to their oldest eligible entry, regardless
+            -- of class. A client cannot jump ahead of peers by changing class.
+            local last = tonumber(redis.call('ZSCORE', served, user) or 0)
+            local since = math.max(arrival, last)
+            if not best or count < load or (count == load and since < turn) then
+                best, load, turn, owner = entry, count, since, user
+                deferred = background and now - arrival < tonumber(ARGV[10])
+            end
+        elseif owner == user and deferred and not background then
+            best, deferred = entry, false
         end
     end
 end
@@ -262,7 +270,8 @@ def _slot_keys(action: str, user_id: int, total: int) -> list[str]:
 
 
 async def queued_lease(
-    action: str, user_id: int, per_user: int, global_limit: int, *, chat: bool = False
+    action: str, user_id: int, per_user: int, global_limit: int, *, chat: bool = False,
+    background: bool = False, request_id: str = "",
 ) -> ConcurrencyLease | None:
     wait = min(max(float(settings.REQUEST_QUEUE_WAIT_SECONDS), 0.0), 60.0)
     if chat and action != "provider":
@@ -282,7 +291,10 @@ async def queued_lease(
         for name in ("waiting", "expiry", "served")
     )
     kind = "chat" if chat else "model"
-    token = f"{user_id}:{kind}:{uuid.uuid4().hex}"
+    priority = "bg" if background else "ui"
+    # The caller's opaque trace is only a lookup suffix, never the lease identity.
+    trace = request_id if re.fullmatch("[a-f0-9]{32}", request_id) else ""
+    token = f"{user_id}:{kind}:{priority}:{uuid.uuid4().hex}:{trace}"
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait
     acquire = async_redis_client.register_script(_FAIR_ACQUIRE)
@@ -304,6 +316,7 @@ async def queued_lease(
                     int(remaining * 1_000_000),
                     chat_cap,
                     chat_total,
+                    int(min(2.0, wait / 3) * 1_000_000),
                 ],
             )
             # A transport's internal wait_for can finish at exactly the same
@@ -340,6 +353,40 @@ async def queued_lease(
                 logger.warning("Could not withdraw request; Redis expiry will clean up")
 
 
+_REQUEST_PHASE = """
+local prefix, suffix = ARGV[1] .. ':', ':' .. ARGV[2]
+local function matches(entry)
+    return entry and string.sub(entry, 1, #prefix) == prefix
+        and string.sub(entry, -#suffix) == suffix
+end
+for i = 3, #KEYS do
+    if matches(redis.call('GET', KEYS[i])) then return 2 end
+end
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+for _, entry in ipairs(redis.call('ZRANGE', KEYS[1], 0, 127)) do
+    if matches(entry) and tonumber(redis.call('ZSCORE', KEYS[2], entry) or 0) > now then
+        return 1
+    end
+end
+return 0
+"""
+
+
+async def request_phase(user_id: int, request_id: str, action: str) -> str:
+    """Read existing slots atomically. Never disclose other users or queue depth."""
+    if not re.fullmatch("[a-f0-9]{32}", request_id) or action not in {"provider", "image"}:
+        return "unknown"
+    total = (settings.IMAGE_MAX_CONCURRENT_GLOBAL if action == "image"
+             else settings.MODEL_MAX_CONCURRENT_GLOBAL)
+    keys = [
+        RedisManager.make_key(f"concurrency:{action}:{name}")
+        for name in ("waiting", "expiry", *(f"global:{i}" for i in range(total)))
+    ]
+    phase = await async_redis_client.eval(_REQUEST_PHASE, len(keys), *keys, user_id, request_id)
+    return ("unknown", "queued", "executing")[phase]
+
+
 def chat_request_limit():
     return concurrency_limit(
         "provider",
@@ -369,10 +416,14 @@ def concurrency_limit(
                 db.rollback()
         return user
 
-    async def _hold(user=Depends(_prepare)):  # noqa: B008 - FastAPI dependency injection
+    async def _hold(user=Depends(_prepare), *, request: Request = None):  # noqa: B008
         try:
             if queue:
-                lease = await queued_lease(action, user.id, per_user, global_limit, chat=chat)
+                lease = await queued_lease(
+                    action, user.id, per_user, global_limit, chat=chat,
+                    background=bool(request and request.query_params.get("background") == "1"),
+                    request_id=request.headers.get("x-request-id", "") if request else "",
+                )
             else:
                 lease = await acquire_lease(action, user.id, per_user, global_limit)
         except Exception:
@@ -383,8 +434,8 @@ def concurrency_limit(
         if lease is None:
             raise HTTPException(
                 429,
-                "当前请求较多，请等待已有任务完成后重试。",
-                headers={"Retry-After": "5"},
+                "模型排队已满或等待超时，本次未调用模型。" if queue else "当前请求较多，请等待已有任务完成后重试。",
+                headers={"Retry-After": "5", **({"X-Request-Phase": "rejected"} if queue else {})},
             )
 
         owner = asyncio.current_task()

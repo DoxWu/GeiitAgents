@@ -1,3 +1,5 @@
+import { ModelTimeout } from './modelQueue';
+
 export type FinishReason = 'stop' | 'length' | 'content_filter' | 'tool_calls' | 'unknown';
 export const finishReason = (value: unknown): FinishReason => value === 'stop' || value === 'length' || value === 'content_filter' || value === 'tool_calls' ? value : 'unknown';
 export const finishLabel = (reason?: FinishReason) => ({ stop: '模型已结束生成', length: '已达到模型输出上限，回答可能不完整', content_filter: '输出受到模型服务限制，回答可能不完整', tool_calls: '模型请求了工具；此对话未执行工具', unknown: '传输已结束，模型未提供可识别的停止原因' })[reason ?? 'unknown'];
@@ -52,6 +54,8 @@ export async function readModelResponse(response: Response, signal: AbortSignal,
     const value = JSON.parse(raw);
     if (!value || typeof value !== 'object' || value.error != null) throw new Error('Invalid model event');
     if (relay) {
+      if (value.type === 'error' && value.code === 'idle_timeout') throw new ModelTimeout('idle');
+      if (value.type === 'error' && value.code === 'execution_timeout') throw new ModelTimeout('execution');
       if (value.type === 'chunk') append(value.content);
       else if (value.type === 'done') {
         if (typeof value.content !== 'string' || content && value.content !== content) throw new Error('Model stream content mismatch');

@@ -93,7 +93,7 @@ pub async fn fetch_completion(
     url: reqwest::Url, api_key: String, body: serde_json::Value, sink: &mut Sink<'_>,
 ) -> Result<Completion, String> {
     let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(115)).build().map_err(|_| "Client unavailable")?;
+        .timeout(Duration::from_secs(310)).build().map_err(|_| "Client unavailable")?;
     let mut request = client.post(url).json(&body);
     if !api_key.is_empty() { request = request.bearer_auth(api_key); }
     let mut response = request.send().await.map_err(|_| "Model connection failed")?;

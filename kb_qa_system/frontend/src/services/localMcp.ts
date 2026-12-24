@@ -52,7 +52,7 @@ export async function schemaHash(tool: LocalMcpTool) {
   return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function checkSchema(resource: CapabilityResource, tool: LocalMcpTool) {
+export async function checkSchema(resource: CapabilityResource, tool: LocalMcpTool) {
   const signature = (fields: AgentField[] = []) => fields.map(f => f.key + ':' + f.type + (f.required ? '*' : '')).sort().join(', ');
   const actual = localMcpInputContract(tool);
   const before = signature(resource.inputFields), after = signature(actual.fields);
@@ -122,6 +122,7 @@ export function localMcpResource(pkg: LocalMcpPackage, config: LocalMcpConfig, t
     localPackage: pkg, localConnectionId: config.connectionId, localEntryPoint: config.entryPoint, localArgs: config.args, localEnv: env };
 }
 export function localMcpConfig(resource: CapabilityResource): LocalMcpConfig {
+  if (resource.localRebindRequired) throw new Error('此本机 MCP 来自备份，请先在“工作台备份 → 恢复后检查”中重新绑定。');
   if (resource.kind !== 'mcp' || resource.transport !== 'stdio' || !resource.localPackage || !resource.localEntryPoint) throw new Error('本机 MCP 定义无效。');
   return { connectionId: resource.localConnectionId!, installationId: resource.localPackage.id, entryPoint: resource.localEntryPoint, args: resource.localArgs ?? [] };
 }

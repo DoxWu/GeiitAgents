@@ -22,23 +22,25 @@ function download(content: string, name: string, type: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 const statuses: Record<OrganizerRun['status'], string> = { running: '执行中', succeeded: '已完成', failed: '未应用或已回滚', interrupted: '中断待核验', 'needs-attention': '需要人工检查', undone: '已撤销' };
-export function FileOrganizer() {
-  const [tab, setTab] = useState<'organize' | 'edit' | 'batch'>('organize');
+export type FileRestoreTarget = { kind: 'organize' | 'edit' | 'draft'; id: string };
+export function FileOrganizer({ target }: { target?: FileRestoreTarget } = {}) {
+  const [tab, setTab] = useState<'organize' | 'edit' | 'batch'>(target && target.kind !== 'organize' ? 'edit' : 'organize');
   const busy = useWorkbenchStore(state => state.organizerBusy);
   return <div className="flex min-h-0 flex-1 flex-col"><div className="flex flex-wrap gap-2 border-b border-line px-4 py-2" role="tablist" aria-label="文件操作">
     <button role="tab" aria-selected={tab === 'organize'} className="work-command" disabled={busy} onClick={() => setTab('organize')}>名称与位置整理</button>
     <button role="tab" aria-selected={tab === 'edit'} className="work-command" disabled={busy} onClick={() => setTab('edit')}>文本内容编辑</button>
     <button role="tab" aria-selected={tab === 'batch'} className="work-command" disabled={busy} onClick={() => setTab('batch')}>批量文本编辑</button>
-  </div>{tab === 'organize' ? <RenameFiles /> : tab === 'edit' ? <FileTextEditor /> : <Suspense fallback={<p className="p-4">正在加载批量编辑…</p>}><FileTextBatch /></Suspense>}</div>;
+  </div>{tab === 'organize' ? <RenameFiles restoreId={target?.kind === 'organize' ? target.id : undefined} /> : tab === 'edit' ? <FileTextEditor target={target} /> : <Suspense fallback={<p className="p-4">正在加载批量编辑…</p>}><FileTextBatch /></Suspense>}</div>;
 }
-function RenameFiles() {
+function RenameFiles({ restoreId }: { restoreId?: string }) {
   const store = useWorkbenchStore();
+  const original = store.organizerRuns.find(run => run.id === restoreId);
   const history = useFileHistory(store.organizerRuns, selectOrganizerHistory);
   const [files, setFiles] = useState<LocalFileEntry[]>([]), [prefix, setPrefix] = useState('归档');
   const [plan, setPlan] = useState<RenamePlan[]>([]), [undoOf, setUndoOf] = useState<string>();
   const [error, setError] = useState(''), [notice, setNotice] = useState(''), [loading, setLoading] = useState(false);
   const [directory, setDirectory] = useState<OrganizerDirectoryHandle | null>(null);
-  const [destination, setDestination] = useState<OrganizerDirectoryHandle | null>(null), [moving, setMoving] = useState(false), [preserveNames, setPreserveNames] = useState(true);
+  const [destination, setDestination] = useState<OrganizerDirectoryHandle | null>(null), [moving, setMoving] = useState(!!original?.destinationName), [preserveNames, setPreserveNames] = useState(true);
   const [destinationNames, setDestinationNames] = useState<string[]>([]);
   const grants = useRef(new Set<OrganizerDirectoryHandle>());
   const input = useRef<HTMLInputElement>(null), mounted = useRef(false), selection = useRef(0);
@@ -67,6 +69,12 @@ function RenameFiles() {
     let handle: OrganizerDirectoryHandle | undefined;
     try {
       handle = await pickOrganizerDirectory();
+      if (original) {
+        const identity = target ? original.destinationIdentity : original.directoryIdentity;
+        const name = target ? original.destinationName : original.directoryName;
+        if (identity ? identity !== handle.identity : name !== handle.name) throw new Error('目录与恢复记录不符，请重新选择。');
+        if (!identity && !window.confirm('请确认这是记录中的目录“' + name + '”。同名目录未必是原目录。')) throw new DOMException('已取消', 'AbortError');
+      }
       const other = target ? directory : destination;
       if (other && (other === handle || other.isSameEntry && await other.isSameEntry(handle))) throw new Error('源目录与目标目录不能相同。');
       const result = target ? { files: [], stages: 0 } : await listDirectory(handle, () => epoch === selection.current);
@@ -190,6 +198,11 @@ function RenameFiles() {
   }
   return <section className="flex min-h-0 flex-1 flex-col" aria-label="文件整理">
     <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3"><FolderOpen size={17} /><strong>文件整理</strong><span className="text-xs text-ink-secondary">预览变更、应用、核验与撤销</span></div>
+    {original && <div className="flex flex-wrap items-center gap-2 break-all bg-muted p-3 text-sm">
+      恢复核对：{original.directoryName}{original.destinationName && ' → ' + original.destinationName} · {original.changes.length} 项
+      <button className="work-command" disabled={busy || !directory || !!original.destinationName !== !!destination} onClick={() => void inspect(original)}>核验这条整理记录</button>
+      {inspection?.id === original.id && statuses[original.status]}
+    </div>}
     <div className="min-h-0 flex-1 overflow-auto p-4 sm:p-6"><div className="mx-auto max-w-5xl">
       <div><Hint label="本机文件整理">仅处理明确选择的平面目录，不进入子目录、不上传文件内容。每批最多 500 个文件、256 MiB，单文件最多 64 MiB。采用复制校验后删除源文件，文件修改时间可能变化。操作期间请勿用其他程序编辑目录；发生故障时保留恢复副本。当前环境不支持目录写入时可导出清单。</Hint></div>
       <fieldset disabled={busy} className="mt-5">

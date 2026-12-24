@@ -20,13 +20,18 @@ function unknownCapability(evidence: ModelCapabilityEvidence | undefined): strin
   return '未知（未探测）';
 }
 
-export function ModelConnections() {
+export function ModelConnections({ initialId }: { initialId?: string } = {}) {
   const profiles = useWorkbenchStore(s => s.profiles);
   const accountModel = useWorkbenchStore(s => s.accountModel);
   const accountLoading = useWorkbenchStore(s => s.accountLoading);
   const accountError = useWorkbenchStore(s => s.accountError);
   const userId = useAuthStore(s => s.isAuthenticated ? s.user?.id : undefined);
-  const [draft, setDraft] = useState(empty);
+  const [draft, setDraft] = useState<Draft>(() => {
+    const saved = profiles.find(p => p.id === initialId);
+    if (!saved) return empty();
+    const { hasKey: _, textTestedAt: __, toolTestedAt: ___, capabilities: ____, ...config } = saved;
+    return config;
+  });
   const [apiKey, setApiKey] = useState('');
   const [clearKey, setClearKey] = useState(false);
   const [operation, setOperation] = useState<'save' | 'test' | 'tool-test' | 'vision-test' | 'list' | null>(null);

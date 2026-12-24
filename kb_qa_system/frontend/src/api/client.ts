@@ -336,7 +336,8 @@ export const apiClient: ApiClient = {
   async request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
     const generation = getAccountGeneration();
     const url = `${getAccountServer()}${endpoint}`;
-    const autoRefresh = options.autoRefresh !== false;
+    // A model POST can already have been accepted upstream. Never replay it.
+    const autoRefresh = options.autoRefresh !== false && !(options.method === 'POST' && endpoint.startsWith('/private-models/'));
 
     const config: RequestInit = {
       ...options,

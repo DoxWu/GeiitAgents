@@ -128,8 +128,19 @@ try {
   await button('返回工作台解锁').click(); await field('解锁口令').fill('old-pass-1234'); await button('解锁').click();
   await expect(page.getByText('口令错误或本机密钥库已损坏。')).toBeVisible(); await unlock('new-pass-5678');
   await button('笔记与待办').click(); await expect(field('笔记或待办内容')).toHaveValue('尚无标题的草稿');
-  await page.reload(); await unlock('new-pass-5678'); await button('模型连接').click(); await button('编辑 合成备份连接').click();
+  await page.reload(); await unlock('new-pass-5678'); await button('工作台备份').click();
+  await page.getByText('模型连接 1 · 缺少密钥 0', { exact: true }).click();
+  await button('核对连接').click();
+  await expect(field('模型名称')).toHaveValue('synthetic-model');
   await expect(field('API Key')).toHaveAttribute('placeholder', '可选');
+  await field('API Key').fill('fixture-rebound'); await button('保存连接').click();
+  await expect(page.getByText('连接已加密保存到本机。')).toBeVisible();
+  await button('返回恢复后检查').click();
+  await page.reload(); await unlock('new-pass-5678');
+  const rebound = await readFixtureSnapshot(page, 'new-pass-5678', await stored(), key);
+  expect(rebound.profiles).toHaveLength(1);
+  expect(rebound.profiles[0].id).toBe(plain.data.profiles[0].id);
+  expect(rebound.profiles[0].apiKey).toBe('fixture-rebound');
   // Fresh storage import, with keys. Native retains its isolated WebView profile
   // but removes only this test's vault; Web uses a genuinely new browser context.
   const url = page.url();
@@ -143,12 +154,18 @@ try {
   await expect(field('API Key')).toHaveAttribute('placeholder', '已保存；留空保持原密钥');
   await button('工作台备份').click(); await page.screenshot({ path: path.join(output, 'restored.png') });
   expect(errors).toEqual([]); expect(requests.filter(url => /11434|\/private-models\/|\/workbench-model\//.test(url))).toEqual([]);
+  if (process.argv.includes('--queue')) {
+    await (await import('./workbench-queue-qa.mjs')).verifyQueue(page, output);
+    expect(errors).toEqual([]);
+  }
   // Reload may perform app-level account probes; backup itself is entirely local.
   await writeFile(path.join(output, 'result.json'), JSON.stringify({ passed: true, native, apiCountBeforeBackup: apiBefore, checks: [
     'real UI note, draft, conversation, chart and model configuration', 'independent decryption of actual downloads', 'default key omission and explicit opt-in',
     'wrong password unchanged storage', 'preview without writes and explicit acknowledgement', 'cancel and ciphertext conflict',
     'quota-safe replacement retry', 'new local password and exact restored data', 'unrelated storage untouched', 'refresh and empty-vault restore',
-    'no model requests or emails', ...(native ? ['same-page injected IndexedDB conflict'] : ['390px layout', 'fresh browser context', 'real other-window IndexedDB write']),
+    'rebind original profile, persist and reload', 'no model requests or emails during backup and restore',
+    ...(process.argv.includes('--queue') ? ['loopback: 3 busy, withdraw one, hand off one, stream and lock'] : []),
+    ...(native ? ['same-page injected IndexedDB conflict'] : ['390px layout', 'fresh browser context', 'real other-window IndexedDB write']),
   ] }, null, 2));
   console.log(`Workbench backup ${native ? 'native' : 'web'} QA passed: ${output}`);
 } catch (error) {

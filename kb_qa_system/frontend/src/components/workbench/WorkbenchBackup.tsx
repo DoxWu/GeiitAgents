@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { ModelConnections } from './ModelConnections';
+import { RestoreChecklist, type RestoreTarget } from './RestoreChecklist';
 import { Hint } from './Hint';
 import { BackupCoverage } from '@/components/common/BackupCoverage';
 import { IndexedDbVaultStorage } from '@/services/privateVaultStorage';
 import { VAULT_STORAGE_KEY, useWorkbenchStore } from '@/store/workbenchStore';
 import { MAX_VAULT_BACKUP_BYTES, type VaultBackupSummary } from '@/services/vaultBackup';
+
+const Files = lazy(() => import('./FileOrganizer').then(m => ({ default: m.FileOrganizer })));
 
 const fields: [keyof VaultBackupSummary, string][] = [['editorProjects', '工作台编辑草稿'], ['profiles', '模型连接'], ['apiKeys', '模型 API Key'], ['conversations', '对话'], ['messages', '消息'], ['tasks', '办公任务'], ['artifacts', '文档与图表成果'], ['agents', '智能体'], ['capabilities', '能力资源'], ['hasPptxDraft', 'PPT 设计草稿'], ['hasImageDraft', '图片设计草稿'], ['personalItems', '笔记与待办'], ['personalDrafts', '笔记/待办草稿'], ['reminderLinks', '本机关联提醒'], ['reminderDrafts', '邮件提醒草稿'], ['reminderTemplates', '提醒模板'], ['organizerRuns', '文件整理记录'], ['fileEditVersions', '文本版本'], ['fileEditDrafts', '文本编辑草稿']];
 function Summary({ summary, migration }: { summary: VaultBackupSummary; migration?: boolean }) {
@@ -11,6 +15,8 @@ function Summary({ summary, migration }: { summary: VaultBackupSummary; migratio
 }
 export function WorkbenchBackup({ onUnlock }: { onUnlock: () => void }) {
   const store = useWorkbenchStore();
+  const [target, setTarget] = useState<RestoreTarget>();
+  useEffect(() => { if (!store.unlocked) setTarget(undefined); }, [store.unlocked]);
   const [password, setPassword] = useState(''), [confirmation, setConfirmation] = useState(''), [includeKeys, setIncludeKeys] = useState(false);
   const [file, setFile] = useState<File | null>(null), [backupPassword, setBackupPassword] = useState(''), [localPassword, setLocalPassword] = useState(''), [localConfirmation, setLocalConfirmation] = useState('');
   const [acknowledged, setAcknowledged] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState(''), [exported, setExported] = useState<VaultBackupSummary | null>(null);
@@ -35,8 +41,14 @@ export function WorkbenchBackup({ onUnlock }: { onUnlock: () => void }) {
     finally { if (mounted.current && token === operation.current) { setPassword(''); setConfirmation(''); setBackupPassword(''); setLocalPassword(''); setLocalConfirmation(''); } }
   }
   const busy = store.vaultTransferBusy;
+  if (target && store.unlocked) return <section aria-label="恢复后重新绑定" className="flex min-h-0 flex-1 flex-col">
+    <div className="border-b border-line p-2"><button className="work-command" disabled={store.organizerBusy} onClick={() => setTarget(undefined)}>返回恢复后检查</button></div>
+    {target.kind === 'model' ? <ModelConnections initialId={target.id} /> :
+      <Suspense fallback={<p className="p-4">正在打开文件记录…</p>}><Files target={target} /></Suspense>}
+  </section>;
   return <section className="min-h-0 flex-1 overflow-auto p-4 sm:p-6" aria-label="工作台备份与恢复"><div className="mx-auto max-w-3xl space-y-6">
     <div><h1 className="text-xl font-semibold">工作台备份与恢复</h1><p className="mt-3 text-sm text-ink-secondary">备份在本机加密后下载，不上传服务器。包含对话、办公成果、笔记/待办、持久草稿与文件操作历史；本地知识库文档/向量请使用其独立备份入口。模型权重、云端数据、登录凭据、未保存的页面输入和外部目录文件不在此备份中。</p></div>
+    {store.unlocked && !busy && <RestoreChecklist open={setTarget} />}
     <BackupCoverage />
     <section className="space-y-3 rounded border border-line p-4" aria-label="导出工作台备份"><h2 className="font-semibold">导出加密备份</h2>
       {store.unlocked ? <form className="space-y-3" onSubmit={e => { e.preventDefault(); void run(async () => {
@@ -81,6 +93,7 @@ export function WorkbenchBackup({ onUnlock }: { onUnlock: () => void }) {
         <button className="work-command" type="submit" disabled={!usePrior && !file || store.organizerBusy}>解密并预检查备份</button>
       </fieldset></form>}
       {store.vaultRestorePreview && <section className="space-y-3 border-t border-line pt-4" aria-label="工作台恢复预览"><h3 className="font-medium">{store.vaultRestorePreview.migration ? '迁移前副本恢复预览' : '恢复预览'}</h3><Summary summary={store.vaultRestorePreview.summary} migration={store.vaultRestorePreview.migration} />
+        <p className="text-sm">用新口令解锁后，回到“工作台备份 → 恢复后检查”逐项核对连接与文件。</p>
         {!!store.vaultRestorePreview.summary.localMcpCredentials && <p className="text-sm">此备份包含本机 MCP 参数或环境变量；恢复后需核对本机连接并重新授权。</p>}
         <p className="text-sm">{store.vaultRestorePreview.replacing ? '本机已有密钥库，确认后将替换其中全部工作台数据。' : '本机尚无密钥库，将从备份创建。'}{store.vaultRestorePreview.summary.apiKeys ? '此备份包含模型 API Key；恢复后仅在主动使用相应连接时调用。' : '此备份不包含模型 API Key。'}</p>
         <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={acknowledged} disabled={busy} onChange={e => setAcknowledged(e.target.checked)} />我已核对备份内容并确认整体恢复到本机工作台</label>

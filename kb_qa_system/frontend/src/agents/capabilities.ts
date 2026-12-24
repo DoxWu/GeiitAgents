@@ -10,12 +10,14 @@ export interface CapabilityResource {
   localConnectionId?: string; localEntryPoint?: string; localArgs?: string[]; localEnv?: Record<string, string>;
   localInputMode?: 'fields' | 'json';
   localSchemaHash?: string;
+  localRebindRequired?: true;
   sharedId?: string;
 }
 export function validateCapability(value: unknown): CapabilityResource {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('能力资源格式无效。');
   const r = value as CapabilityResource;
-  if (Object.keys(r).some(k => !['id', 'name', 'kind', 'version', 'description', 'content', 'fn', 'endpoint', 'toolName', 'inputFields', 'outputFields', 'transport', 'localPackage', 'localConnectionId', 'localEntryPoint', 'localArgs', 'localEnv', 'localInputMode', 'localSchemaHash', 'sharedId'].includes(k))
+  if (Object.keys(r).some(k => !['id', 'name', 'kind', 'version', 'description', 'content', 'fn', 'endpoint', 'toolName', 'inputFields', 'outputFields', 'transport', 'localPackage', 'localConnectionId', 'localEntryPoint', 'localArgs', 'localEnv', 'localInputMode', 'localSchemaHash', 'localRebindRequired', 'sharedId'].includes(k))
+    || r.localRebindRequired !== undefined && (r.localRebindRequired !== true || !hasLocalMcp(r))
     || typeof r.id !== 'string' || !/^[\da-f-]{36}$/i.test(r.id) || typeof r.name !== 'string' || !r.name.trim() || r.name.length > 100
     || !['tool', 'skill', 'mcp'].includes(r.kind) || !Number.isSafeInteger(r.version) || r.version < 1 || r.version > 1000000
     || typeof r.description !== 'string' || r.description.length > 300 || typeof r.content !== 'string' || r.content.length > 5000

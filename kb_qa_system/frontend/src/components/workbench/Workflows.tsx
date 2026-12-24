@@ -1,3 +1,4 @@
+import { ModelProgress } from './ModelProgress';
 import { firstPage, pageSize } from '@/api/library';
 import { LibrarySearch } from './LibrarySearch';
 import { TaskNavigation } from './TaskNavigation';
@@ -335,6 +336,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
       {runs.length > RUNS_PER_PAGE && <nav aria-label="工作流运行历史分页" className="flex flex-wrap items-center gap-2 text-sm"><span>第 {currentRunsPage} / {runsPageCount} 页 · 共 {runs.length} 条</span><button className="work-command" disabled={currentRunsPage <= 1} onClick={() => { setRunsPage(currentRunsPage - 1); setSelectedRun(''); setArtifactId(''); }}>上一页运行</button><button className="work-command" disabled={currentRunsPage >= runsPageCount} onClick={() => { setRunsPage(currentRunsPage + 1); setSelectedRun(''); setArtifactId(''); }}>下一页运行</button></nav>}
       {run && <><p className="font-medium">{statuses[run.status]} · {run.artifactIds.length} 个成果</p>{run.error && <p className="text-sm text-danger">{run.error}</p>}{run.summary && <p className="text-sm">{run.summary}</p>}
         {!!run.workflow?.input.files?.length && <p className="break-all text-xs text-ink-secondary">原输入快照 · {run.workflow.input.files.map(fileName).join('、')}</p>}
+        {run.status === 'running' && <ModelProgress owner={'task:' + run.id} />}
         <div className="flex flex-wrap gap-2">{run.status === 'running' ? <button className="work-command" onClick={() => store.cancelTask(run.id)}>停止工作流</button> : <>
           {canResumeRun && runNeedsCloud && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={resumeConsent} onChange={e => setResumeConsent(e.target.checked)} />确认续跑时重新向云端模型发送步骤内容及连入的原输入，并允许绑定MCP服务按映射输入执行</label>}
           {(run.status === 'failed' || run.status === 'interrupted' || run.status === 'cancelled') && <>

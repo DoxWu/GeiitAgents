@@ -56,7 +56,7 @@ async def complete_account(request: AccountCompletion) -> dict:
 async def stream_account(request: AccountCompletion, completion=None) -> AsyncGenerator[str, None]:
     """Yield chunks from the existing account-managed provider."""
     try:
-        async with asyncio.timeout(120):
+        async with asyncio.timeout(310):
             client = await asyncio.to_thread(select_account_client)
             metadata = completion if completion is not None else {}
             async with aclosing(client.astream_workbench([message.model_dump() for message in request.messages], metadata)) as stream:

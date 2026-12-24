@@ -1,5 +1,6 @@
 """Authenticated ephemeral completions for the desktop workbench."""
 
+import asyncio
 import json
 from contextlib import aclosing
 from typing import Annotated
@@ -36,7 +37,7 @@ from app.services.private_model import (
     list_private_models,
     stream_private,
 )
-from app.services.request_concurrency import concurrency_limit
+from app.services.request_concurrency import concurrency_limit, request_phase
 from app.services.server_image_generation import (
     ImageGenerationError,
     configured_image_endpoints,
@@ -50,8 +51,41 @@ NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 STREAM_HEADERS = {**NO_STORE, "X-Accel-Buffering": "no"}
 
 
+@router.get("/requests/{request_id}", dependencies=[
+    Depends(rate_limit("private_model_phase", per_minute=90)),
+])
+async def model_request_phase(request_id: str, user: ActiveUser, action: str = "provider"):
+    phase = await request_phase(user.id, request_id, action)
+    return JSONResponse({"phase": phase}, headers=NO_STORE)
+
+
 def sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+async def completion_events(source, completion, model, *, idle=90, maximum=300):
+    """Watch meaningful output, not keepalive frames. Never restart a paid call."""
+    loop = asyncio.get_running_loop()
+    stop = loop.time() + maximum
+    progress = loop.time() + idle
+    content = []
+    try:
+        async with aclosing(source) as stream:
+            while True:
+                async with asyncio.timeout_at(min(stop, progress)):
+                    chunk = await anext(stream, None)
+                if chunk is None:
+                    break
+                if chunk:
+                    content.append(chunk)
+                    progress = loop.time() + idle
+                    yield sse({"type": "chunk", "content": chunk})
+        yield sse({"type": "done", "content": "".join(content), "model": model,
+                   "finish_reason": completion.get("finish_reason", "unknown")})
+    except TimeoutError:
+        yield sse({"type": "error", "code": "execution_timeout" if stop <= progress else "idle_timeout"})
+    except PrivateModelError as exc:
+        yield sse({"type": "error", "content": str(exc)})
 
 
 async def read_payload(request: Request, schema, max_bytes: int = 1024 * 1024):
@@ -185,19 +219,9 @@ async def complete_stream(request: Request):
     data = await read_payload(request, PrivateCompletion, 6 * 1024 * 1024)
     api_key = request.headers.get("x-model-api-key", "")
 
-    async def events():
-        content = []
-        completion = {}
-        try:
-            async with aclosing(stream_private(data, api_key, completion)) as stream:
-                async for chunk in stream:
-                    content.append(chunk)
-                    yield sse({"type": "chunk", "content": chunk})
-            yield sse({"type": "done", "content": "".join(content), "model": data.model, "finish_reason": completion.get("finish_reason", "unknown")})
-        except PrivateModelError as exc:
-            yield sse({"type": "error", "content": str(exc)})
-
-    return StreamingResponse(events(), media_type="text/event-stream", headers=STREAM_HEADERS)
+    completion = {}
+    events = completion_events(stream_private(data, api_key, completion), completion, data.model)
+    return StreamingResponse(events, media_type="text/event-stream", headers=STREAM_HEADERS)
 
 
 @router.get("/account", dependencies=[Depends(rate_limit("account_model_status", per_minute=60))])
@@ -248,16 +272,6 @@ async def account_complete_stream(request: Request, user: ActiveUser):
         raise HTTPException(403, "当前账号无权使用云端模型。")
     data = await read_payload(request, AccountCompletion, 6 * 1024 * 1024)
 
-    async def events():
-        content = []
-        completion = {}
-        try:
-            async with aclosing(stream_account(data, completion)) as stream:
-                async for chunk in stream:
-                    content.append(chunk)
-                    yield sse({"type": "chunk", "content": chunk})
-            yield sse({"type": "done", "content": "".join(content), "model": "账号云端模型", "finish_reason": completion.get("finish_reason", "unknown")})
-        except PrivateModelError as exc:
-            yield sse({"type": "error", "content": str(exc)})
-
-    return StreamingResponse(events(), media_type="text/event-stream", headers=STREAM_HEADERS)
+    completion = {}
+    events = completion_events(stream_account(data, completion), completion, "账号云端模型")
+    return StreamingResponse(events, media_type="text/event-stream", headers=STREAM_HEADERS)

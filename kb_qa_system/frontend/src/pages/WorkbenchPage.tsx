@@ -8,6 +8,7 @@ import { hasStoredVault } from '@/services/privateVaultStorage';
 import { useAuthStore } from "@/store/authStore";
 import { LocalMarkdown, PrivateMarkdown } from "@/components/workbench/LocalMarkdown";
 import { ModelConnections } from "@/components/workbench/ModelConnections";
+import { ModelProgress, ModelQueueSummary } from '@/components/workbench/ModelProgress';
 import { OfficeTasks } from "@/components/workbench/OfficeTasks";
 import { ThemeToggle } from "@/components/common/ThemeToggle";
 import type { LocalDocument } from "@/types/workbench";
@@ -176,6 +177,7 @@ export default function WorkbenchPage() {
         </button>)}
       </div>
       <nav className="grid gap-1 border-t border-line p-3">
+        {state.unlocked && <ModelQueueSummary />}
         <button className="work-nav" onClick={() => { setTab('personal'); setSidebar(false); }}><ClipboardList size={17} />笔记与待办</button>
         <button className="work-nav" onClick={() => { setTab('files'); setSidebar(false); }}><FileText size={17} />文件整理</button>
         <button className="work-nav" onClick={() => { setTab("preview"); setSidebar(false); }}><FileText size={17} />本地文档</button>
@@ -227,7 +229,7 @@ export default function WorkbenchPage() {
               {hiddenMessageCount > 0 && <div className="flex items-center justify-center gap-3"><button className="work-command" onClick={() => { if (messageListRef.current) previousScrollHeight.current = messageListRef.current.scrollHeight; setVisibleMessageCount(count => count + CHAT_MESSAGE_PAGE_SIZE); }}>加载更早的消息</button><span className="text-xs text-ink-secondary">已显示 {visibleMessages.length} / {messages.length}</span></div>}
               {visibleMessages.map((message) => <article key={message.id} className="min-w-0 border-b border-line pb-5"><p className="mb-2 text-xs font-medium text-ink-secondary">{message.role === "user" ? "你" : message.model || "助手"}</p><PrivateMarkdown content={message.content} />{message.images?.length ? <div className="mt-3 flex flex-wrap gap-3">{message.images.map((image, index) => <figure key={`${message.id}-${index}`} className="max-w-52"><img className="max-h-44 max-w-52 rounded border border-line object-contain" src={image.dataUrl} alt={`用户附图 ${index + 1}`} /><figcaption className="mt-1 truncate text-xs text-ink-secondary">{image.name}</figcaption></figure>)}</div> : null}{message.finishReason && <p className="mt-3 text-xs text-ink-secondary" aria-label="模型停止原因">{finishLabel(message.finishReason)}</p>}</article>)}
               {running && state.streamingContent[conversation?.id ?? ''] && <article className="min-w-0 border-b border-line pb-5" aria-label="流式回答"><p className="mb-2 text-xs font-medium text-ink-secondary">模型输出中</p><PrivateMarkdown content={state.streamingContent[conversation?.id ?? '']} /></article>}
-              {running && <p role="status" className="flex items-center gap-2 text-sm text-ink-secondary"><Loader2 size={16} className="animate-spin" />模型处理中...</p>}
+              {running && <p role="status" className="flex items-center gap-2 text-sm text-ink-secondary"><Loader2 size={16} className="animate-spin" /><ModelProgress owner={conversation!.id} fallback="正在准备对话…" /></p>}
               {(error || conversation && state.errors[conversation.id]) && <p role="alert" className="text-sm text-danger">{error || state.errors[conversation!.id]}</p>}
               <div ref={endRef} />
             </div>

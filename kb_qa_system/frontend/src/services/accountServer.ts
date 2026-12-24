@@ -1,4 +1,5 @@
 import { safeStorage } from '@/utils/safeStorage';
+import { modelTransport } from './modelQueue';
 
 export const DEFAULT_ACCOUNT_SERVER = 'https://api.geiit.online/api/v1';
 const SERVER_KEY = 'kb_account_server';
@@ -39,7 +40,39 @@ export async function accountFetch(input: RequestInfo | URL, init: RequestInit =
   const address = input instanceof Request ? input.url : String(input);
   if (!address.startsWith(`${server}/`)) throw new DOMException('账号服务器已切换或请求地址无效', 'AbortError');
   const version = generation;
-  const response = await fetch(input, { ...init, signal: init.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal, redirect: 'error', credentials: 'omit' });
+  const signal = init.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal;
+  const model = init.method === 'POST' && address.startsWith(server + '/private-models/') ? modelTransport(init.signal) : undefined;
+  const config = { ...init, signal, redirect: 'error', credentials: 'omit' } as RequestInit;
+  let response: Response;
+  if (model) {
+    const headers = new Headers(init.headers);
+    headers.set('X-Request-ID', model.id);
+    const url = new URL(address);
+    if (model.background) url.searchParams.set('background', '1');
+    const stop = new AbortController();
+    const auth = headers.get('Authorization');
+    const statusUrl = server + '/private-models/requests/' + model.id + '?action=' + model.action;
+    // A read-only probe carries only the account token. Older servers or a
+    // failed probe must never cause the original POST to be sent again.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function check() {
+      if (!auth || signal.aborted || stop.signal.aborted) return;
+      try {
+        const res = await fetch(statusUrl, { signal: AbortSignal.any([signal, stop.signal]), headers: { Authorization: auth },
+          cache: 'no-store', redirect: 'error', credentials: 'omit' });
+        if (!res.ok) return;
+        const { phase } = await res.json();
+        if (stop.signal.aborted || signal.aborted || !['queued', 'executing'].includes(phase)) return;
+        model?.remote(phase);
+        if (phase === 'queued') timer = setTimeout(check, 2000);
+      } catch { /* Server status is advisory. */ }
+    }
+    timer = setTimeout(check, 800);
+    try {
+      response = await fetch(url.href, { ...config, headers });
+      if (response.ok) model.remote('executing');
+    } finally { clearTimeout(timer); stop.abort(); }
+  } else response = await fetch(input, config);
   if (version !== generation) { await response.body?.cancel(); throw new DOMException('账号服务器已切换', 'AbortError'); }
   return response;
 }

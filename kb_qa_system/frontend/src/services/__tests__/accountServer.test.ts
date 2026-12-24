@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { accountFetch, getAccountServer, normalizeAccountServer, setAccountServer } from '../accountServer';
+import { modelActivity, scheduleModel } from '../modelQueue';
 import { apiClient, getStoredTokens, refreshAccessToken, storeTokens } from '@/api/client';
 import { useAuthStore } from '@/store/authStore';
 import * as authApi from '@/api/auth';
@@ -10,6 +11,30 @@ vi.mock('@/store/documentStore', () => ({ useDocumentStore: { getState: () => ({
 const tokens = { access_token: 'fixture-access', refresh_token: 'fixture-refresh', user: { id: 1 }, token_type: 'bearer', expires_in: 3600 } as TokenResponse;
 beforeEach(() => { localStorage.clear(); setAccountServer('https://accounts-one.example'); vi.clearAllMocks(); });
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+it('probes only the signed-in request and never replays a model POST after a 401', async () => {
+  vi.useFakeTimers(); storeTokens(tokens);
+  let finish!: (response: Response) => void;
+  const fetcher = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(Response.json({ phase: 'queued' })).mockResolvedValueOnce(Response.json({ phase: 'executing' }));
+  vi.stubGlobal('fetch', fetcher);
+  const pending = scheduleModel({ owner: 'task', pool: 'shared', background: true, signal: new AbortController().signal },
+    signal => apiClient.post('/private-models/complete', { text: 'private-input' }, { headers: { 'X-Model-Api-Key': 'fixture' }, signal }));
+  const rejected = expect(pending).rejects.toMatchObject({ status: 401 });
+  const id = fetcher.mock.calls[0][1].headers.get('X-Request-ID');
+  expect(fetcher.mock.calls[0][0]).toContain('/complete?background=1');
+  await vi.advanceTimersByTimeAsync(800);
+  expect(modelActivity.read()[0].phase).toBe('queued');
+  expect(fetcher.mock.calls[1][0]).toContain('/requests/' + id);
+  expect(fetcher.mock.calls[1][1].headers).toEqual({ Authorization: 'Bearer fixture-access' });
+  expect(fetcher.mock.calls[1][1].body).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(modelActivity.read()[0].phase).toBe('executing');
+  finish(Response.json({ detail: 'login' }, { status: 401 }));
+  await rejected;
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(modelActivity.read()).toEqual([]);
+});
 
 it('canonicalizes server roots and preserves reverse proxy prefixes', () => {
   expect(normalizeAccountServer('https://api.geiit.online/')).toBe('https://api.geiit.online/api/v1');

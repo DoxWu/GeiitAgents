@@ -1,4 +1,5 @@
 import { getAccountServer, accountFetch } from '@/services/accountServer';
+import { ModelTimeout } from './modelQueue';
 import { apiClient, getStoredTokens } from "@/api/client";
 
 import type { ModelMessageContent, ModelProfile } from "@/types/workbench";
@@ -295,6 +296,10 @@ async function relayStream(endpoint: string, body: unknown, signal: AbortSignal,
   try {
     const response = await accountFetch(`${getAccountServer()}${endpoint}`, { method: 'POST', body: JSON.stringify(body), signal,
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers }, cache: 'no-store', redirect: 'error', credentials: 'omit' });
+    if (response.status === 429 && response.headers.get('X-Request-Phase') === 'rejected') {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('服务端排队已满或等待超时，本次未调用模型。');
+    }
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel().catch(() => {});
       throw new Error(response.status === 401 ? '请重新登录知识库账号。' : '当前账号无权使用此模型连接。');
@@ -302,7 +307,7 @@ async function relayStream(endpoint: string, body: unknown, signal: AbortSignal,
     return await readModelResponse(response, signal, onChunk, true);
   } catch (error) {
     if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-    if (error instanceof Error && ['请重新登录知识库账号。', '当前账号无权使用此模型连接。'].includes(error.message)) throw error;
+    if (error instanceof ModelTimeout || error instanceof Error && ['请重新登录知识库账号。', '当前账号无权使用此模型连接。', '服务端排队已满或等待超时，本次未调用模型。'].includes(error.message)) throw error;
     throw new Error('云端模型请求失败或输出中断，请检查连接和模型权限后重试。');
   }
 }

@@ -1,3 +1,5 @@
+import { ModelProgress } from './ModelProgress';
+import { scheduleModel } from '@/services/modelQueue';
 import { useEffect, useRef, useState } from 'react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import type { GeneratedWorkImage, WorkImage } from '@/types/workbench';
@@ -38,21 +40,25 @@ export function ImageGenerator({ onImage, disabled = false, contextKey, requestP
   try { imageOutputFields(output, referenceImages.map(image => image.dataUrl)); requireImageOutputModel(profileId.startsWith('server:') ? serverModels.find(item => item.id === serverModelId)?.model ?? '' : chosen?.imageModel ?? '', output); } catch (reason) { outputError = reason instanceof Error ? reason.message : '输出参数无效。'; }
   async function generate(retry = false) {
     const useServer = profileId.startsWith('server:');
+    const owner = 'image:' + contextKey;
+    const generateRemote = (signal: AbortSignal, allowed: boolean, report?: (name: string) => void) =>
+      scheduleModel({ signal, owner, pool: 'image', remote: true, timeout: 180_000 }, requestSignal =>
+        generateServerImage(serverModelId, prompt, allowed, requestSignal, size, referenceImages, output, fallback || undefined, report));
     if ((!chosen && !useServer) || active.current || outputError) return;
     if (output) {
       const model = useServer ? serverModels.find(m => m.id === serverModelId)?.model ?? serverModelId : chosen!.imageModel!;
       setConsent(false); setFallback('');
       await runStudioImage(contextKey, prompt, model, (signal, report) => useServer
-        ? generateServerImage(serverModelId, prompt, consent, signal, size, referenceImages, output, fallback || undefined, report)
-        : useWorkbenchStore.getState().generateImage(chosen!.id, prompt, consent, signal, size, referenceImages, output));
+        ? generateRemote(signal, consent, report)
+        : useWorkbenchStore.getState().generateImage(chosen!.id, prompt, consent, signal, size, referenceImages, output, owner));
       return;
     }
     const current = capture(), controller = new AbortController(); active.current = controller;
     setBusy(true); setError(''); const allowed = consent; setConsent(false); setFallback('');
     try {
       const image = retry && recovery ? await recoverServerImage(recovery.ticket, controller.signal) : useServer
-        ? await generateServerImage(serverModelId, prompt, allowed, controller.signal, size, referenceImages, output, fallback || undefined)
-        : await useWorkbenchStore.getState().generateImage(chosen!.id, prompt, allowed, controller.signal, size, referenceImages, output);
+        ? await generateRemote(controller.signal, allowed)
+        : await useWorkbenchStore.getState().generateImage(chosen!.id, prompt, allowed, controller.signal, size, referenceImages, output, owner);
       if (!controller.signal.aborted && current()) {
         if (!output && !['image/png', 'image/jpeg', 'image/webp'].includes(image.mimeType)) throw new Error('此设计器仅支持PNG、JPEG或WebP图片，请在图片工作室生成SVG/GIF。');
         setRecovery(undefined); onImage(image as WorkImage);
@@ -69,6 +75,7 @@ export function ImageGenerator({ onImage, disabled = false, contextKey, requestP
       <p className="text-xs text-ink-secondary">{referenceImages.length ? `本次将直接发送${referenceImages.length}张参考原图及提示词给生图模型，请使用支持图片编辑的模型。参考图按上传顺序编号为图1、图2。` : '本次使用文字生图。上传参考图片后将使用图片编辑接口。'}</p>
       {(profileId.startsWith('server:') || chosen?.mode !== 'local') && <label className="flex items-start gap-2 text-xs"><input type="checkbox" checked={consent} disabled={busy || disabled} onChange={event => setConsent(event.target.checked)} />允许本次将上述描述{referenceImages.length ? `和${referenceImages.length}张参考原图` : ''}发送到所选云端生图模型，可能产生费用</label>}
       <div className="flex gap-2"><button type="button" className="work-command" disabled={!unlocked || busy || disabled || Boolean(outputError) || !prompt.trim() || (!profileId.startsWith('server:') && chosen?.mode !== 'local' && !consent) || profileId.startsWith('server:') && !consent} onClick={() => void generate()}>{busy ? '正在生成图片…' : '生成图片并放入设计'}</button>{busy && <button type="button" className="work-command" onClick={() => { if (output) return cancelStudioImage(contextKey); active.current?.abort(); active.current = null; setBusy(false); setError('已停止等待，请核对供应商记录。'); }}>取消生图</button>}</div>
+      {busy && <ModelProgress owner={'image:' + contextKey} />}
     </>}
     {job?.message && <p role="status" className="text-sm text-ink-secondary">{job.message}</p>}
     {(job?.recovery || recovery) && <button type="button" className="work-command" disabled={busy} onClick={() => output ? void runStudioImage(contextKey, '', '') : void generate(true)}>只重试下载（不会再次生图）</button>}
