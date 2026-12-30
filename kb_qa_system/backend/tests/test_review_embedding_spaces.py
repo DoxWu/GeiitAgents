@@ -120,7 +120,7 @@ def test_keyword_search_only_uses_searchable_document_states(monkeypatch):
 
     assert store.keyword_search("database知识库", top_k=3) == []
     assert len(session.statements) == 2
-    assert all("d.status IN ('completed', 'low_quality')" in sql for sql in session.statements)
+    assert all("d.status = 'completed'" in sql and "low_quality" not in sql for sql in session.statements)
 
 
 def test_openai_embedding_only_sends_dimensions_when_enabled():

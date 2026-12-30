@@ -40,7 +40,8 @@ import {
 import { apiClient } from "@/api/client";
 import { API_PATHS } from "@/utils/constants";
 import { cn } from "@/lib/utils";
-import { documentScope } from './DocumentScope';
+import { documentScope } from './scopeLabel';
+import { DocumentQualityPanel } from './DocumentQualityPanel';
 import type { DocumentResponse } from "@/types/document";
 
 /** 信息行属性 */
@@ -129,10 +130,10 @@ export function DocumentPreview() {
 
   /** 处理删除 */
   async function handleDelete(doc: DocumentResponse) {
-    if (!confirm(`确定删除文档"${doc.file_name}"吗？`)) return;
+    if (!confirm(doc.is_replacement ? `移除替换件“${doc.file_name}”？原件会继续保留。` : `确定删除文档"${doc.file_name}"吗？`)) return;
     try {
       await removeDocument(doc.id);
-      toast.success("文档已删除");
+      toast.success(doc.is_replacement ? "替换件已移除，原件已保留。" : "文档已删除");
     } catch (err) {
       toast.apiError("删除失败", err);
     }
@@ -155,7 +156,7 @@ export function DocumentPreview() {
 
   const doc = previewDocument;
   const IconComp = getFileIcon(doc.file_type);
-  const isProcessing = doc.status === "processing";
+  const isProcessing = doc.status === "processing" || doc.status === "pending";
   const isFailed = doc.status === "failed";
   const canPreview = isPreviewable(doc.file_type);
 
@@ -242,7 +243,6 @@ export function DocumentPreview() {
           )}
 
           {/* 错误信息 */}
-          {doc.status === 'low_quality' && <p className="mb-3 text-sm text-danger">文件已解析，质量未达问答要求。{doc.can_manage ? '核对提取内容后，可更换清晰的源文件或重新处理。' : '请联系上传人或管理员处理。'}</p>}
           {isFailed && doc.error_message && (
             <div className="mt-4 flex gap-2 rounded-lg border border-danger/30 bg-danger/10 p-3 dark:border-danger/40 dark:bg-danger/20">
               <AlertTriangle className="h-4 w-4 shrink-0 text-danger" />
@@ -256,7 +256,7 @@ export function DocumentPreview() {
           )}
 
           {/* 质量信息 */}
-          {doc.quality_score !== null && (
+          {!isProcessing && doc.quality_score !== null && (
             <div className="mt-4 flex gap-2 rounded-lg border border-line bg-surface p-3">
               <ShieldCheck
                 className={cn(
@@ -275,6 +275,8 @@ export function DocumentPreview() {
               </div>
             </div>
           )}
+
+          <DocumentQualityPanel doc={doc} key={[doc.id, doc.status, doc.visibility, doc.organization_id, doc.can_manage, doc.replacement_id].join(':')} />
 
           {/* 内容预览区 */}
           {doc.status === "completed" && canPreview && (
@@ -410,7 +412,7 @@ export function DocumentPreview() {
 
         {/* 底部操作区 */}
         <div className="flex gap-2 border-t border-line px-4 py-3">
-          {doc.can_manage && (isFailed || doc.status === "low_quality") && (
+          {doc.can_manage && !doc.replacement_id && (isFailed || doc.status === "low_quality") && (
             <Button
               variant="secondary"
               size="sm"
@@ -420,14 +422,14 @@ export function DocumentPreview() {
               重新处理
             </Button>
           )}
-          {doc.can_manage && <Button
+          {doc.can_manage && !doc.replacement_id && <Button
             variant="danger"
             size="sm"
             className="ml-auto"
             icon={<Trash2 className="h-3.5 w-3.5" />}
             onClick={() => handleDelete(doc)}
           >
-            删除文档
+            {doc.is_replacement ? '移除替换件' : '删除文档'}
           </Button>}
         </div>
       </aside>

@@ -38,11 +38,11 @@ from app.core.redis import RedisManager, RedisKeys
 from app.api.deps import get_current_active_user, get_current_regular_user
 from app.models.user import User
 from app.models.document import Document
+from app.models.organization import OrganizationMembership
 from app.schemas.document import (
     DocumentResponse,
     DocumentListResponse,
     TaskStatusResponse,
-    DocumentProcessSummary,
     DocumentRenameRequest,
     BatchDeleteRequest,
     BatchMoveRequest,
@@ -175,7 +175,9 @@ def _upload_receipt(db: Session, user: User, upload_id: uuid.UUID):
     row = db.query(Document).filter(Document.upload_receipt == f"{user.id}:{upload_id.hex}").first()
     if row is None:
         return None
-    if row.is_deleted or row.user_id != user.id or not permission_service.can_access_document(db, user.id, row.id, user.is_superuser):
+    if row.is_deleted or not permission_service.can_access_document(db, user.id, row.id, user.is_superuser):
+        raise HTTPException(409, "该上传已受理，但文档已移除或不可访问。")
+    if row.user_id != user.id and not permission_service.can_manage_document(db, user.id, row.id, user.is_superuser):
         raise HTTPException(409, "该上传已受理，但文档已移除或不可访问。")
     return row
 
@@ -265,6 +267,53 @@ async def upload_document(
         400: 文件类型不支持或文件过大
         409: 文件内容与现有活跃文档重复（FILE_HASH_CONFLICT，附带冲突详情）
     """
+    return await _store_upload(
+        db, current_user, file, upload_id, title, category, tags, visibility, folder_id,
+        organization_id, conflict_resolution,
+    )
+
+
+def _source_id(row: Document) -> int | None:
+    return row.supersedes_document_id or (row.metadata_ or {}).get("replaced_document_id")
+
+
+def _replacement_source(db: Session, user: User, document_id: int, visibility: str, org_id: int | None):
+    row = db.query(Document).filter(
+        Document.id == document_id, Document.is_deleted.is_(False),
+    ).populate_existing().with_for_update().first()
+    if not row or not permission_service.can_manage_document(db, user.id, document_id, user.is_superuser):
+        raise HTTPException(404, "文档不存在或无权操作。")
+    if (row.visibility, row.organization_id) != (visibility, org_id):
+        raise HTTPException(409, "文档归属已变化，请刷新后重新确认。")
+    if row.status not in ("low_quality", "failed") or row.supersedes_document_id:
+        raise HTTPException(409, "只能替换低质量或处理失败的原文档，请刷新后重试。")
+    return row
+
+
+@router.post("/{document_id}/replacement", response_model=DocumentResponse, status_code=201,
+             dependencies=[Depends(rate_limit("upload", per_hour=settings.RATE_LIMIT_UPLOAD_PER_HOUR))])
+async def replace_document(
+    document_id: int, file: Annotated[UploadFile, File()], upload_id: Annotated[uuid.UUID, Form()],
+    visibility: Annotated[str, Form(pattern="^(public|private|organization)$")],
+    db: Annotated[Session, Depends(get_db)], current_user: Annotated[User, Depends(get_current_regular_user)],
+    organization_id: Annotated[int | None, Form(ge=1)] = None,
+):
+    """Submit a candidate in the original scope, preserving ownership and folder."""
+    if not permission_service.can_manage_document(db, current_user.id, document_id, current_user.is_superuser):
+        accepted = _upload_receipt(db, current_user, upload_id)
+        if not accepted or _source_id(accepted) != document_id:
+            raise HTTPException(404, "文档不存在或无权操作。")
+    return await _store_upload(
+        db, current_user, file, upload_id, None, "other", "", visibility, None,
+        organization_id, "overwrite", replacement_id=document_id,
+    )
+
+
+async def _store_upload(
+    db: Session, current_user: User, file: UploadFile, upload_id: uuid.UUID | None, title: str | None,
+    category: str, tags: str, visibility: str, folder_id: int | None, organization_id: int | None,
+    conflict_resolution: str | None, *, replacement_id: int | None = None,
+):
     # 0. 校验冲突处理参数（提前拒绝非法值，避免后续逻辑误用）
     VALID_RESOLUTIONS = {"rename", "overwrite", "keep_both"}
     if conflict_resolution is not None and conflict_resolution not in VALID_RESOLUTIONS:
@@ -312,7 +361,9 @@ async def upload_document(
     #   扫描完成前文档状态保持 pending_scan，扫描通过后才进入处理流水线
 
     # 校验可见性（普通用户请求 public 会被降级为 private）
-    effective_visibility = permission_service.validate_visibility(visibility, current_user, db, organization_id)
+    effective_visibility = visibility if replacement_id is not None else permission_service.validate_visibility(
+        visibility, current_user, db, organization_id
+    )
 
     # 修复问题3a：校验并设置 folder_id
     # 作用：此前上传接口不接受 folder_id，文档一律归入未分类。
@@ -422,19 +473,31 @@ async def upload_document(
             if accepted:
                 org = organization_id if effective_visibility == VISIBILITY_ORGANIZATION else None
                 if (not file_hash or accepted.file_hash != file_hash or accepted.visibility != effective_visibility
-                        or accepted.folder_id != effective_folder_id or accepted.organization_id != org):
+                        or accepted.organization_id != org
+                        or replacement_id is not None and _source_id(accepted) != replacement_id
+                        or replacement_id is None and (accepted.folder_id != effective_folder_id or accepted.user_id != current_user.id)):
                     raise HTTPException(409, "该回执已用于另一文件或目标，请重新选择。")
                 os.remove(file_path)
                 return permission_service.describe_documents(db, current_user.id, [accepted], current_user.is_superuser)[0]
         # 文档重名/重传修复：仅检查当前用户的活跃文档（is_deleted=False），
         # 软删除的文档不再阻塞重新上传。根据 conflict_resolution 处理冲突。
         existing = None
-        if file_hash:
+        owner_id = current_user.id
+        if replacement_id is not None:
+            existing = _replacement_source(db, current_user, replacement_id, visibility, organization_id)
+            owner_id, effective_folder_id, title = existing.user_id, existing.folder_id, existing.title
+            if not file_size or not file_hash:
+                raise HTTPException(400, "替换文件为空或无法读取。")
+            if existing.file_hash == file_hash:
+                raise HTTPException(409, "文件内容没有变化，请使用重新处理或选择修订后的文件。")
+        elif file_hash:
             existing = db.query(Document).filter(
                 Document.file_hash == file_hash,
                 Document.is_deleted == False,
                 Document.user_id == current_user.id,
-            ).first()
+                Document.visibility == effective_visibility,
+                Document.organization_id == (organization_id if effective_visibility == VISIBILITY_ORGANIZATION else None),
+            ).order_by(Document.id).first()
 
         if existing:
             if conflict_resolution is None:
@@ -470,6 +533,14 @@ async def upload_document(
                 pass
             elif conflict_resolution == "overwrite":
                 # A31: defer the switch until the replacement is indexed successfully.
+                if replacement_id is None:
+                    existing = db.query(Document).filter(Document.id == existing.id).populate_existing().with_for_update().one()
+                    org = organization_id if effective_visibility == VISIBILITY_ORGANIZATION else None
+                    if (existing.is_deleted or existing.user_id != current_user.id
+                            or existing.supersedes_document_id or existing.status in ("pending", "processing")
+                            or (existing.visibility, existing.organization_id) != (effective_visibility, org)
+                            or not permission_service.can_manage_document(db, current_user.id, existing.id, current_user.is_superuser)):
+                        raise HTTPException(409, "原文档的范围或状态不允许覆盖，请刷新或保留两者。")
                 logger.info(f"冲突处理=overwrite: 准备替换 doc_id={existing.id}")
                 pending = db.query(Document).filter(Document.supersedes_document_id == existing.id).first()
                 if pending:
@@ -481,7 +552,7 @@ async def upload_document(
                     f"冲突处理=keep_both: 保留两者, user_id={current_user.id}"
                 )
 
-        queue_admission_token = acquire_document_admission(db, current_user.id)
+        queue_admission_token = acquire_document_admission(db, owner_id)
 
         # 6. 创建数据库记录
         doc_title = title if title else safe_filename
@@ -502,11 +573,12 @@ async def upload_document(
             status="pending",
             processing_step="uploaded",
             processing_progress=0,
-            user_id=current_user.id,
+            user_id=owner_id,
             visibility=effective_visibility,
             organization_id=organization_id if effective_visibility == VISIBILITY_ORGANIZATION else None,
             folder_id=effective_folder_id,
-            metadata_={"category": category, "tags": tag_list} if tag_list else None,
+            metadata_=({k: v for k, v in (existing.metadata_ or {}).items() if k in ("category", "tags")}
+                       if replacement_id is not None else {"category": category, "tags": tag_list} if tag_list else None),
             supersedes_document_id=existing.id if existing and conflict_resolution == "overwrite" else None,
         )
 
@@ -598,6 +670,7 @@ def list_documents(
     search: Optional[str] = Query(
         None, max_length=200, description="搜索标题或原始文件名（不搜索正文）"
     ),
+    quality_requests: bool = Query(False, description="仅显示我可管理的待处理质量请求"),
     # M-6 修复：status 参数枚举校验，防止无效状态值导致空查询
     status: Optional[str] = Query(
         None,
@@ -721,6 +794,17 @@ def list_documents(
     # 状态筛选
     if status:
         query = query.filter(Document.status == status)
+    if quality_requests:
+        query = query.filter(Document.quality_requested_at.isnot(None))
+        if not current_user.is_superuser:
+            admin_orgs = db.query(OrganizationMembership.organization_id).filter(
+                OrganizationMembership.user_id == current_user.id,
+                OrganizationMembership.role == "org_admin", OrganizationMembership.status == "active",
+            )
+            query = query.filter(or_(
+                Document.user_id == current_user.id,
+                and_(Document.visibility == VISIBILITY_ORGANIZATION, Document.organization_id.in_(admin_orgs)),
+            ))
 
     if file_type:
         extension = file_type.lower()
@@ -873,6 +957,56 @@ def get_document(
 # 删除文档（软删除）
 # ============================================
 
+@router.post("/{document_id}/quality-request", response_model=DocumentResponse,
+             dependencies=[Depends(rate_limit("document_quality_request", per_minute=30))])
+def request_document_review(
+    document_id: int, db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_regular_user)],
+):
+    doc = db.query(Document).filter(Document.id == document_id, Document.is_deleted.is_(False)).with_for_update().first()
+    if not doc or not permission_service.can_access_document(db, current_user.id, document_id, current_user.is_superuser):
+        raise HTTPException(404, "文档不存在或无权访问。")
+    if doc.status != "low_quality" or doc.supersedes_document_id is not None:
+        raise HTTPException(409, "此文档当前不需要提交质量请求，请刷新后查看。")
+    if permission_service.can_manage_document(db, current_user.id, doc.id, current_user.is_superuser):
+        raise HTTPException(409, "你可以直接重新处理或替换此文档。")
+    if not doc.quality_requested_at:
+        doc.quality_requested_at = datetime.now()
+        db.commit()
+        db.refresh(doc)
+    return permission_service.describe_documents(db, current_user.id, [doc], current_user.is_superuser)[0]
+
+
+@router.get("/{document_id}/extracted", response_class=PlainTextResponse)
+def extracted_document(
+    document_id: int, db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_regular_user)],
+):
+    row = db.query(Document).filter(Document.id == document_id, Document.is_deleted.is_(False)).first()
+    if not row or not permission_service.can_manage_document(db, current_user.id, row.id, current_user.is_superuser):
+        raise HTTPException(404, "文档不存在或无权操作。")
+    if row.status != "low_quality":
+        raise HTTPException(409, "文档状态已变化，请刷新后查看。")
+    return PlainTextResponse((row.content or "")[:100_000], headers={"Cache-Control": "no-store"})
+
+
+def _has_candidate(db: Session, document_id: int) -> bool:
+    return db.query(Document.id).filter(
+        Document.supersedes_document_id == document_id, Document.is_deleted.is_(False),
+    ).first() is not None
+
+
+def _edit_blocker(db: Session, user: User, row: Document, *, moving: bool = False) -> str | None:
+    db.refresh(row, with_for_update=True)
+    if row.is_deleted or not permission_service.can_manage_document(db, user.id, row.id, user.is_superuser):
+        return "文档不存在或无权操作。"
+    if _has_candidate(db, row.id):
+        return "已有替换文件，请先等待处理完成，或在预览中移除替换件。"
+    if moving and row.supersedes_document_id:
+        return "替换文件沿用原文档的归属，处理完成前不能移动。"
+    return None
+
+
 @router.delete(
     "/{document_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -880,6 +1014,7 @@ def get_document(
 )
 def delete_document(
     request: Request,
+    replacement_only: bool = False,
     # L-4 修复：路径参数正整数校验，防止 document_id=0 或负数导致异常查询
     document_id: int = Path(..., ge=1, description="文档ID（正整数）"),
     db: Session = Depends(get_db),
@@ -926,6 +1061,10 @@ def delete_document(
             detail={"error": {"code": "DOCUMENT_NOT_FOUND", "message": "文档不存在"}}
         )
 
+    if reason := _edit_blocker(db, current_user, document):
+        raise HTTPException(409, reason)
+    if replacement_only and document.supersedes_document_id is None:
+        raise HTTPException(409, "新文件已生效，无法再按替换件移除，请刷新后查看。")
     # M-4 修复：超级管理员删除他人文档时记录审计日志
     if current_user.is_superuser and document.user_id != current_user.id:
         _audit_superuser_action(
@@ -1066,7 +1205,8 @@ def reprocess_document(
     queue_admission_token = None
     try:
         # H-3 TOCTOU: refresh under the distributed lock before reprocessing.
-        db.refresh(document)
+        if reason := _edit_blocker(db, current_user, document):
+            raise HTTPException(409, reason)
         if document.status in {"pending", "processing"}:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1201,6 +1341,8 @@ def move_document(
             detail={"error": {"code": "DOCUMENT_NOT_FOUND", "message": "文档不存在"}}
         )
 
+    if reason := _edit_blocker(db, current_user, document, moving=True):
+        raise HTTPException(409, reason)
     # 修复问题3b：判断 folder_id 是否在查询参数中显式传递
     # 作用：HTTP 查询字符串无法区分"传 null"和"不传"，FastAPI 默认两者都给 None。
     #       通过 request.query_params 判断是否真的传了该参数：
@@ -1362,6 +1504,10 @@ def get_document_content(
             detail={"error": {"code": "DOCUMENT_NOT_FOUND", "message": "文档不存在"}}
         )
 
+    if document.status != "completed" and not permission_service.can_manage_document(
+        db, current_user.id, document_id, current_user.is_superuser
+    ):
+        raise HTTPException(404, "文档尚未开放预览或无权访问。")
     from app.services.document_lifecycle import uploaded_file
 
     file_abs_path = uploaded_file(document.file_path, settings.UPLOAD_DIR)
@@ -1523,6 +1669,8 @@ def rename_document(
             detail={"error": {"code": "DOCUMENT_NOT_FOUND", "message": "文档不存在"}}
         )
 
+    if reason := _edit_blocker(db, current_user, document):
+        raise HTTPException(409, reason)
     # M-4 修复：超级管理员重命名他人文档时记录审计日志
     if current_user.is_superuser and document.user_id != current_user.id:
         _audit_superuser_action(
@@ -1619,6 +1767,10 @@ def batch_delete_documents(
             failed.append({"document_id": doc_id, "reason": "文档不存在"})
             continue
 
+        if reason := _edit_blocker(db, current_user, document):
+            failed.append({"document_id": doc_id, "reason": reason})
+            db.rollback()
+            continue
         # 超管操作他人文档记录审计日志
         if current_user.is_superuser and document.user_id != current_user.id:
             _audit_superuser_action(
@@ -1629,6 +1781,7 @@ def batch_delete_documents(
             )
 
         # 软删除：先 commit DB 再删向量（C-4 修复原则，与单删一致）
+        document.supersedes_document_id = None
         document.is_deleted = True
         document.deleted_at = datetime.now()
         document.status = "deleted"
@@ -1779,6 +1932,10 @@ def batch_move_documents(
             failed.append({"document_id": doc_id, "reason": "文档不存在"})
             continue
 
+        if reason := _edit_blocker(db, current_user, document, moving=True):
+            failed.append({"document_id": doc_id, "reason": reason})
+            db.rollback()
+            continue
         # 超管操作他人文档记录审计日志
         if current_user.is_superuser and document.user_id != current_user.id:
             _audit_superuser_action(
@@ -1887,22 +2044,14 @@ def get_document_task_status(
             detail={"error": {"code": "DOCUMENT_NOT_FOUND", "message": "文档不存在"}}
         )
 
-    # 优先查询 Celery 任务状态
-    if document.task_id:
+    # Terminal document state survives expiry of the task result. A Celery
+    # SUCCESS can also mean low quality, or a parent dispatching its child.
+    if document.task_id and document.status in ("pending", "processing"):
         try:
             from app.core.celery_app import get_task_status
             task_info = get_task_status(document.task_id)
-            # 修复 Issue 5：用文档记录中的进度覆盖 Celery 进度
-            # 作用：document_tasks.py 的进度回调会实时更新 document.processing_progress，
-            #       比 Celery 原生进度更精确（Celery 不记录业务进度）。
-            #       但当文档状态已为终态（completed/failed）时，直接用 100/0 避免不一致。
-            if document.status == "completed":
-                task_info["progress"] = 100
-            elif document.status == "failed":
-                task_info["progress"] = 0
-            else:
-                # 处理中：使用文档记录的进度（由进度回调实时更新）
-                task_info["progress"] = document.processing_progress
+            task_info["document_status"] = document.status
+            task_info["progress"] = document.processing_progress
             return task_info
         except Exception as e:
             logger.warning(f"查询 Celery 任务状态失败: {e}")
@@ -1920,8 +2069,10 @@ def get_document_task_status(
 
     return {
         "task_id": document.task_id or "",
+        "document_status": document.status,
         "status": status_map.get(document.status, "PENDING"),
-        "progress": document.processing_progress,
+        "progress": (100 if document.status in ("completed", "low_quality")
+                     else 0 if document.status == "failed" else document.processing_progress),
         "result": {
             "document_id": document.id,
             "status": document.status,
@@ -1988,7 +2139,7 @@ def import_from_url(
     # 安全要求：必须在实际 HTTP 请求前校验，是第一道防线
     try:
         validated_url = validate_url(url, allow_private=settings.is_development)
-    except URLValidationError as e:
+    except URLValidationError:
         # M-21 修复：错误信息脱敏，不回显内网拓扑（如 IP 地址）
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1999,11 +2150,14 @@ def import_from_url(
     # 作用：相同 URL 不重复导入，避免创建重复文档
     # 实现：计算 URL 哈希，存入 file_hash 字段，导入前检查是否已存在
     import hashlib
+    effective_visibility = permission_service.validate_visibility(visibility, current_user, db, organization_id)
     url_hash = hashlib.sha256(validated_url.encode("utf-8")).hexdigest()
     existing_url_doc = db.query(Document).filter(
         Document.file_hash == url_hash,
         Document.is_deleted == False,
         Document.user_id == current_user.id,
+        Document.visibility == effective_visibility,
+        Document.organization_id == (organization_id if effective_visibility == VISIBILITY_ORGANIZATION else None),
     ).first()
     if existing_url_doc:
         raise HTTPException(
@@ -2060,9 +2214,6 @@ def import_from_url(
     # 4. 创建数据库记录
     doc_title = title if title else validated_url[:200]
     tag_list = [tag.strip() for tag in tags.split(",") if tag.strip()] if tags else []
-
-    # 校验可见性（普通用户请求 public 会被降级为 private）
-    effective_visibility = permission_service.validate_visibility(visibility, current_user, db, organization_id)
 
     db_document = Document(
         title=doc_title,

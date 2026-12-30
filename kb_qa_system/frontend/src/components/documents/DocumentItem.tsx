@@ -80,7 +80,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
 
   /** 处理点击事件：多选模式下切换选中，非多选模式下打开预览 */
   function handleClick() {
-    if (selectionMode && document.can_manage) {
+    if (selectionMode && document.can_manage && !document.replacement_id && !document.is_replacement) {
       toggleSelect(document.id);
     } else {
       openPreview(document);
@@ -96,10 +96,10 @@ export function DocumentItem({ document }: DocumentItemProps) {
   /** 处理删除 */
   async function handleDelete() {
     setMenuOpen(false);
-    if (!confirm(`确定删除文档"${document.file_name}"吗？`)) return;
+    if (!confirm(document.is_replacement ? `移除替换件“${document.file_name}”？原件会继续保留。` : `确定删除文档"${document.file_name}"吗？`)) return;
     try {
       await removeDocument(document.id);
-      toast.success("文档已删除");
+      toast.success(document.is_replacement ? "替换件已移除，原件已保留。" : "文档已删除");
     } catch (err) {
       toast.apiError("删除失败", err);
     }
@@ -138,7 +138,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
       onClick={handleClick}
     >
       {/* 多选复选框（多选模式下显示） */}
-      {selectionMode && document.can_manage && (
+      {selectionMode && document.can_manage && !document.replacement_id && !document.is_replacement && (
         <button
           onClick={handleCheckboxClick}
           className={cn(
@@ -183,8 +183,15 @@ export function DocumentItem({ document }: DocumentItemProps) {
             {getStatusLabel(document.status)}
           </Badge>
           <DocumentScope doc={document} />
-          {document.status === 'low_quality' && <span className="text-xs text-danger">解析完成 · 暂不可问答</span>}
         </div>
+        {(document.status === 'low_quality' || document.is_replacement || document.replacement_id || document.quality_requested_at) && (
+          <div className="mt-1 flex flex-wrap gap-x-2 text-xs">
+            {document.status === 'low_quality' && <span className="text-danger">暂不可问答</span>}
+            {document.quality_requested_at && <span className="text-brand">{document.can_manage ? '待处理的质量请求' : '已请求处理'}</span>}
+            {document.is_replacement && <span className="text-ink-secondary">替换件 · 原件已保留</span>}
+            {document.replacement_id && <span className="text-brand">替换件：{getStatusLabel(document.replacement_status ?? 'pending')}</span>}
+          </div>
+        )}
         <div className="mt-0.5 flex items-center gap-2 text-xs text-ink-tertiary">
           <span>{formatFileSize(document.file_size)}</span>
           <span>·</span>
@@ -231,7 +238,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
         </button>
 
         {/* 更多操作菜单 */}
-        {document.can_manage && <div className="relative">
+        {document.can_manage && !document.replacement_id && <div className="relative">
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -253,8 +260,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
                 }}
               />
               <div className="absolute right-0 top-8 z-20 w-32 rounded-md border border-line bg-surface py-1 shadow-lg">
-                {/* 修复 Issue 6：移动文档到其他分支 */}
-                <button
+                {!document.is_replacement && <button
                   onClick={(e) => {
                     e.stopPropagation();
                     handleMove();
@@ -263,7 +269,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
                 >
                   <FolderInput className="h-3 w-3" />
                   移动到分支
-                </button>
+                </button>}
                 {canRetry && (
                   <button
                     onClick={(e) => {
@@ -284,7 +290,7 @@ export function DocumentItem({ document }: DocumentItemProps) {
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-xs text-danger hover:bg-muted"
                 >
                   <Trash2 className="h-3 w-3" />
-                  删除
+                  {document.is_replacement ? '移除替换件' : '删除'}
                 </button>
               </div>
             </>

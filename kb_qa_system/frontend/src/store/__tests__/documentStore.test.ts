@@ -692,7 +692,7 @@ describe("documentStore", () => {
       // startDocumentPoll 立即执行一次 poll
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledWith(1);
+      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledWith(1, expect.any(AbortSignal));
       expect(useDocumentStore.getState().documents[0].processing_progress).toBe(
         60,
       );
@@ -780,7 +780,7 @@ describe("documentStore", () => {
 
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledWith(1);
+      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledWith(1, expect.any(AbortSignal));
     });
 
     it("不为 completed 状态的文档启动轮询", () => {
@@ -797,7 +797,7 @@ describe("documentStore", () => {
       expect(mockDocumentApi.getTaskStatus).not.toHaveBeenCalled();
     });
 
-    it("不为无 task_id 的文档启动轮询", () => {
+    it("任务编号未写入时仍可按文档编号轮询数据库状态", () => {
       const doc = createMockDocument({
         id: 1,
         status: "processing",
@@ -808,10 +808,10 @@ describe("documentStore", () => {
       const { startPollingIfNeeded } = useDocumentStore.getState();
       startPollingIfNeeded();
 
-      expect(mockDocumentApi.getTaskStatus).not.toHaveBeenCalled();
+      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledWith(1, expect.any(AbortSignal));
     });
 
-    it("轮询失败时停止该文档的轮询", async () => {
+    it("连续三次网络错误后停止该文档的轮询", async () => {
       const doc = createMockDocument({
         id: 1,
         status: "processing",
@@ -819,7 +819,7 @@ describe("documentStore", () => {
       });
       useDocumentStore.setState({ documents: [doc] });
 
-      mockDocumentApi.getTaskStatus.mockRejectedValueOnce(new Error("网络错误"));
+      mockDocumentApi.getTaskStatus.mockRejectedValue(new Error("网络错误"));
 
       const { startPollingIfNeeded } = useDocumentStore.getState();
       startPollingIfNeeded();
@@ -829,9 +829,54 @@ describe("documentStore", () => {
       // 第一次调用失败
       expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledOnce();
 
-      // 推进时间，不应再次调用（轮询已停止）
+      // 连续失败有界；暂时断网无需立刻刷新页面
       await vi.advanceTimersByTimeAsync(10000);
-      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledOnce();
+      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledTimes(3);
+    });
+
+    it("按最终文档状态显示低质量；筛选外的替换件仍可查看原因并继续处理", async () => {
+      const source = createMockDocument({ id: 1, status: "low_quality", replacement_id: 2, replacement_status: "processing" });
+      const child = createMockDocument({ id: 2, status: "processing", is_replacement: true, supersedes_document_id: 1 });
+      useDocumentStore.setState({ documents: [source], previewDocument: child, previewOpen: true });
+      mockDocumentApi.getTaskStatus.mockResolvedValueOnce({ status: "SUCCESS", progress: 100 });
+      mockDocumentApi.getDocumentDetail.mockResolvedValueOnce({ ...child, status: "low_quality", quality_issues: ["缺页"] });
+      mockDocumentApi.getDocuments.mockResolvedValueOnce({ items: [{ ...source, replacement_status: "low_quality" }], total: 1 });
+      useDocumentStore.getState().startPollingIfNeeded();
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledTimes(1);
+      expect(useDocumentStore.getState().previewDocument).toMatchObject({ id: 2, status: "low_quality", quality_issues: ["缺页"] });
+    });
+
+    it("父任务成功但子任务尚未完成时继续等待，成功切换后从原件跟随新文档", async () => {
+      const source = createMockDocument({ id: 1, status: "low_quality", replacement_id: 2, replacement_status: "processing" });
+      useDocumentStore.setState({ documents: [source], previewDocument: source, previewOpen: true });
+      mockDocumentApi.getTaskStatus
+        .mockResolvedValueOnce({ status: "SUCCESS", document_status: "processing", progress: 15 })
+        .mockResolvedValueOnce({ status: "SUCCESS", document_status: "completed", progress: 100 });
+      mockDocumentApi.getDocumentDetail.mockResolvedValueOnce(createMockDocument({ id: 2, status: "completed" }));
+      mockDocumentApi.getDocuments.mockResolvedValueOnce({ items: [], total: 0 });
+      useDocumentStore.getState().startPollingIfNeeded();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useDocumentStore.getState().previewDocument?.id).toBe(1);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(useDocumentStore.getState().previewDocument).toMatchObject({ id: 2, status: "completed" });
+    });
+
+    it("重置账户后丢弃旧任务返回的内容，同一文档没有重叠的轮询", async () => {
+      const doc = createMockDocument({ status: "processing" });
+      useDocumentStore.setState({ documents: [doc] });
+      let finish!: (value: unknown) => void;
+      mockDocumentApi.getTaskStatus.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      useDocumentStore.getState().startPollingIfNeeded();
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(mockDocumentApi.getTaskStatus).toHaveBeenCalledTimes(1);
+      const signal = mockDocumentApi.getTaskStatus.mock.calls[0][1];
+      useDocumentStore.getState().reset();
+      expect(signal.aborted).toBe(true);
+      finish({ status: "SUCCESS", progress: 100 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockDocumentApi.getDocumentDetail).not.toHaveBeenCalled();
+      expect(mockDocumentApi.getDocuments).not.toHaveBeenCalled();
     });
 
     it("同步更新预览中的文档状态", async () => {

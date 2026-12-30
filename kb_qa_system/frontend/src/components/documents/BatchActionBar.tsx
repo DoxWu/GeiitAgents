@@ -34,11 +34,11 @@ export function BatchActionBar() {
   const [batchMoveOpen, setBatchMoveOpen] = useState(false);
 
   const selectedCount = selectedDocIds.size;
-  const allSelected = selectedCount > 0 && selectedCount === documents.filter(doc => doc.can_manage).length;
+  const allSelected = selectedCount > 0 && selectedCount === documents.filter(doc => doc.can_manage && !doc.replacement_id && !doc.is_replacement).length;
 
   /** 处理批量删除 */
   async function handleBatchDelete() {
-    if (!confirm(`确定删除选中的 ${selectedCount} 个文档吗？此操作可恢复（软删除）。`)) {
+    if (!confirm(`确定删除选中的 ${selectedCount} 个文档吗？删除后将无法继续用于问答。`)) {
       return;
     }
     try {

@@ -42,6 +42,7 @@ export async function getDocuments(
   if (params.page) query.set("page", String(params.page));
   if (params.page_size) query.set("page_size", String(params.page_size));
   if (params.status) query.set("status", params.status);
+  if (params.quality_requests) query.set("quality_requests", "true");
   if (params.file_type) query.set("file_type", params.file_type);
   if (params.date_from) query.set("date_from", params.date_from);
   if (params.date_to) query.set("date_to", params.date_to);
@@ -70,8 +71,31 @@ export async function getDocuments(
  */
 export async function getDocumentDetail(
   id: number,
+  signal?: AbortSignal,
 ): Promise<DocumentResponse> {
-  return apiClient.get<DocumentResponse>(API_PATHS.DOCUMENT_DETAIL(id));
+  return apiClient.get<DocumentResponse>(API_PATHS.DOCUMENT_DETAIL(id), { signal, cache: "no-store" });
+}
+
+export function requestQualityReview(id: number, signal: AbortSignal) {
+  return apiClient.post<DocumentResponse>(API_PATHS.DOCUMENT_DETAIL(id) + "/quality-request", undefined, { signal });
+}
+
+export function getExtracted(id: number, signal: AbortSignal) {
+  return apiClient.getText(API_PATHS.DOCUMENT_DETAIL(id) + "/extracted", { signal, cache: "no-store" });
+}
+
+export function replaceDocument(
+  doc: DocumentResponse, file: File, uploadId: string, onProgress: (percent: number) => void, signal: AbortSignal,
+) {
+  const data = new FormData();
+  data.set("file", file);
+  data.set("upload_id", uploadId);
+  data.set("visibility", doc.visibility);
+  if (doc.visibility === "organization") {
+    if (!doc.organization_id) throw new Error("未能确认所属组织，请刷新文档后重试。");
+    data.set("organization_id", String(doc.organization_id));
+  }
+  return apiClient.upload<DocumentResponse>(API_PATHS.DOCUMENT_DETAIL(doc.id) + "/replacement", data, onProgress, signal);
 }
 
 /**
@@ -79,20 +103,20 @@ export async function getDocumentDetail(
  *
  * @param id - 文档ID
  */
-export async function deleteDocument(id: number): Promise<void> {
-  await apiClient.delete(API_PATHS.DOCUMENT_DETAIL(id));
+export async function deleteDocument(id: number, replacementOnly = false): Promise<void> {
+  await apiClient.delete(API_PATHS.DOCUMENT_DETAIL(id) + (replacementOnly ? "?replacement_only=true" : ""));
 }
 
 /**
  * 重新处理文档
  *
  * @param id - 文档ID
- * @returns 任务状态响应
+ * @returns 最新文档状态
  */
 export async function reprocessDocument(
   id: number,
-): Promise<TaskStatusResponse> {
-  return apiClient.post<TaskStatusResponse>(
+): Promise<DocumentResponse> {
+  return apiClient.post<DocumentResponse>(
     API_PATHS.DOCUMENT_REPROCESS(id),
   );
 }
@@ -249,9 +273,11 @@ export function confirmUpload(id: string, signal: AbortSignal) {
  */
 export async function getTaskStatus(
   documentId: number,
+  signal?: AbortSignal,
 ): Promise<TaskStatusResponse> {
   return apiClient.get<TaskStatusResponse>(
     API_PATHS.DOCUMENT_TASK_STATUS(documentId),
+    { signal, cache: "no-store" },
   );
 }
 

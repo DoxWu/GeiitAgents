@@ -28,6 +28,8 @@ it("exposes status, type and date filters and can clear them", () => {
 
   store.documentFilters = { status: "failed", file_type: ".pdf", date_from: "2026-10-01", date_to: "" };
   rerender(<DocumentFilters />);
+  fireEvent.click(screen.getByLabelText("待我处理的质量请求"));
+  expect(store.setDocumentFilters).toHaveBeenLastCalledWith({ quality_requests: true, status: "" });
   fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
-  expect(store.setDocumentFilters).toHaveBeenLastCalledWith({ status: "", file_type: "", date_from: "", date_to: "" });
+  expect(store.setDocumentFilters).toHaveBeenLastCalledWith({ status: "", file_type: "", date_from: "", date_to: "", quality_requests: false });
 });

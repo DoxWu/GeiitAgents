@@ -247,6 +247,12 @@ def process_document_task(self, document_id: int, *, parent_id: str | None = Non
             chunk_count = vector_store.add_chunks(chunk_dicts, document_id=document.id)
 
         # 7. 更新文档为完成状态
+        # A deleted candidate must never retire the source after a slow parse.
+        document = db.query(Document).filter(Document.id == document_id).populate_existing().with_for_update().first()
+        if not document or document.is_deleted:
+            return {"document_id": document_id, "status": "deleted"}
+        if document.task_id != self.request.id or document.status != "processing":
+            return {"document_id": document_id, "status": "superseded"}
         document.status = "completed"
         document.chunk_count = chunk_count
         document.content = ctx.cleaned_text[:100000] if ctx.cleaned_text else None  # 限制长度
@@ -254,12 +260,15 @@ def process_document_task(self, document_id: int, *, parent_id: str | None = Non
         total_tokens = sum(c.token_count for c in ctx.chunks)
         document.total_tokens = total_tokens
         # 8. 标记低质量文档
-        if ctx.quality_score < settings.DOCUMENT_QUALITY_THRESHOLD:
+        if not chunk_count or ctx.quality_score < settings.DOCUMENT_QUALITY_THRESHOLD:
             document.status = "low_quality"
-            logger.warning(
-                f"文档质量分偏低（{ctx.quality_score}），标记为 low_quality"
-            )
+            if not chunk_count:
+                document.quality_issues = [*(document.quality_issues or []), "未提取到可检索的正文片段"]
+            logger.warning("文档不满足问答条件（doc_id=%s, score=%s, chunks=%s）",
+                           document_id, ctx.quality_score, chunk_count)
 
+        if document.status == "completed":
+            document.quality_requested_at = None
         # A31: success and old-version retirement share one commit. On failure
         # the old document and vectors remain active; new partial vectors stay hidden.
         from app.services.document_lifecycle import activate_replacement
@@ -271,7 +280,7 @@ def process_document_task(self, document_id: int, *, parent_id: str | None = Non
             "status": document.status,
             "chunk_count": chunk_count,
             "quality_score": ctx.quality_score,
-            "quality_issues": ctx.quality_issues,
+            "quality_issues": document.quality_issues or [],
             "duration_ms": ctx.total_duration_ms,
             "page_count": len(ctx.pages),
             "table_count": len(ctx.tables),

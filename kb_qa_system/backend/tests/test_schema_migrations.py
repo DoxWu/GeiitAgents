@@ -197,6 +197,7 @@ def test_live_upload_and_conversation_upgrade_round_trip(live):  # noqa: F811
     command.upgrade(config, "head")
     with connect(cfg.DATABASE_URL, cfg) as conn:
         assert conn.execute("SELECT knowledge_scope FROM conversations").fetchone() == ("all",)
+        assert conn.execute("SELECT quality_requested_at FROM documents").fetchall() == [(None,), (None,)]
         assert conn.execute("SELECT upload_receipt FROM documents").fetchall() == [(None,), (None,)]
         conn.execute("UPDATE documents SET upload_receipt='receipt' WHERE title='a'")
         with pytest.raises(UniqueViolation), conn.transaction():
@@ -209,10 +210,28 @@ def test_live_upload_and_conversation_upgrade_round_trip(live):  # noqa: F811
         assert conn.execute("SELECT title FROM documents ORDER BY title").fetchall() == [("a",), ("b",)]
         assert not conn.execute("""
             SELECT column_name FROM information_schema.columns WHERE table_schema='public'
-              AND column_name IN ('knowledge_scope', 'upload_receipt')
+              AND column_name IN ('knowledge_scope', 'upload_receipt', 'quality_requested_at')
         """).fetchall()
     command.upgrade(config, "head")
     command.check(config)
+
+
+def test_quality_migration_preserves_legacy_documents_and_downgrades_cleanly():
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+    revision = ScriptDirectory.from_config(migration_config()).get_revision('20261229_0016').module
+    engine = create_engine('sqlite://')
+    with engine.begin() as connection:
+        connection.exec_driver_sql('CREATE TABLE documents(id INTEGER PRIMARY KEY)')
+        connection.exec_driver_sql('INSERT INTO documents(id) VALUES(1), (2)')
+        with Operations.context(MigrationContext.configure(connection)):
+            revision.upgrade()
+            assert connection.exec_driver_sql('SELECT quality_requested_at FROM documents').all() == [(None,), (None,)]
+            connection.exec_driver_sql('UPDATE documents SET quality_requested_at=CURRENT_TIMESTAMP WHERE id=1')
+            revision.downgrade()
+        assert connection.exec_driver_sql('SELECT * FROM documents ORDER BY id').all() == [(1,), (2,)]
+    engine.dispose()
 
 
 def test_receipt_migration_preserves_legacy_documents_and_enforces_uniqueness():

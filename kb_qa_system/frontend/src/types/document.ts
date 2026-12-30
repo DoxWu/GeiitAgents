@@ -45,6 +45,11 @@ export interface DocumentResponse {
   organization_id?: number | null;
   organization_name?: string | null;
   can_manage?: boolean;
+  quality_requested_at?: string | null;
+  is_replacement?: boolean;
+  supersedes_document_id?: number | null;
+  replacement_id?: number | null;
+  replacement_status?: DocumentStatus | null;
   /** 所属文档库分支ID（null 表示未分类） */
   folder_id: number | null;
   /** 当前处理步骤描述 */
@@ -86,6 +91,7 @@ export type DocumentScope = "accessible" | "mine" | "public";
 
 /** 文档列表查询参数 */
 export interface DocumentQueryParams {
+  quality_requests?: boolean;
   /** 页码，默认 1 */
   page?: number;
   /** 每页数量，默认 20 */
@@ -140,6 +146,7 @@ export interface UploadDocumentParams {
 
 /** 任务状态响应（对齐后端 TaskStatusResponse Schema） */
 export interface TaskStatusResponse {
+  document_status?: DocumentStatus | null;
   /** 任务ID */
   task_id: string;
   /** 任务状态：PENDING/STARTED/SUCCESS/FAILURE/RETRY */

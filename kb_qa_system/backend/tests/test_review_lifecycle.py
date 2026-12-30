@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import sys
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api.deps import get_current_active_user, get_current_regular_user
+from app.api.routes.agents import router as agents_router
 from app.core.database import Base, get_db
 from app.core.redis import RedisManager
 from app.models import (
@@ -32,7 +34,7 @@ from app.models import (
     Todo,
     User,
 )
-from app.api.routes.agents import router as agents_router
+from app.models.organization import Organization, OrganizationMembership
 from app.services.document_lifecycle import activate_replacement
 from app.services.file_cleanup import run_cleanup
 
@@ -74,7 +76,7 @@ def fixture(monkeypatch, tmp_path):
                 db.commit = Mock(side_effect=RuntimeError('synthetic DB failure'))
             yield db
     def user(db=Depends(get_db)):  # noqa: B008 - match the request's authentication session
-        return db.get(User, 1)
+        return db.get(User, state.get('user_id', 1))
     app = FastAPI()
     app.include_router(auth.router)
     app.include_router(docs.router)
@@ -122,18 +124,22 @@ def test_reprocess_rechecks_status_under_lock_before_dispatch(fixture, monkeypat
         assert db.query(DocumentChunk).count() == 1
 
 
-def test_reprocess_fast_child_retains_its_task_id(fixture, monkeypatch):
+@pytest.mark.parametrize('has_chunks,expected', [(True, 'completed'), (False, 'low_quality')])
+def test_reprocess_fast_child_retains_its_task_id(fixture, monkeypatch, has_chunks, expected):
     from app.tasks import document_tasks
 
     doc_id = seed_document(fixture)
     with fixture.factory() as db:
         db.get(Document, doc_id).task_id = 'previous'
+        db.get(Document, doc_id).quality_requested_at = datetime.now()
         db.commit()
     monkeypatch.setattr(document_tasks, 'SessionLocal', fixture.factory)
     monkeypatch.setitem(sys.modules, 'app.services.vector_store', SimpleNamespace(get_vector_store=Mock()))
     success = SimpleNamespace(processing_step='completed', processing_progress=100, quality_score=100,
-                              chunks=[], pages=[], tables=[], images=[], quality_issues=[],
+                              chunks=[SimpleNamespace(token_count=1)] if has_chunks else [], to_chunk_dicts=lambda: [{}],
+                              pages=[], tables=[], images=[], quality_issues=[],
                               total_duration_ms=1, cleaned_text='fixture')
+    sys.modules['app.services.vector_store'].get_vector_store.return_value.add_chunks.return_value = 1
     pipeline = Mock()
     pipeline.compute_file_hash.return_value = None
     pipeline.process.return_value = success
@@ -150,9 +156,153 @@ def test_reprocess_fast_child_retains_its_task_id(fixture, monkeypatch):
     assert response.status_code == 200, response.text
     with fixture.factory() as db:
         row = db.get(Document, doc_id)
-        assert (row.task_id, row.status) == ('child', 'completed')
+        assert (row.task_id, row.status) == ('child', expected)
+        assert (row.quality_requested_at is None) == has_chunks
+        if not has_chunks:
+            assert '未提取到可检索的正文片段' in row.quality_issues
+    status = fixture.client.get(f'/documents/{doc_id}/task-status').json()
+    assert status['status'] == 'SUCCESS' and status['document_status'] == expected
+    assert status['result']['status'] == expected
     assert child.apply(args=(doc_id,), task_id='child').result['status'] == 'superseded'
     pipeline.process.assert_called_once()
+
+
+def quality_document(f, visibility='organization', role='member'):
+    key = seed_document(f)
+    with f.factory() as db:
+        row = db.get(Document, key)
+        row.status = 'low_quality'
+        row.quality_issues = ['Poor text']
+        row.content = 'extract sample'
+        row.metadata_ = {'category': 'notes', 'tags': ['project'], 'ignored': 'internal'}
+        row.visibility = visibility
+        if visibility == 'organization':
+            db.add(Organization(id=1, name='Alpha', slug='alpha', created_by=1))
+            db.flush()
+            row.organization_id = 1
+            db.add_all([OrganizationMembership(organization_id=1, user_id=uid, role=member_role, status='active')
+                        for uid, member_role in [(1, 'member'), (2, role)]])
+        db.commit()
+    f.state['user_id'] = 2
+    return key
+
+
+def replace(f, key, receipt=None, payload=b'corrected document', **scope):
+    return f.client.post(f'/documents/{key}/replacement', files={'file': ('updated.txt', payload, 'text/plain')},
+                         data={'upload_id': str(receipt or uuid.uuid4()),
+                               **(scope or {'visibility': 'organization', 'organization_id': 1})})
+
+
+@pytest.mark.parametrize('visibility', ['public', 'private', 'organization'])
+def test_quality_request_and_extraction_respect_scope(fixture, visibility):
+    f = fixture
+    doc_id = quality_document(f, visibility)
+    url = f'/documents/{doc_id}'
+    inbox = '/documents?quality_requests=true'
+    assert f.client.get(url + '/extracted').status_code == 404
+    assert f.client.get(url + '/content').status_code == 404
+    (f.root / 'report.txt').unlink()
+    assert f.client.get(url + '/content').status_code == 404
+    assert replace(f, doc_id).status_code == 404
+    request = f.client.post(url + '/quality-request')
+    if visibility == 'private':
+        assert request.status_code == 404
+        return
+    assert request.status_code == 200, request.text
+    received = request.json()['quality_requested_at']
+    assert received and not request.json()['can_manage']
+    assert f.client.post(url + '/quality-request').json()['quality_requested_at'] == received
+    assert f.client.get(inbox).json()['total'] == 0
+    if visibility == 'organization':
+        with f.factory() as db:
+            db.query(OrganizationMembership).filter_by(user_id=2).one().status = 'removed'
+            db.commit()
+        assert f.client.post(url + '/quality-request').status_code == 404
+        assert f.client.get(url).status_code == 404
+    f.state['user_id'] = 1
+    assert f.client.post(url + '/quality-request').status_code == 409
+    assert [row['id'] for row in f.client.get(inbox).json()['items']] == [doc_id]
+    preview = f.client.get(url + '/extracted')
+    assert preview.text == 'extract sample' and preview.headers['cache-control'] == 'no-store'
+    assert f.client.get(url + '/content').text == 'extract sample'
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_review_keeps_source_until_a_usable_candidate_succeeds(fixture, monkeypatch, batch):
+    f = fixture
+    key = quality_document(f)
+    url = f'/documents/{key}'
+    assert f.client.post(url + '/quality-request').is_success
+    with f.factory() as db:
+        db.query(OrganizationMembership).filter_by(user_id=2).one().role = 'org_admin'
+        db.commit()
+    assert f.client.get('/documents?quality_requests=true').json()['total'] == 1
+    assert replace(f, key, visibility='private').status_code == 409
+    assert replace(f, key, payload=b'synthetic report').status_code == 409
+    receipt = uuid.uuid4()
+    response = replace(f, key, receipt)
+    assert response.status_code == 201, response.text
+    candidate = response.json()
+    assert candidate['is_replacement'] and candidate['supersedes_document_id'] == key
+    assert candidate['title'] == 'Report' and candidate['organization_id'] == 1
+    assert candidate['metadata_'] == {'category': 'notes', 'tags': ['project']}
+    child = candidate['id']
+    assert replace(f, key, receipt).json()['id'] == child
+    assert f.client.get(f'/documents/uploads/{receipt}').json()['id'] == child
+    assert replace(f, key, receipt, b'changed again').status_code == 409
+    assert replace(f, key).status_code == 409
+    assert f.client.get(url).json()['replacement_id'] == child
+    assert f.client.post(url + '/reprocess').status_code == 409
+    assert f.client.delete(url).status_code == 409
+    assert f.client.patch(url + '/move?visibility=private').status_code == 409
+    assert f.client.patch(f'/documents/{child}/move?visibility=private').status_code == 409
+    assert f.client.post('/documents/batch-delete', json={'document_ids': [key]}).json()['success_count'] == 0
+    moved = f.client.post('/documents/batch-move', json={'document_ids': [key, child], 'visibility': 'private'})
+    assert moved.json()['success_count'] == 0
+    with f.factory() as db:
+        assert db.query(Document).count() == 2
+        row = db.get(Document, child)
+        assert row.user_id == 1
+        row.status = 'low_quality' if batch else 'failed'
+        if batch:
+            activate_replacement(db, row)
+        db.commit()
+        assert not db.get(Document, key).is_deleted and db.get(Document, key).quality_requested_at
+        assert db.query(DocumentChunk).filter_by(document_id=key).count() == 1
+        assert not f.docs.permission_service.get_accessible_document_ids(db, 2)
+    assert replace(f, child).status_code == 409
+    monkeypatch.setitem(sys.modules, 'app.services.vector_store', SimpleNamespace(get_vector_store=Mock()))
+    if batch:
+        assert f.client.post('/documents/batch-delete', json={'document_ids': [child]}).json()['success_count'] == 1
+    else:
+        assert f.client.delete(f'/documents/{child}?replacement_only=true').status_code == 204
+    assert f.client.get(url).json()['replacement_id'] is None
+    final_receipt = uuid.uuid4()
+    final_id = replace(f, key, final_receipt).json()['id']
+    with f.factory() as db:
+        final = db.get(Document, final_id)
+        final.status, final.chunk_count = 'completed', 1
+        db.add(DocumentChunk(document_id=final_id, chunk_index=0, content='corrected text'))
+        activate_replacement(db, final)
+        db.commit()
+        assert db.get(Document, key).is_deleted and db.get(Document, key).quality_requested_at is None
+        assert db.query(DocumentChunk).one().document_id == final_id
+        assert f.docs.permission_service.get_accessible_document_ids(db, 2) == [final_id]
+    assert replace(f, key, final_receipt).json()['id'] == final_id
+    assert f.client.delete(f'/documents/{final_id}?replacement_only=true').status_code == 409
+    assert f.client.get(f'/documents/{final_id}').json()['status'] == 'completed'
+    assert f.client.get('/documents?quality_requests=true').json()['total'] == 0
+
+
+def test_duplicate_in_former_organization_is_not_a_personal_conflict(fixture):
+    f = fixture
+    quality_document(f)
+    with f.factory() as db:
+        db.query(OrganizationMembership).filter_by(user_id=1).one().status = 'removed'
+        db.commit()
+    f.state['user_id'] = 1
+    uploaded = f.client.post('/documents/upload', files={'file': ('own.txt', b'synthetic report', 'text/plain')})
+    assert uploaded.status_code == 201 and uploaded.json()['visibility'] == 'private'
 
 
 def test_account_commit_failure_keeps_files_and_qa(fixture):

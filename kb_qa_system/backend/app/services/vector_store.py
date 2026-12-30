@@ -24,9 +24,8 @@ import re
 import hashlib
 import logging
 from typing import List, Dict, Any, Optional
-from datetime import datetime
 
-from sqlalchemy import text, func
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -363,7 +362,7 @@ class VectorStoreService:
                 JOIN documents d ON dc.document_id = d.id
                 WHERE dc.content_vector IS NOT NULL
                   AND d.is_deleted = false
-                  AND d.status IN ('completed', 'low_quality')
+                  AND d.status = 'completed'
                   AND dc.embedding_space = :embedding_space
             """
 
@@ -493,7 +492,7 @@ class VectorStoreService:
                     JOIN documents d ON dc.document_id = d.id
                     WHERE to_tsvector('simple', dc.content) @@ to_tsquery('simple', :tsquery)
                       AND d.is_deleted = false
-                      AND d.status IN ('completed', 'low_quality')
+                      AND d.status = 'completed'
                 """
                 params_en: Dict[str, Any] = {"tsquery": tsquery}
                 if document_ids is not None:
@@ -552,7 +551,7 @@ class VectorStoreService:
                     JOIN documents d ON dc.document_id = d.id
                     WHERE ({where_clause})
                       AND d.is_deleted = false
-                      AND d.status IN ('completed', 'low_quality')
+                      AND d.status = 'completed'
                 """
                 params_cn = dict(like_params)
                 if document_ids is not None:

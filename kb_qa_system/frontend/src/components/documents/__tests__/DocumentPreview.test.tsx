@@ -25,6 +25,8 @@ const { mockDocStore } = vi.hoisted(() => ({
   mockDocStore: {
     previewDocument: null as DocumentResponse | null,
     previewOpen: false,
+    openPreview: vi.fn(),
+    loadDocuments: vi.fn(),
     closePreview: vi.fn(),
     removeDocument: vi.fn(),
     reprocessDocument: vi.fn(),
@@ -49,6 +51,9 @@ vi.mock("@/store/toastStore", () => ({
 
 import { DocumentPreview } from "../DocumentPreview";
 import { apiClient } from '@/api/client';
+import { useAuthStore } from '@/store/authStore';
+import type { UserResponse } from '@/types/user';
+import * as documentApi from '@/api/document';
 
 /** 创建测试用文档 */
 function createMockDoc(
@@ -94,9 +99,70 @@ describe("DocumentPreview 组件", () => {
   });
 
   afterEach(() => {
+    useAuthStore.setState({ user: null });
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     localStorage.clear();
+  });
+
+  it("普通成员可提交一次质量请求，游客和已提交的文档不显示入口", async () => {
+    const user = userEvent.setup();
+    const doc = createMockDoc({ visibility: "public", status: "low_quality", can_manage: false });
+    const received = { ...doc, quality_requested_at: "2026-12-29T12:00:00" };
+    const send = vi.spyOn(documentApi, "requestQualityReview").mockResolvedValue(received);
+    mockDocStore.previewOpen = true;
+    mockDocStore.previewDocument = doc;
+    useAuthStore.setState({ user: { user_type: "guest" } as UserResponse });
+    const { rerender } = render(<DocumentPreview />);
+    expect(screen.queryByText("请求管理者处理")).not.toBeInTheDocument();
+    await act(async () => { useAuthStore.setState({ user: { user_type: "regular" } as UserResponse }); });
+    expect(screen.queryByText("查看提取内容")).not.toBeInTheDocument();
+    expect(screen.queryByText("选择替换文件")).not.toBeInTheDocument();
+    await user.click(screen.getByText("请求管理者处理"));
+    expect(send).toHaveBeenCalledWith(1, expect.any(AbortSignal));
+    expect(mockDocStore.openPreview).toHaveBeenCalledWith(received);
+    mockDocStore.previewDocument = received;
+    rerender(<DocumentPreview />);
+    expect(screen.getByText(/已请求处理/)).toBeInTheDocument();
+    expect(screen.queryByText("请求管理者处理")).not.toBeInTheDocument();
+  });
+
+  it("管理者可以按需查看提取内容，预览换文档后不显示上一份的内容", async () => {
+    const user = userEvent.setup();
+    mockDocStore.previewOpen = true;
+    mockDocStore.previewDocument = createMockDoc({ status: "low_quality" });
+    const extract = vi.spyOn(documentApi, "getExtracted").mockResolvedValue("<p>合成预览</p>");
+    const { rerender } = render(<DocumentPreview />);
+    expect(extract).not.toHaveBeenCalled();
+    await user.click(screen.getByText("查看提取内容"));
+    expect(screen.getByText("<p>合成预览</p>")).toBeInTheDocument();
+    mockDocStore.previewDocument = createMockDoc({ id: 2, status: "low_quality", replacement_id: 3, replacement_status: "failed" });
+    rerender(<DocumentPreview />);
+    expect(screen.queryByText(/合成预览/)).not.toBeInTheDocument();
+    expect(screen.getByText("查看替换件")).toBeInTheDocument();
+    expect(screen.queryByText("重新处理")).not.toBeInTheDocument();
+    expect(screen.queryByText("删除文档")).not.toBeInTheDocument();
+  });
+
+  it("上传结果不明时只查询原回执；不重传也不覆盖原件", async () => {
+    const user = userEvent.setup();
+    mockDocStore.previewOpen = true;
+    const source = createMockDoc({ status: "low_quality", visibility: "organization", organization_id: 8, organization_name: "研发组" });
+    mockDocStore.previewDocument = source;
+    const next = createMockDoc({ id: 2, status: "pending", is_replacement: true, supersedes_document_id: 1 });
+    const replace = vi.spyOn(documentApi, "replaceDocument").mockRejectedValue(new Error("offline"));
+    const confirm = vi.spyOn(documentApi, "confirmUpload").mockResolvedValue(next);
+    render(<DocumentPreview />);
+    const file = new File(["updated"], "new.txt");
+    await user.upload(screen.getByLabelText("选择替换文件"), file);
+    expect(screen.getByText(/新文件：new.txt/)).toBeInTheDocument();
+    expect(replace).not.toHaveBeenCalled();
+    await user.click(screen.getByText("确认替换"));
+    expect(screen.queryByText("确认替换")).not.toBeInTheDocument();
+    await user.click(screen.getByText("查询上传结果"));
+    expect(confirm).toHaveBeenCalledWith(replace.mock.calls[0][2], expect.any(AbortSignal));
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(mockDocStore.openPreview).toHaveBeenCalledWith(next);
   });
 
   it("未打开时不渲染", async () => {

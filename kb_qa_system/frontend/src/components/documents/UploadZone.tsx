@@ -18,6 +18,7 @@ import { useDocumentStore } from "@/store/documentStore";
 import { useToastStore } from "@/store/toastStore";
 import { SUPPORTED_FILE_TYPES, MAX_FILE_SIZE } from "@/utils/constants";
 import { formatFileSize } from "@/utils/format";
+import { validateDocumentFile } from "./validateDocumentFile";
 import { confirmUpload } from "@/api/document";
 import { HttpClientError } from "@/api/client";
 import { cn } from "@/lib/utils";
@@ -88,21 +89,6 @@ export function UploadZone({ folderId, scope, organizationId, compact = false, d
   // 存储每个文件上传对应的 AbortController，用于取消上传
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
 
-  /** 校验文件是否合法
-   * @param file - 文件对象
-   * @returns 错误信息，合法则返回 null
-   */
-  function validateFile(file: File): string | null {
-    // 获取扩展名（小写）
-    const ext = file.name.substring(file.name.lastIndexOf(".")).toLowerCase();
-    if (!SUPPORTED_FILE_TYPES.includes(ext)) {
-      return `不支持的文件类型: ${ext}`;
-    }
-    if (file.size > MAX_FILE_SIZE) {
-      return `文件过大: ${formatFileSize(file.size)}，最大支持 ${formatFileSize(MAX_FILE_SIZE)}`;
-    }
-    return null;
-  }
 
   function cancelUpload(id: string) {
     const controller = abortControllersRef.current.get(id);
@@ -114,7 +100,7 @@ export function UploadZone({ folderId, scope, organizationId, compact = false, d
     decision.current?.(resolution); decision.current = undefined; setConflict(null);
   }
   function uploadFile(file: File, priorId?: string) {
-    const error = validateFile(file);
+    const error = validateDocumentFile(file);
     if (error) { toast.error('文件校验失败', error); return; }
     const id = priorId ?? crypto.randomUUID();
     if (abortControllersRef.current.has(id)) return;

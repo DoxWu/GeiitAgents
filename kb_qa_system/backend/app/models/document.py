@@ -14,7 +14,7 @@
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, List, Optional, Any
+from typing import TYPE_CHECKING, List, Optional
 from sqlalchemy import String, DateTime, Text, Integer, ForeignKey, JSON, Float, Boolean, func, Index, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -146,6 +146,9 @@ class Document(Base):
     # 作用：记录具体质量问题，便于排查
     # 示例：["乱码内容", "空白页过多", "表格识别失败"]
     quality_issues: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+
+    # A shared, idempotent request. No reporter identity or free text.
+    quality_requested_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     # 处理失败时的错误信息
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

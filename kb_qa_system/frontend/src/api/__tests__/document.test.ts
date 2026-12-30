@@ -14,6 +14,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 const { mockApiClient } = vi.hoisted(() => ({
   mockApiClient: {
     get: vi.fn(),
+    getText: vi.fn(),
     post: vi.fn(),
     patch: vi.fn(),
     delete: vi.fn(),
@@ -31,6 +32,9 @@ import {
   deleteDocument,
   reprocessDocument,
   uploadDocument,
+  replaceDocument,
+  getExtracted,
+  requestQualityReview,
   getTaskStatus,
   getFolders,
   createFolder,
@@ -282,6 +286,31 @@ describe("uploadDocument", () => {
     const [, , progressCb, signal] = mockApiClient.upload.mock.calls[0];
     expect(progressCb).toBe(onProgress);
     expect(signal).toBe(controller.signal);
+  });
+});
+
+describe("文档质量处理", () => {
+  it("按本人可管理的请求筛选，提取正文不走缓存", async () => {
+    const { signal } = new AbortController();
+    await getDocuments({ quality_requests: true });
+    expect(mockApiClient.get.mock.calls.at(-1)?.[0]).toContain("quality_requests=true");
+    await requestQualityReview(22, signal);
+    expect(mockApiClient.post).toHaveBeenCalledWith("/documents/22/quality-request", undefined, { signal });
+    await getExtracted(22, signal);
+    expect(mockApiClient.getText).toHaveBeenCalledWith("/documents/22/extracted", { signal, cache: "no-store" });
+  });
+
+  it("替换只向原件地址提交文件、回执和确认范围，不携带可改写归属的字段", async () => {
+    const doc = { id: 22, visibility: "organization", organization_id: 3, folder_id: 5 } as DocumentResponse;
+    const file = new File(["sample"], "updated.txt");
+    const { signal } = new AbortController();
+    const progress = vi.fn();
+    await replaceDocument(doc, file, "receipt", progress, signal);
+    const [url, data, callback, token] = mockApiClient.upload.mock.calls.at(-1)!;
+    expect(url).toBe("/documents/22/replacement");
+    expect(Object.fromEntries(data)).toEqual({ file, upload_id: "receipt", visibility: "organization", organization_id: "3" });
+    expect(callback).toBe(progress);
+    expect(token).toBe(signal);
   });
 });
 

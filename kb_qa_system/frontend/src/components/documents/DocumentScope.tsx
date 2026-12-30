@@ -1,13 +1,5 @@
 import { Building2, Globe, Lock } from 'lucide-react';
-import type { DocumentResponse } from '@/types/document';
-
-type Scope = Pick<DocumentResponse, 'visibility' | 'organization_id' | 'organization_name'>;
-
-export function documentScope(doc: Scope) {
-  if (doc.visibility === 'public') return '公共文档库';
-  if (doc.visibility === 'organization') return '组织 · ' + (doc.organization_name || (doc.organization_id ? '#' + doc.organization_id : '未指定'));
-  return '个人文档库';
-}
+import { documentScope, type Scope } from './scopeLabel';
 
 export function DocumentScope({ doc }: { doc: Scope }) {
   const Icon = doc.visibility === 'public' ? Globe : doc.visibility === 'organization' ? Building2 : Lock;

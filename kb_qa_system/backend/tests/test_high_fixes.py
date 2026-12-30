@@ -254,7 +254,8 @@ class TestReprocessTOCTOU:
         source = read_source("app/api/routes/documents.py")
         check_pos = source.find('document.status in {"pending", "processing"}')
         lock_pos = source.find("RedisManager.acquire_lock(lock_key")
-        refresh_pos = source.find("db.refresh(document)", lock_pos)
+        refresh_pos = source.find("_edit_blocker(db, current_user, document)", lock_pos)
+        assert "db.refresh(row, with_for_update=True)" in source
         recheck_pos = source.find('document.status in {"pending", "processing"}', lock_pos)
         mark_pos = source.find('document.status = "processing"', recheck_pos)
         assert check_pos > 0, "应保留快速状态检查"

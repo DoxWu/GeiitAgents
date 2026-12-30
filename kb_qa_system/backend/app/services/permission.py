@@ -268,6 +268,34 @@ class PermissionService:
             doc.can_manage = bool(is_superuser or (
                 (role == "org_admin" or (role and doc.user_id == user_id)) if is_org else doc.user_id == user_id
             ))
+            doc.replacement_id = doc.replacement_status = None
+            doc.visible_source_id = None
+            doc.is_replacement = doc.supersedes_document_id is not None
+        # Older uploads could span different scopes. Never expose another
+        # library's source id, even to a manager of the candidate.
+        source_ids = {d.supersedes_document_id for d in documents if d.is_replacement and d.can_manage}
+        columns = (Document.id, Document.visibility, Document.organization_id, Document.user_id)
+        if source_ids:
+            scopes_by_id = {row.id: (row.visibility, row.organization_id, row.user_id)
+                            for row in db.query(*columns).filter(
+                                Document.id.in_(source_ids), Document.is_deleted.is_(False),
+                            ).all()}
+            for doc in documents:
+                if doc.can_manage and scopes_by_id.get(doc.supersedes_document_id) == (
+                    doc.visibility, doc.organization_id, doc.user_id,
+                ):
+                    doc.visible_source_id = doc.supersedes_document_id
+        sources = {doc.id: doc for doc in documents if doc.can_manage and not doc.is_replacement}
+        if sources:
+            for candidate in db.query(*columns, Document.supersedes_document_id, Document.status).filter(
+                Document.supersedes_document_id.in_(sources.keys()), Document.is_deleted.is_(False),
+            ).all():
+                source = sources[candidate.supersedes_document_id]
+                if (source.visibility, source.organization_id, source.user_id) == (
+                    candidate.visibility, candidate.organization_id, candidate.user_id,
+                ):
+                    source.replacement_id = candidate.id
+                    source.replacement_status = candidate.status
         return documents
 
     # ============================================

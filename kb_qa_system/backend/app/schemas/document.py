@@ -11,7 +11,7 @@
 """
 
 from datetime import datetime
-from typing import Optional, List, Any, Dict
+from typing import Optional, List, Any
 from pydantic import BaseModel, Field, ConfigDict
 
 
@@ -92,6 +92,11 @@ class DocumentResponse(BaseModel):
     organization_id: Optional[int] = None
     organization_name: str | None = None
     can_manage: bool = False
+    quality_requested_at: datetime | None = None
+    supersedes_document_id: int | None = Field(None, validation_alias="visible_source_id")
+    is_replacement: bool = False
+    replacement_id: int | None = None
+    replacement_status: str | None = None
     # 修复 Issue 6/8：暴露 folder_id，供前端移动文档、区分分支归属
     folder_id: Optional[int] = Field(None, description="所属文档库分支ID")
     processing_step: Optional[str] = Field(None, description="当前处理步骤")
@@ -171,6 +176,7 @@ class TaskStatusResponse(BaseModel):
         - RETRY: 任务重试中
     """
     task_id: str
+    document_status: str | None = None
     status: str = Field(description="任务状态：PENDING/STARTED/SUCCESS/FAILURE/RETRY")
     progress: int = Field(0, description="进度百分比（0-100）")
     result: Optional[Any] = Field(None, description="任务结果（成功时）")

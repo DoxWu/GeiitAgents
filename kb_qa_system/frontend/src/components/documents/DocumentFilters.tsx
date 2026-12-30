@@ -12,9 +12,9 @@ const STATUS_OPTIONS: Array<{ value: DocumentStatus | ""; label: string }> = [
   { value: "low_quality", label: "低质量" },
 ];
 
-const EMPTY_FILTERS = { status: "" as const, file_type: "", date_from: "", date_to: "" };
+const EMPTY_FILTERS = { status: "" as const, file_type: "", date_from: "", date_to: "", quality_requests: false };
 
-export function DocumentFilters() {
+export function DocumentFilters({ showRequests = true }: { showRequests?: boolean }) {
   const { documentFilters, setDocumentFilters } = useDocumentStore();
   const hasFilters = Object.values(documentFilters).some(Boolean);
 
@@ -67,6 +67,11 @@ export function DocumentFilters() {
           onChange={(event) => setDocumentFilters({ date_to: event.target.value })}
         />
       </label>
+      {showRequests && <label className="inline-flex h-9 items-center gap-2 text-sm text-ink-secondary">
+        <input type="checkbox" className="accent-brand" checked={!!documentFilters.quality_requests}
+          onChange={(event) => setDocumentFilters({ quality_requests: event.target.checked, status: "" })} />
+        待我处理的质量请求
+      </label>}
       {hasFilters && (
         <button
           type="button"

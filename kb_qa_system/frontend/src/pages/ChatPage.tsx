@@ -257,8 +257,9 @@ export default function ChatPage() {
 
   // 组件卸载时取消文档对话流式请求
   useEffect(() => {
+    const invalidateSelection = () => { documentSelection.current++; };
     return () => {
-      documentSelection.current++;
+      invalidateSelection();
       docAbortRef.current?.abort(); docAbortRef.current = null;
     };
   }, []);

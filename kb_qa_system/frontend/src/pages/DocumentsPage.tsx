@@ -258,7 +258,7 @@ export default function DocumentsPage() {
             <SearchBar />
           </div>
           <div className="mt-3">
-            <DocumentFilters />
+            <DocumentFilters showRequests={!isGuest} />
             <p className="mt-2 text-xs text-ink-tertiary">搜索匹配标题或原始文件名，不搜索正文；创建日期含起止当天，按服务端存储日期筛选。</p>
           </div>
         </header>

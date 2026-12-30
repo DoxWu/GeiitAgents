@@ -24,11 +24,18 @@ def activate_replacement(db, document):
     source_id = document.supersedes_document_id
     if source_id is None:
         return
-    if document.is_deleted or document.status not in ('completed', 'low_quality') or document.chunk_count < 1:
+    if document.status == 'low_quality' and not document.is_deleted:
+        # Keep this candidate available for review/reprocessing, but never
+        # retire the original until the replacement is usable for answers.
+        return
+    if document.is_deleted or document.status != 'completed' or document.chunk_count < 1:
         raise ValueError('replacement is not ready')
-    source = db.query(Document).filter(Document.id == source_id).with_for_update().first()
-    if not source or source.is_deleted or source.user_id != document.user_id:
+    source = db.query(Document).filter(Document.id == source_id).populate_existing().with_for_update().first()
+    if (not source or source.is_deleted or source.status in ('pending', 'processing')
+            or (source.user_id, source.visibility, source.organization_id)
+            != (document.user_id, document.visibility, document.organization_id)):
         raise ValueError('replacement source changed')
+    source.quality_requested_at = None
     source.is_deleted = True
     source.deleted_at = datetime.now()
     source.status = 'deleted'

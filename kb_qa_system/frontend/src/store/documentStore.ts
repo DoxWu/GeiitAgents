@@ -77,6 +77,7 @@ interface DocumentState {
   sortOrder: SortOrder;
   /** 文档列表筛选条件 */
   documentFilters: {
+    quality_requests?: boolean;
     status: DocumentStatus | "";
     file_type: string;
     date_from: string;
@@ -194,81 +195,80 @@ interface DocumentState {
   reset: () => void;
 }
 
-/**
- * 轮询管理器（模块级，非 React 状态）
- *
- * 存储每个文档ID对应的轮询定时器和轮询次数，
- * 避免在 Store 状态中存储定时器引用。
- */
-const pollingManager: Map<
-  number,
-  { timer: ReturnType<typeof setInterval>; count: number }
-> = new Map();
+const pollingManager = new Map<number, {
+  timer: ReturnType<typeof setInterval>;
+  controller: AbortController;
+}>();
 
-/**
- * 启动单个文档的状态轮询
- *
- * 按文档ID查询任务状态（GET /documents/{docId}/task-status），
- * 轮询 Celery 任务进度直到终态（SUCCESS/FAILURE）。
- *
- * @param docId - 文档ID
- * @param onUpdate - 状态更新回调
- */
+function isProcessing(status?: DocumentStatus | null) {
+  return status === "processing" || status === "pending";
+}
+
 function startDocumentPoll(
   docId: number,
-  onUpdate: (status: string, progress: number) => void,
+  onUpdate: (progress: number, status?: DocumentStatus | null, detail?: DocumentResponse) => void,
+  onUnavailable: () => void,
 ): void {
-  // 如果已在轮询，不重复启动
   if (pollingManager.has(docId)) return;
-
+  const controller = new AbortController();
+  const { signal } = controller;
   let count = 0;
+  let inFlight = false;
+  let failures = 0;
 
   const poll = async () => {
-    count++;
-    // 超过最大轮询次数，停止轮询
-    if (count > MAX_POLL_COUNT) {
+    if (signal.aborted || inFlight) return;
+    if (++count > MAX_POLL_COUNT) {
       stopDocumentPoll(docId);
       return;
     }
-
+    inFlight = true;
     try {
-      const taskStatus = await documentApi.getTaskStatus(docId);
-
-      // 更新文档状态
-      onUpdate(taskStatus.status, taskStatus.progress);
-
-      // 终态：停止轮询
-      if (taskStatus.status === "SUCCESS" || taskStatus.status === "FAILURE") {
+      const task = await documentApi.getTaskStatus(docId, signal);
+      if (signal.aborted) return;
+      // A successful task can be a parent handoff or a low quality parse.
+      // Resolve the document itself before updating an open preview.
+      const terminal = task.document_status
+        ? !isProcessing(task.document_status)
+        : task.status === "SUCCESS" || task.status === "FAILURE";
+      if (terminal) {
+        const detail = await documentApi.getDocumentDetail(docId, signal);
+        if (signal.aborted) return;
+        if (!isProcessing(detail?.status)) stopDocumentPoll(docId);
+        onUpdate(task.progress, detail?.status ?? task.document_status, detail);
+      } else {
+        onUpdate(task.progress, task.document_status);
+      }
+      failures = 0;
+    } catch (error) {
+      if (signal.aborted) return;
+      const status = (error as { status?: number })?.status;
+      if (status === 403 || status === 404) {
+        stopDocumentPoll(docId);
+        onUnavailable();
+      } else if (++failures >= 3) {
         stopDocumentPoll(docId);
       }
-    } catch {
-      // 轮询失败（网络错误等），停止该文档的轮询
-      stopDocumentPoll(docId);
+    } finally {
+      inFlight = false;
     }
   };
 
-  // 立即执行一次，然后按间隔轮询
-  poll();
-  const timer = setInterval(poll, POLL_INTERVAL);
-  pollingManager.set(docId, { timer, count });
+  pollingManager.set(docId, { timer: setInterval(poll, POLL_INTERVAL), controller });
+  void poll();
 }
 
-/**
- * 停止单个文档的轮询
- * @param docId - 文档ID
- */
 function stopDocumentPoll(docId: number): void {
   const entry = pollingManager.get(docId);
   if (entry) {
     clearInterval(entry.timer);
+    entry.controller.abort();
     pollingManager.delete(docId);
   }
 }
 
-/** 停止所有轮询 */
 function stopAllDocumentPolls(): void {
-  pollingManager.forEach((entry) => clearInterval(entry.timer));
-  pollingManager.clear();
+  pollingManager.forEach((_, docId) => stopDocumentPoll(docId));
 }
 
 /** 默认排序：创建时间降序（最新优先） */
@@ -282,6 +282,7 @@ const SEARCH_HISTORY_ENABLED_PREFIX = "geiit-search-history-enabled:v1:";
 /** D2-03 搜索历史：最大保存条数 */
 const MAX_HISTORY_ITEMS = 10;
 let latestDocumentListRequest = 0;
+let documentSession = 0;
 
 function currentSearchHistoryKey(): string {
   let userId = "anonymous";
@@ -464,6 +465,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
         page_size: state.pageSize,
         search: state.searchKeyword || undefined,
         status: state.documentFilters.status || undefined,
+        quality_requests: state.documentFilters.quality_requests || undefined,
         file_type: state.documentFilters.file_type || undefined,
         date_from: state.documentFilters.date_from || undefined,
         date_to: state.documentFilters.date_to || undefined,
@@ -475,8 +477,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       };
       const response = await documentApi.getDocuments(params);
       if (requestId !== latestDocumentListRequest) return;
+      const preview = get().previewDocument;
       set({
         documents: response.items,
+        previewDocument: preview ? response.items.find((item) => item.id === preview.id) ?? preview : null,
         total: response.total,
         loading: false,
       });
@@ -509,29 +513,39 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   },
 
   removeDocument: async (id: number) => {
+    const session = documentSession;
+    const row = get().previewDocument?.id === id ? get().previewDocument : get().documents.find((d) => d.id === id);
     try {
-      await documentApi.deleteDocument(id);
+      if (row?.is_replacement) await documentApi.deleteDocument(id, true);
+      else await documentApi.deleteDocument(id);
+      if (session !== documentSession) return;
       // 停止该文档的轮询（如有）
       stopDocumentPoll(id);
       set((state) => ({
         documents: state.documents.filter((d) => d.id !== id),
-        total: state.total - 1,
+        total: Math.max(0, state.total - Number(state.documents.some((d) => d.id === id))),
         previewDocument:
           state.previewDocument?.id === id ? null : state.previewDocument,
         previewOpen:
           state.previewDocument?.id === id ? false : state.previewOpen,
       }));
+      if (row?.is_replacement) await get().loadDocuments();
     } catch (err) {
+      if (session !== documentSession) return;
       set({ error: err instanceof Error ? err.message : "删除失败" });
       throw err;
     }
   },
 
   reprocessDocument: async (id: number) => {
+    const session = documentSession;
     try {
-      await documentApi.reprocessDocument(id);
+      const doc = await documentApi.reprocessDocument(id);
+      if (session !== documentSession) return;
+      if (doc?.id === id && get().previewDocument?.id === id) get().openPreview(doc);
       await get().loadDocuments();
     } catch (err) {
+      if (session !== documentSession) return;
       set({ error: err instanceof Error ? err.message : "重新处理失败" });
       throw err;
     }
@@ -604,10 +618,12 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   // ===== 预览操作 =====
   openPreview: (doc: DocumentResponse) => {
     set({ previewDocument: doc, previewOpen: true });
+    get().startPollingIfNeeded();
   },
 
   closePreview: () => {
     set({ previewOpen: false, previewDocument: null });
+    get().startPollingIfNeeded();
   },
 
   // ===== 多选操作 =====
@@ -634,7 +650,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
 
   selectAll: () => {
     const { documents } = get();
-    const newSet = new Set<number>(documents.filter(d => d.can_manage).map((d) => d.id));
+    const newSet = new Set<number>(documents.filter(d => d.can_manage && !d.replacement_id && !d.is_replacement).map((d) => d.id));
     set({ selectedDocIds: newSet, selectionMode: true });
   },
 
@@ -670,66 +686,40 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
 
   // ===== 轮询管理 =====
   startPollingIfNeeded: () => {
-    const { documents } = get();
-
-    // 找出所有处理中的文档（有 task_id）
-    const processingDocs = documents.filter(
-      (d) =>
-        (d.status === "processing" || d.status === "pending") && d.task_id,
-    );
-
-    for (const doc of processingDocs) {
-      // 尚未在轮询的文档才启动
-      if (!pollingManager.has(doc.id) && doc.task_id) {
-        startDocumentPoll(doc.id, (status, progress) => {
-          // 将 Celery 任务状态映射为文档状态
-          let docStatus: DocumentResponse["status"] = doc.status;
-          if (status === "SUCCESS") {
-            docStatus = "completed";
-          } else if (status === "FAILURE") {
-            docStatus = "failed";
-          }
-
-          // 更新 store 中该文档的状态和进度
-          set((state) => ({
-            documents: state.documents.map((d) =>
-              d.id === doc.id
-                ? {
-                    ...d,
-                    status: docStatus,
-                    processing_progress: progress,
-                    // 修复 Issue 5：不再把 processing_step 覆盖为"处理中"，
-                    // 保留后端返回的具体步骤（parsing/cleaning/chunking 等）
-                    processing_step: d.processing_step,
-                  }
-                : d,
-            ),
-            // 同步更新预览中的文档（如正在预览）
-            previewDocument:
-              state.previewDocument?.id === doc.id
-                ? {
-                    ...state.previewDocument,
-                    status: docStatus,
-                    processing_progress: progress,
-                  }
-                : state.previewDocument,
-          }));
-
-          // 如果任务完成，重新加载文档列表以获取最终数据
-          if (status === "SUCCESS" || status === "FAILURE") {
-            get().loadDocuments();
-          }
-        });
-      }
+    const { documents, previewDocument } = get();
+    const visible = previewDocument ? [...documents, previewDocument] : documents;
+    const activeIds = new Set<number>();
+    for (const doc of visible) {
+      if (isProcessing(doc.status)) activeIds.add(doc.id);
+      if (doc.replacement_id && isProcessing(doc.replacement_status)) activeIds.add(doc.replacement_id);
     }
-
-    // 停止已不在列表中或已完成的文档轮询
-    const activeIds = new Set(processingDocs.map((d) => d.id));
-    pollingManager.forEach((_, docId) => {
-      if (!activeIds.has(docId)) {
-        stopDocumentPoll(docId);
-      }
+    pollingManager.forEach((_, id) => {
+      if (!activeIds.has(id)) stopDocumentPoll(id);
     });
+
+    for (const id of activeIds) {
+      startDocumentPoll(id, (progress, status, detail) => {
+        const update = (doc: DocumentResponse) => {
+          if (doc.id === id) return detail ?? { ...doc, status: status ?? doc.status, processing_progress: progress };
+          if (doc.replacement_id === id && status) return { ...doc, replacement_status: status };
+          return doc;
+        };
+        set((state) => {
+          const current = state.previewDocument;
+          // If the old version was retired, follow the new one even if this
+          // filter no longer includes either document in the list.
+          const follow = current?.replacement_id === id && detail?.status === "completed" && !detail.is_replacement;
+          return {
+            documents: state.documents.map(update),
+            previewDocument: follow ? detail : current ? update(current) : null,
+          };
+        });
+        if (!pollingManager.has(id)) void get().loadDocuments();
+      }, () => {
+        if (get().previewDocument?.id === id) set({ previewOpen: false, previewDocument: null });
+        void get().loadDocuments();
+      });
+    }
   },
 
   stopAllPolling: () => {
@@ -744,6 +734,7 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   },
 
   reset: () => {
+    documentSession++;
     latestDocumentListRequest += 1;
     // 停止所有轮询，避免轮询回调写入已重置的状态
     stopAllDocumentPolls();

@@ -1,16 +1,20 @@
 """Opt-in PostgreSQL isolation checks for requests waiting on a model."""
 
 import asyncio
+import hashlib
+import io
 import os
 import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
@@ -23,6 +27,61 @@ from app.core.database import Base, get_db
 from app.models.document import Document
 from app.models.user import User
 from app.services import request_concurrency as queue
+
+
+def test_two_different_files_cannot_both_replace_one_source(live, monkeypatch, tmp_path):  # noqa: F811
+    """Race two upload sessions with different hash locks on a real PostgreSQL row."""
+    from app.api.routes import documents
+    from app.core.redis import RedisManager
+    from app.tasks.document_tasks import process_document_task
+
+    engine = create_engine(make_url(live[0].DATABASE_URL).set(drivername="postgresql+psycopg"))
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    barrier = threading.Barrier(2, timeout=10)
+    folder = tmp_path / "uploads"
+
+    def hash_file(path):
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        barrier.wait()
+        return digest
+
+    def submit(index):
+        with factory() as db:
+            part = UploadFile(io.BytesIO(f"content {index}".encode()), filename=f"new{index}.txt")
+            try:
+                result = asyncio.run(documents.replace_document(
+                    1, part, uuid.uuid4(), "private", db, db.get(User, 1),
+                ))
+                return result.id
+            except HTTPException as error:
+                assert error.status_code == 409
+                return error.detail["error"]["code"]
+
+    monkeypatch.setattr(documents.settings, "UPLOAD_DIR", str(folder))
+    monkeypatch.setattr(documents.document_processor, "compute_file_hash", hash_file)
+    monkeypatch.setattr(RedisManager, "acquire_lock", lambda *_a, **_kw: "lease")
+    monkeypatch.setattr(RedisManager, "release_lock", lambda *_a: True)
+    monkeypatch.setattr(RedisManager, "renew_lock", lambda *_a: True)
+    monkeypatch.setattr(process_document_task, "delay", lambda *_a: SimpleNamespace(id="fixture"))
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector")
+            Base.metadata.create_all(conn)
+        with factory() as db:
+            db.add(User(id=1, username="test", email="test@example.test", hashed_password="fixture"))
+            db.flush()
+            db.add(Document(user_id=1, title="Source", file_name="source.txt", file_path="source.txt",
+                            file_type=".txt", file_size=8, status="low_quality"))
+            db.commit()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, [1, 2]))
+        assert set(results) == {2, "REPLACEMENT_IN_PROGRESS"}
+        with factory() as db:
+            assert db.query(Document).filter_by(supersedes_document_id=1).one().id == 2
+            assert not db.get(Document, 1).is_deleted
+        assert len(list(folder.iterdir())) == 1
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -146,7 +205,8 @@ def test_document_worker_allows_idle_borrow_and_counts_retries(live, monkeypatch
             processing_step="completed",
             processing_progress=100,
             quality_score=100,
-            chunks=[],
+            chunks=[SimpleNamespace(token_count=1)],
+            to_chunk_dicts=lambda: [{"content": "fixture"}],
             pages=[],
             tables=[],
             images=[],
@@ -161,6 +221,10 @@ def test_document_worker_allows_idle_borrow_and_counts_retries(live, monkeypatch
 
     monkeypatch.setattr(document_tasks, "get_exponential_backoff_interval", backoff)
     pipeline = SimpleNamespace(compute_file_hash=lambda _: None, process=process)
+    vector_store = SimpleNamespace(delete_document_chunks=lambda _: None, add_chunks=lambda chunks, **_: len(chunks))
+    monkeypatch.setitem(
+        sys.modules, "app.services.vector_store", SimpleNamespace(get_vector_store=lambda: vector_store)
+    )
     monkeypatch.setitem(
         sys.modules,
         "app.services.document_pipeline.pipeline",
