@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.api.deps import get_current_active_user, get_current_regular_user
+from app.api.deps import get_current_active_user, get_current_regular_user, get_current_superuser
 from app.api.routes import capabilities, documents, organizations
 from app.core import celery_app
 from app.core.config import settings
@@ -44,6 +44,20 @@ with factory() as db:
                     file_path=str(source), file_hash=hashlib.sha256(source.read_bytes()).hexdigest(),
                     status="low_quality", content="摘录：合成材料缺少正文", quality_score=20,
                     quality_issues=["缺少正文"], processing_progress=100, chunk_count=0))
+    if os.getenv("SCOPES_QA") == "1":
+        db.add(User(id=4, username="siteadmin", email="siteadmin@example.test", hashed_password="fixture",
+                    is_superuser=True, is_active=True, user_type="regular"))
+        db.add(Organization(id=2, name="第二组织", slug="beta", created_by=1))
+        db.flush()
+        for key in (1, 2, 3):
+            db.add(OrganizationMembership(organization_id=2, user_id=key,
+                                          role="org_admin" if key == 3 else "member", status="active"))
+        for oid in (1, 2):
+            for index in range(1, 102):
+                db.add(Document(id=oid * 1000 + index, user_id=1, visibility="organization", organization_id=oid,
+                                title="年度资料 " + str(index).zfill(3), file_name="report-" + str(index).zfill(3) + ".txt",
+                                file_type=".txt", file_size=16, file_path=str(source), status="completed",
+                                content="Synthetic shared file", quality_score=99, processing_progress=100, chunk_count=oid))
     db.commit()
 
 
@@ -53,11 +67,18 @@ def database():
 
 
 def auth(request: Request):
-    user_id = {"member": 2, "manager": 3}.get(request.headers.get("x-qa-user"))
+    user_id = {"member": 2, "manager": 3, "siteadmin": 4}.get(request.headers.get("x-qa-user"))
     if not user_id:
         raise HTTPException(403)
     with factory() as db:
         return db.get(User, user_id)
+
+
+def admin(request: Request):
+    account = auth(request)
+    if not account or not account.is_superuser:
+        raise HTTPException(403)
+    return account
 
 
 # Exercise the real worker and version switch with synthetic parsing/embedding.
@@ -97,6 +118,7 @@ app.include_router(capabilities.router, prefix="/api/v1")
 app.dependency_overrides[get_db] = database
 app.dependency_overrides[get_current_active_user] = auth
 app.dependency_overrides[get_current_regular_user] = auth
+app.dependency_overrides[get_current_superuser] = admin
 
 
 @app.get("/healthz")

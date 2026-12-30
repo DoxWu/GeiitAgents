@@ -21,7 +21,10 @@ import { DocumentScope } from '@/components/documents/DocumentScope';
  *   />
  */
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
+import type { OrganizationSummary } from '@/api/organizations';
+import type { DocumentScope as DocumentScopeValue } from '@/types/document';
+import { DocumentScopeSelect } from '@/components/documents/DocumentScopeSelect';
 import { Search, Loader2, FileText } from "lucide-react";
 import { Modal, Spinner, EmptyState } from "@/components/common";
 import { cn } from "@/lib/utils";
@@ -31,6 +34,11 @@ import type { DocumentResponse } from "@/types/document";
 
 /** DocumentLibraryPicker 组件属性 */
 interface DocumentLibraryPickerProps {
+  organizations?: OrganizationSummary[];
+  initialScope?: DocumentScopeValue;
+  membershipPending?: boolean;
+  membershipError?: boolean;
+  refresh?: () => void;
   /** 是否打开 */
   open: boolean;
   /** 关闭回调 */
@@ -43,111 +51,74 @@ interface DocumentLibraryPickerProps {
 const PAGE_SIZE = 20;
 
 /** DocumentLibraryPicker 组件 */
-export function DocumentLibraryPicker({
-  open,
-  onClose,
-  onSelect,
-}: DocumentLibraryPickerProps) {
-  /** 文档列表 */
+export function DocumentLibraryPicker(props: DocumentLibraryPickerProps) {
+  return props.open ? <OpenPicker {...props} /> : null;
+}
+
+function OpenPicker({ open, onClose, onSelect, organizations = [], initialScope = 'accessible',
+  membershipPending, membershipError, refresh }: DocumentLibraryPickerProps) {
+  const [scope, setScope] = useState<DocumentScopeValue>(initialScope);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [retry, setRetry] = useState(0);
+  const [cursor, setCursor] = useState<{ query: string; id: number }>();
   const [documents, setDocuments] = useState<DocumentResponse[]>([]);
-  /** 加载中 */
-  const [loading, setLoading] = useState(false);
-  /** 加载更多中 */
-  const [loadingMore, setLoadingMore] = useState(false);
-  /** 搜索关键词 */
-  const [searchTerm, setSearchTerm] = useState("");
-  /** 当前页码 */
-  const [page, setPage] = useState(1);
-  /** 总数 */
   const [total, setTotal] = useState(0);
-  /** 错误信息 */
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [next, setNext] = useState<number | null>(null);
+  const unavailable = scope.startsWith('organization:') && !organizations.some(o => 'organization:' + o.id === scope);
+  const memberships = organizations.map(o => o.id).sort((a, b) => a - b).join(',');
+  const query = JSON.stringify([scope, searchTerm, memberships, retry]);
+  const [loadedQuery, setLoadedQuery] = useState('');
+  const first = loadedQuery !== query;
+  const hasMore = next !== null && documents.length < total;
+  const loadingMore = !first && loading;
 
-  /** 是否还有更多 */
-  const hasMore = documents.length < total;
-
-  /** 格式化文件大小 */
   function formatFileSize(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   }
-
-  /** 加载文档列表（首页） */
-  const loadDocuments = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const response = await getDocuments({
-        status: "completed",
-        scope: "accessible",
-        search: searchTerm.trim() || undefined,
-        page: 1,
-        page_size: PAGE_SIZE,
-        sort_by: "updated_at",
-        sort_order: "desc",
-      });
-      setDocuments(response.items);
-      setTotal(response.total);
-      setPage(1);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载文档列表失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [searchTerm]);
-
-  /** 加载更多 */
-  const loadMore = useCallback(async () => {
-    if (loadingMore || !hasMore) return;
-    setLoadingMore(true);
-    try {
-      const nextPage = page + 1;
-      const response = await getDocuments({
-        status: "completed",
-        scope: "accessible",
-        search: searchTerm.trim() || undefined,
-        page: nextPage,
-        page_size: PAGE_SIZE,
-        sort_by: "updated_at",
-        sort_order: "desc",
-      });
-      setDocuments((prev) => [...prev, ...response.items]);
-      setPage(nextPage);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载更多失败");
-    } finally {
-      setLoadingMore(false);
-    }
-  }, [page, hasMore, loadingMore, searchTerm]);
-
-  // 弹窗打开时加载文档列表
+  const anchor = cursor?.query === query ? cursor.id : undefined;
   useEffect(() => {
-    if (open) {
-      loadDocuments();
-    }
-  }, [open, loadDocuments]);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setError('');
+    setLoading(true);
+    if (!anchor) { setDocuments([]); setNext(null); setTotal(0); setCursor(undefined); }
+    if (unavailable) return () => controller.abort();
+    const request = async () => {
+      try {
+        const data = await getDocuments({
+          status: 'completed', scope, search: searchTerm.trim() || undefined,
+          page_size: PAGE_SIZE, cursor: anchor, sort_by: 'updated_at', sort_order: 'desc',
+        }, signal);
+        if (signal.aborted) return;
+        if (anchor && data.next_cursor === anchor) throw new Error('分页位置未前进，请重新加载。');
+        setDocuments(current => {
+          if (!anchor) return data.items;
+          return [...new Map([...current, ...data.items].map(doc => [doc.id, doc])).values()];
+        });
+        setTotal(data.total);
+        setNext(data.next_cursor ?? null);
+      } catch (reason) {
+        if (signal.aborted) return;
+        setDocuments([]); setNext(null); setTotal(0);
+        const denied = (reason as { status?: number })?.status === 403;
+        setError(denied ? '文档访问资格已变化，请重新选择范围。' : '无法读取本页文档，请从第一页重试。');
+        if (denied) refresh?.();
+      } finally {
+        if (!signal.aborted) { setLoading(false); setLoadedQuery(query); }
+      }
+    };
+    const timer = setTimeout(() => void request(), searchTerm.trim() && !anchor ? 300 : 0);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [anchor, query, scope, searchTerm, unavailable, refresh]);
 
-  /** 处理文档选择 */
   function handleSelect(doc: DocumentResponse) {
     onSelect(doc.id);
     onClose();
   }
-
-  /** 处理搜索输入 */
-  function handleSearchChange(value: string) {
-    setSearchTerm(value);
-  }
-
-  /** 搜索防抖：输入停止 500ms 后自动搜索 */
-  useEffect(() => {
-    if (!open) return;
-    const timer = setTimeout(() => {
-      loadDocuments();
-    }, 500);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchTerm]);
 
   return (
     <Modal
@@ -157,14 +128,21 @@ export function DocumentLibraryPicker({
       bodyClassName="p-0"
     >
       {/* 搜索栏 */}
-      <div className="border-b border-line px-4 py-3">
+      <div className="grid gap-2 border-b border-line px-4 py-3">
+        <div className="flex items-end gap-2">
+          <DocumentScopeSelect value={scope} onChange={setScope} organizations={organizations} label="选文范围" pending={membershipPending} />
+          {refresh && <button type="button" className="work-command" onClick={() => { refresh(); setRetry(n => n + 1); }}>刷新范围</button>}
+        </div>
+        {membershipError && <p className="text-xs text-danger">组织列表暂时无法加载，请刷新范围。</p>}
         <div className="relative">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-tertiary" />
           <input
             type="text"
             value={searchTerm}
-            onChange={(e) => handleSearchChange(e.target.value)}
-            placeholder="搜索文档标题..."
+            onChange={(e) => setSearchTerm(e.target.value)}
+            maxLength={200}
+            aria-label="搜索可问答文档"
+            placeholder="搜索标题或原始文件名"
             className={cn(
               "w-full rounded-md border border-line bg-surface py-2 pl-9 pr-3",
               "text-sm text-ink placeholder:text-ink-tertiary",
@@ -177,7 +155,9 @@ export function DocumentLibraryPicker({
 
       {/* 文档列表 */}
       <div className="max-h-[400px] overflow-y-auto">
-        {loading ? (
+        {unavailable ? <p role="status" className="p-4 text-sm text-ink-secondary">
+          {membershipPending ? '正在核对组织成员资格…' : '此组织已不可用，请重新选择选文范围。'}
+        </p> : first || (loading && !anchor) ? (
           <div className="flex items-center justify-center py-12">
             <Spinner className="h-6 w-6 text-brand" />
           </div>
@@ -185,7 +165,7 @@ export function DocumentLibraryPicker({
           <div className="px-4 py-8 text-center text-sm text-danger">
             {error}
             <button
-              onClick={loadDocuments}
+              onClick={() => setRetry(n => n + 1)}
               className="mt-2 block w-full text-brand hover:underline"
             >
               点击重试
@@ -204,6 +184,7 @@ export function DocumentLibraryPicker({
           />
         ) : (
           <>
+            <p className="px-4 pt-2 text-xs text-ink-secondary">已显示 {documents.length} / {total} 份可问答文档</p>
             {documents.map((doc) => {
               const IconComp = getFileIcon(doc.file_type);
               return (
@@ -261,7 +242,7 @@ export function DocumentLibraryPicker({
             {/* 加载更多 */}
             {hasMore && (
               <button
-                onClick={loadMore}
+                onClick={() => { if (next) setCursor({ query, id: next }); }}
                 disabled={loadingMore}
                 className={cn(
                   "flex w-full items-center justify-center gap-2 py-3",

@@ -11,7 +11,9 @@
  *   <DocumentsPage />  // 由路由 /documents 渲染
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useMemberOrganizations } from '@/hooks/useMemberOrganizations';
+import { DocumentScopeSelect } from '@/components/documents/DocumentScopeSelect';
 import { useParams } from "react-router-dom";
 import { Menu, Globe, Lock, CheckSquare } from "lucide-react";
 import { Sidebar } from "@/components/documents/Sidebar";
@@ -29,7 +31,6 @@ import { Button } from "@/components/common/Button";
 import { useDocumentStore } from "@/store/documentStore";
 import { useAuthStore } from "@/store/authStore";
 import { cn } from "@/lib/utils";
-import { useOrganizationOptions } from "@/hooks/useOrganizationOptions";
 
 /** DocumentsPage 组件 */
 export default function DocumentsPage() {
@@ -37,6 +38,10 @@ export default function DocumentsPage() {
     folders,
     currentFolderId,
     currentScope,
+    selectScope,
+    refreshAccess,
+    error,
+    loading,
     searchKeyword,
     documentFilters,
     documents,
@@ -49,17 +54,26 @@ export default function DocumentsPage() {
     loadDocuments,
     selectFolder,
     setPage,
-    stopAllPolling,
+    clearView,
   } = useDocumentStore();
 
   // 获取当前登录用户（用于判断游客身份）
   // 作用：guest 用户无权上传/导入文档，需隐藏上传入口并提示
   const { user } = useAuthStore();
   const isGuest = user?.user_type === "guest";
-  const organizations = useOrganizationOptions();
+  const memberships = useMemberOrganizations(isGuest ? undefined : user?.id, user?.is_superuser);
+  const uploadOrganizations = user?.is_superuser ? memberships.adminTargets : memberships.items;
   const [dropTarget, setDropTarget] = useState<HTMLDivElement | null>(null);
-  const [uploadOrganizationId, setUploadOrganizationId] = useState("");
-  const targetOrganizationId = uploadOrganizationId ? Number(uploadOrganizationId) : undefined;
+  const [destination, setDestination] = useState({ owner: user?.id, value: 'private' });
+  const target = destination.owner === user?.id ? destination.value : 'private';
+  const targetOrganizationId = target.startsWith('organization:') ? Number(target.slice('organization:'.length)) : undefined;
+  const targetOrg = uploadOrganizations.find(o => o.id === targetOrganizationId);
+  const invalidTarget = targetOrganizationId !== undefined ? !targetOrg : target === 'public' && !user?.is_superuser;
+  const targetName = invalidTarget ? '目标不可用，请重新选择' : targetOrg ? '组织 · ' + targetOrg.name : target === 'public' ? '公共文档库' : '个人文档库';
+  const scopeOrg = memberships.items.find(o => 'organization:' + o.id === currentScope);
+  const unavailableScope = currentScope.startsWith('organization:') && memberships.ready && !scopeOrg;
+  const access = memberships.ready ? JSON.stringify([user?.id, memberships.failed, memberships.items.map(o => [o.id, o.role])]) : '';
+  const previousAccess = useRef('');
 
   // 从 URL 读取 folderId 参数（支持 /documents/:folderId 路由）
   const { folderId } = useParams<{ folderId: string }>();
@@ -82,10 +96,11 @@ export default function DocumentsPage() {
   }, [user?.id]);
 
   useEffect(() => {
-    if (uploadOrganizationId && !organizations.some(item => item.id === Number(uploadOrganizationId))) {
-      setUploadOrganizationId("");
-    }
-  }, [organizations, uploadOrganizationId]);
+    if (!access) return;
+    if (unavailableScope) clearView();
+    else if (previousAccess.current && previousAccess.current !== access) refreshAccess();
+    previousAccess.current = access;
+  }, [access, refreshAccess, clearView, unavailableScope]);
 
   // URL folderId 变化时，同步选中分支并加载文档
   // E3-03: 仅依赖 URL 参数 folderId 变化触发。
@@ -108,20 +123,14 @@ export default function DocumentsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folderId]);
 
-  // 组件卸载时停止所有轮询，避免内存泄漏
-  // E3-03: 仅在挂载时注册 cleanup 函数。stopAllPolling 来自 store，
-  // 引用稳定但 lint 无法识别；加入依赖会导致 cleanup 提前执行。
-  useEffect(() => {
-    return () => {
-      stopAllPolling();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // 离开时清空预览、选择和轮询。保留筛选条件，回来后重新核对访问权。
+  useEffect(() => clearView, [clearView]);
 
   /** 当前分支名称（修复 Issue 8：根据范围显示不同标题） */
   const scopeLabels: Record<string, string> = {
     accessible: "全部文档",
-    mine: "个人文档库",
+    mine: "我上传的",
+    private: "个人文档库",
     public: "公共文档库",
   };
   // folder_id=0 表示"未分类"虚拟分支
@@ -130,11 +139,11 @@ export default function DocumentsPage() {
       ? currentFolderId === 0
         ? "未分类"
         : folders.find((f) => f.id === currentFolderId)?.name || "文档库"
-      : scopeLabels[currentScope] || "全部文档";
+      : scopeLabels[currentScope] || (scopeOrg ? '组织 · ' + scopeOrg.name : '组织文档库');
 
   /** 是否为空列表（显示完整上传区） */
   const hasActiveFilters = Boolean(searchKeyword.trim()) || Object.values(documentFilters).some(Boolean);
-  const showFullUploadZone = documents.length === 0 && total === 0 && !hasActiveFilters;
+  const showFullUploadZone = !unavailableScope && !loading && !error && documents.length === 0 && total === 0 && !hasActiveFilters;
 
   return (
     <div className="flex h-screen overflow-hidden bg-canvas">
@@ -164,10 +173,10 @@ export default function DocumentsPage() {
       </div>
 
       {/* 主内容区 */}
-      <main className="flex flex-1 flex-col overflow-hidden">
+      <main className="flex min-w-0 flex-1 flex-col overflow-y-auto">
         {/* 顶部工具栏 */}
-        <header className="border-b border-line bg-surface px-4 py-3 lg:px-6">
-          <div className="flex items-center gap-3">
+        <header className="shrink-0 border-b border-line bg-surface px-4 py-3 lg:px-6">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             {/* 移动端菜单按钮 */}
             <button
               onClick={() => setSidebarOpen(true)}
@@ -178,8 +187,8 @@ export default function DocumentsPage() {
             </button>
 
             {/* 页面标题 */}
-            <div className="flex items-center gap-2">
-              <h1 className="text-base font-semibold text-ink">
+            <div className="flex min-w-0 max-w-full items-center gap-2">
+              <h1 className="truncate text-base font-semibold text-ink" title={currentFolderName}>
                 {currentFolderName}
               </h1>
               {total > 0 && (
@@ -197,15 +206,6 @@ export default function DocumentsPage() {
             {/* 排序 */}
             <SortDropdown />
 
-            {!isGuest && organizations.length > 0 && (
-              <label className="work-label min-w-40 text-xs">
-                上传目标
-                <select aria-label="组织共享上传目标" className="work-input" value={uploadOrganizationId} onChange={event => setUploadOrganizationId(event.target.value)}>
-                  <option value="">按当前文档范围</option>
-                  {organizations.map(item => <option key={item.id} value={item.id}>{item.name} · 组织共享</option>)}
-                </select>
-              </label>
-            )}
 
             {/* 多选按钮（有文档时显示，多选模式下隐藏） */}
             {!selectionMode && documents.length > 0 && (
@@ -232,9 +232,10 @@ export default function DocumentsPage() {
               <UploadZone
                 key={user?.id}
                 folderId={currentFolderId}
-                scope={currentScope}
+                scope={target === 'public' ? 'public' : 'private'}
+                disabled={invalidTarget}
                 organizationId={targetOrganizationId}
-                organizationName={organizations.find(o => o.id === targetOrganizationId)?.name}
+                organizationName={targetOrg?.name}
                 dropTarget={dropTarget}
                 compact
               />
@@ -246,6 +247,7 @@ export default function DocumentsPage() {
                 variant="secondary"
                 size="sm"
                 icon={<Globe className="h-4 w-4" />}
+                disabled={invalidTarget}
                 onClick={() => setUrlImportOpen(true)}
               >
                 URL 导入
@@ -253,6 +255,27 @@ export default function DocumentsPage() {
             )}
           </div>
 
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <DocumentScopeSelect label="列表范围" value={currentScope} organizations={memberships.items}
+              guest={isGuest} pending={!memberships.ready} onChange={selectScope} />
+            {!isGuest && <label className="work-label min-w-0 flex-1 text-xs">
+              上传与导入目标
+              <select aria-label="上传与导入目标" className="work-input w-full min-w-0" value={target}
+                onChange={e => setDestination({ owner: user?.id, value: e.target.value })}>
+                <option value="private">个人文档库</option>
+                {user?.is_superuser && <option value="public">公共文档库</option>}
+                {uploadOrganizations.map(item => <option key={item.id} value={'organization:' + item.id}>组织 · {item.name}</option>)}
+                {invalidTarget && <option disabled value={target}>目标已不可用</option>}
+              </select>
+            </label>}
+            {!isGuest && <button type="button" className="work-command" disabled={loading}
+              onClick={() => { memberships.refresh(); if (!unavailableScope) refreshAccess(); }}>刷新范围</button>}
+          </div>
+          {memberships.failed && <p className="mt-1 text-xs text-danger">无法读取组织成员资格，请刷新范围。</p>}
+          {memberships.targetsFailed && <p className="mt-1 text-xs text-danger">无法读取组织上传目标，请刷新范围。</p>}
+          {invalidTarget && <p role="alert" className="mt-1 text-xs text-danger">请重新选择上传与导入目标。</p>}
+          {!isGuest && !invalidTarget && currentScope !== 'accessible' && currentScope !== 'mine' && currentScope !== target &&
+            <p className="mt-1 break-all text-xs text-ink-secondary">新文件将存入{targetName}，不在当前列表范围内。</p>}
           {/* 移动端搜索框 */}
           <div className="mt-2 sm:hidden">
             <SearchBar />
@@ -264,9 +287,11 @@ export default function DocumentsPage() {
         </header>
 
         {/* 文档列表区 */}
-        <div className="flex-1 overflow-y-auto p-4 lg:p-6">
+        <div className="flex-1 p-4 sm:min-h-64 sm:overflow-y-auto lg:p-6">
           {/* 空列表时显示完整上传区 / 游客无权提交提示 */}
-          {showFullUploadZone ? (
+          {unavailableScope ? (
+            <p role="alert" className="p-4 text-sm text-danger">当前组织不可用，请重新选择列表范围或刷新成员资格。</p>
+          ) : showFullUploadZone ? (
             isGuest ? (
               <div className="mx-auto max-w-2xl">
                 <div className="flex flex-col items-center justify-center gap-3 rounded-lg border-2 border-dashed border-line bg-surface py-12 text-center">
@@ -291,7 +316,7 @@ export default function DocumentsPage() {
               {/* 多选模式下的批量操作工具栏 */}
               {selectionMode && <BatchActionBar />}
               {/* 文档统计面板 */}
-              <StatsPanel scope={currentScope} />
+              {!error && <StatsPanel key={currentScope + access} scope={currentScope} />}
               <DocumentList />
               {/* 分页控件：文档总数超过每页数量时显示 */}
               {total > pageSize && (
@@ -308,7 +333,7 @@ export default function DocumentsPage() {
       </main>
 
       {/* 文档预览面板 */}
-      <DocumentPreview />
+      {!unavailableScope && <DocumentPreview />}
 
       {/* URL 导入弹窗 */}
       <UrlImportModal
@@ -316,6 +341,9 @@ export default function DocumentsPage() {
         onClose={() => setUrlImportOpen(false)}
         folderId={currentFolderId}
         organizationId={targetOrganizationId}
+        targetName={targetName + (currentFolderId ? ' · ' + currentFolderName : '')}
+        disabled={invalidTarget}
+        targetVisibility={target === 'public' ? 'public' : 'private'}
         onSuccess={() => loadDocuments()}
       />
     </div>

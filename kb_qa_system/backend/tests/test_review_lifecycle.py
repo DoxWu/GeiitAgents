@@ -553,6 +553,104 @@ def test_document_cursor_keeps_current_stable_sort_order(fixture):
     assert len(set(ids)) == 3
 
 
+def test_cursor_uses_stored_database_timestamps_and_not_rounded_python_values(fixture):
+    with fixture.factory() as db:
+        for i in range(3):
+            db.add(Document(user_id=1, title=f"Report {i}", file_name=f"r{i}.txt", file_type=".txt",
+                            file_size=1, file_path=f"/synthetic/{i}", status="completed", visibility="private"))
+        db.commit()
+    params = {"page_size": 1, "sort_by": "updated_at", "sort_order": "desc"}
+    ids = []
+    for _ in range(3):
+        response = fixture.client.get("/documents", params=params).json()
+        ids.append(response["items"][0]["id"])
+        params["cursor"] = response["next_cursor"]
+    assert len(set(ids)) == 3, ids
+
+
+def test_organization_scope_keeps_search_cursor_overview_and_revocation_consistent(fixture):
+    f = fixture
+    with f.factory() as db:
+        for oid in (1, 2):
+            db.add(Organization(id=oid, name=f"Group {oid}", slug=f"group-{oid}", created_by=1))
+            db.flush()
+            db.add(OrganizationMembership(organization_id=oid, user_id=1, status="active", role="member"))
+            for index in range(101):
+                db.add(Document(user_id=1 if not index else 2, title="共同文件", file_name="shared.txt",
+                                file_type=".txt", file_size=1, file_path=f"/test/{oid}/{index}",
+                                status="completed", chunk_count=oid, visibility="organization", organization_id=oid,
+                                updated_at=datetime(2026, 6, 1)))
+        db.add(Document(user_id=1, title="共同文件", file_name="shared.txt", file_type=".txt", file_size=1,
+                        file_path="/test/personal", status="completed", visibility="private", chunk_count=4))
+        db.commit()
+
+    def listing(scope, **params):
+        return f.client.get("/documents", params={"scope": scope, "search": "共同文件", "status": "completed",
+                                                  "sort_by": "updated_at", "page_size": 20, **params})
+
+    def stats(scope):
+        return f.client.get("/documents/stats/overview", params={"scope": scope})
+
+    assert listing("accessible").json()["total"] == 203
+    assert listing("mine").json()["total"] == 3
+    assert listing("private").json()["total"] == 1
+    assert stats("private").json()["total_chunks"] == 4
+    assert listing("organization:0").status_code == 422
+    assert listing("organization:99").status_code == 403
+    assert stats("organization:99").status_code == 403
+    by_org = []
+    for oid in (1, 2):
+        scope = f"organization:{oid}"
+        pages = [listing(scope, page=n).json() for n in range(1, 7)]
+        rows = [row for page in pages for row in page["items"]]
+        assert len(rows) == len({r["id"] for r in rows}) == 101
+        assert all(row["organization_id"] == oid for row in rows)
+        assert stats(scope).json()["total_chunks"] == 101 * oid
+        assert listing(scope, cursor=pages[4]["next_cursor"]).json()["items"] == pages[5]["items"]
+        by_org.append(rows[0]["id"])
+    assert listing("organization:1", cursor=by_org[1]).status_code == 422
+    with f.factory() as db:
+        db.query(OrganizationMembership).filter_by(organization_id=1).one().status = "removed"
+        db.get(Organization, 2).is_active = False
+        db.commit()
+    for scope in ("organization:1", "organization:2"):
+        assert listing(scope).status_code == stats(scope).status_code == 403
+    assert listing("mine").json()["total"] == listing("accessible").json()["total"] == 1
+
+
+def test_url_import_honors_folder_and_live_organization_membership(fixture, monkeypatch):
+    from app.models.document_folder import DocumentFolder
+    f = fixture
+    with f.factory() as db:
+        db.add(Organization(id=1, name="Group", slug="group", created_by=1))
+        db.add_all([DocumentFolder(id=i, user_id=i, name=f"branch{i}") for i in (1, 2)])
+        db.flush()
+        db.add(OrganizationMembership(organization_id=1, user_id=1, status="active", role="member"))
+        db.commit()
+    monkeypatch.setattr(f.docs, "validate_url", lambda url, **_: url)
+    fetch = Mock(return_value="fixture text")
+    monkeypatch.setattr(f.docs.document_processor, "extract_from_url", fetch)
+    body = {"url": "https://example.test/a", "visibility": "organization", "organization_id": 1}
+    assert f.client.post("/documents/import-url", data={**body, "folder_id": 2}).status_code == 403
+    fetch.assert_not_called()
+    result = f.client.post("/documents/import-url", data={**body, "folder_id": 1})
+    assert result.status_code in (200, 201), result.text
+    assert result.json()["folder_id"] == result.json()["organization_id"] == 1
+
+    def leave(_url):
+        with f.factory() as db:
+            db.query(OrganizationMembership).one().status = "removed"
+            db.commit()
+        return "late page"
+
+    fetch.side_effect = leave
+    denied = f.client.post("/documents/import-url", data={**body, "url": "https://example.test/b"})
+    assert denied.status_code == 403
+    with f.factory() as db:
+        assert db.query(Document).count() == 1
+    assert len(list(f.root.glob("*_url_import.txt"))) == 1
+
+
 def test_document_stats_accessible_matches_list_privacy_scope(fixture):
     f = fixture
     with f.factory() as db:

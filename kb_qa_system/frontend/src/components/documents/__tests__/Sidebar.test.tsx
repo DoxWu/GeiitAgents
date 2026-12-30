@@ -152,10 +152,12 @@ describe("Sidebar 组件", () => {
     expect(mockDocStore.selectScope).toHaveBeenCalledWith("public");
   });
 
-  it("点击个人文档库调用 selectScope('mine')", async () => {
+  it("区分私有文档与本人上传的共享文档", async () => {
     const user = userEvent.setup();
     renderWithRouter(<Sidebar />);
     await user.click(screen.getByText("个人文档库"));
+    expect(mockDocStore.selectScope).toHaveBeenCalledWith("private");
+    await user.click(screen.getByText("我上传的"));
     expect(mockDocStore.selectScope).toHaveBeenCalledWith("mine");
   });
 
@@ -257,8 +259,8 @@ describe("Sidebar 组件", () => {
     expect(publicBtn?.className).toContain("bg-blue-50");
   });
 
-  it("currentScope 为 mine 时个人文档库高亮", () => {
-    mockDocStore.currentScope = "mine";
+  it("currentScope 为 private 时个人文档库高亮", () => {
+    mockDocStore.currentScope = "private";
     renderWithRouter(<Sidebar />);
     const mineBtn = screen.getByText("个人文档库").closest("button");
     expect(mineBtn?.className).toContain("bg-brand-light");

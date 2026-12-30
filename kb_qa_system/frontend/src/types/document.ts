@@ -76,6 +76,7 @@ export interface DocumentResponse {
 
 /** 文档列表响应（对齐后端 DocumentListResponse Schema） */
 export interface DocumentListResponse {
+  next_cursor?: number | null;
   /** 文档列表 */
   items: DocumentResponse[];
   /** 总数 */
@@ -87,10 +88,11 @@ export interface DocumentListResponse {
 }
 
 /** 文档范围筛选（对齐后端 scope 参数） */
-export type DocumentScope = "accessible" | "mine" | "public";
+export type DocumentScope = "accessible" | "mine" | "private" | "public" | `organization:${number}`;
 
 /** 文档列表查询参数 */
 export interface DocumentQueryParams {
+  cursor?: number;
   quality_requests?: boolean;
   /** 页码，默认 1 */
   page?: number;
@@ -112,7 +114,7 @@ export interface DocumentQueryParams {
   sort_order?: SortOrder;
   /** 所属文档库分支ID（0 表示未分类/默认分支，≥1 指定分支，不传则不过滤） */
   folder_id?: number;
-  /** 文档范围筛选：private 我的文档 / public 公共文档 / all 全部 */
+  /** mine 我上传的 / private 本人私有 / public 公共 / organization:编号 / accessible 全部可见 */
   scope?: DocumentScope;
 }
 
@@ -221,6 +223,7 @@ export interface DocumentStats {
 
 /** URL 导入请求参数 */
 export interface ImportUrlParams {
+  folder_id?: number;
   /** 网页 URL */
   url: string;
   /** 文档标题（可选） */

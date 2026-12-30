@@ -36,7 +36,7 @@ export function BatchMoveModal({ open, onClose }: BatchMoveModalProps) {
   const { folders, selectedDocIds, batchMove } = useDocumentStore();
   const { user } = useAuthStore();
   const toast = useToastStore();
-  const organizations = useOrganizationOptions();
+  const organizations = useOrganizationOptions(open);
   /** 选中的目标分支ID（null = 未分类） */
   const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null);
   /** 选中的目标文档库（修复问题3b，默认保持不变） */

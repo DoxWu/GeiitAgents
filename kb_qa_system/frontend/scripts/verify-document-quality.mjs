@@ -18,6 +18,7 @@ async function freePort() {
 
 const native = process.argv.includes('--native');
 const workflows = process.argv.includes('--workflow-sharing');
+const scopes = process.argv.includes('--scopes');
 const qaRoot = await mkdtemp(path.join(tmpdir(), 'geiit-doc-quality-'));
 const backendPort = await freePort();
 const backend = 'http://127.0.0.1:' + backendPort;
@@ -26,6 +27,7 @@ const service = spawn(process.env.QUALITY_QA_PYTHON || 'python',
     cwd: path.resolve('../backend'), windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
     env: {
       ...process.env, QUALITY_QA_DIR: qaRoot, QUALITY_QA_PORT: String(backendPort),
+      SCOPES_QA: scopes ? '1' : '0',
       DATABASE_URL: 'postgresql+psycopg://127.0.0.1:1/fixture', REDIS_URL: 'redis://127.0.0.1:1/15',
       DEBUG: 'false', PYTHONUTF8: '1',
     },
@@ -65,8 +67,8 @@ try {
   }
   let actor = 'member', dropUpload = true;
   const user = () => ({
-    id: actor === 'member' ? 2 : 3, username: actor, email: actor + '@example.test',
-    user_type: 'regular', is_active: true, is_superuser: false, created_at: '2026-12-01T00:00:00',
+    id: actor === 'member' ? 2 : actor === 'siteadmin' ? 4 : 3, username: actor, email: actor + '@example.test',
+    user_type: 'regular', is_active: true, is_superuser: actor === 'siteadmin', created_at: '2026-12-01T00:00:00',
   });
   page.setDefaultTimeout(12000);
   page.on('pageerror', e => errors.push(e.message));
@@ -75,11 +77,15 @@ try {
     const req = route.request();
     const url = new URL(req.url());
     if (url.pathname.startsWith('/api/v1/')) {
+      if (url.pathname === '/api/v1/chat/conversations') return route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 20 } });
       if (url.pathname.startsWith('/api/v1/documents/folders')) return route.fulfill({ json: { items: [], total: 0 } });
-      if (url.pathname.startsWith('/api/v1/documents') || workflows && /^\/api\/v1\/(organizations|capabilities)(?:\/|$)/.test(url.pathname)) {
+      if (url.pathname.startsWith('/api/v1/documents') || (workflows || scopes) && /^\/api\/v1\/(organizations|capabilities)(?:\/|$)/.test(url.pathname)) {
         const response = await route.fetch({ url: backend + url.pathname + url.search,
           headers: { ...req.headers(), 'x-qa-user': actor } });
-        calls.push([actor, req.method(), url.pathname, response.status()]);
+        const result = scopes && url.pathname === '/api/v1/documents' ? await response.json() : null;
+        calls.push([actor, req.method(), url.pathname, response.status(),
+          ...(result ? [{ scope: url.searchParams.get('scope'), cursor: url.searchParams.get('cursor'),
+            first: result.items?.[0]?.id, next: result.next_cursor }] : [])]);
         if (dropUpload && url.pathname.endsWith('/replacement') && response.status() === 201) {
           dropUpload = false;
           return route.abort('failed');
@@ -93,7 +99,7 @@ try {
   });
   const button = name => page.getByRole('button', { name, exact: true });
   const panel = page.getByRole('region', { name: '文档质量处理' });
-  const openAs = async role => {
+  const openAs = async (role, target = workflows ? '/workbench' : '/documents') => {
     actor = role;
     await page.evaluate(({ person, server, target }) => {
       localStorage.setItem('kb_account_server', server);
@@ -102,12 +108,15 @@ try {
       localStorage.setItem('kb_auth_user', JSON.stringify(person));
       history.replaceState({}, '', target);
     // Use an intercepted test origin; WebView2 permits HTTPS but not random HTTP ports.
-    }, { person: user(), server: 'https://quality.example.test/api/v1', target: workflows ? '/workbench' : '/documents' });
+    }, { person: user(), server: 'https://quality.example.test/api/v1', target });
     await page.reload();
-    if (!workflows) await expect(page.getByText('report.txt', { exact: true }).first()).toBeVisible();
+    if (!workflows && !scopes) await expect(page.getByText('report.txt', { exact: true }).first()).toBeVisible();
   };
   if (!native) await page.goto(base + '/workbench');
-  if (workflows) {
+  if (scopes) {
+    const { verifyScopes } = await import('./document-scopes.qa.mjs');
+    await verifyScopes({ backend, openAs, page, button, expect, native, checks, calls });
+  } else if (workflows) {
     const { verifyWorkflowSharing } = await import('./workflow-sharing.qa.mjs');
     await verifyWorkflowSharing({ backend, openAs, page, button, expect, native, checks, calls });
   } else await checkQuality();
@@ -174,14 +183,18 @@ try {
     }
     checks.push('replacement activated and inbox cleared');
   }
+  // A successful organization change may still be refreshing the member list.
+  await page.waitForLoadState('networkidle');
+  await context.unrouteAll({ behavior: 'wait' });
   expect(calls.filter(([, , , status]) => status >= 400)).toEqual([]);
   expect(errors).toEqual([]);
   console.log(JSON.stringify({ target: native ? 'WebView2' : 'Chromium', checks, requests: calls.length }));
 } catch (error) {
-  console.error({ checks, errors, calls: calls.slice(-12), fixture: failure,
+  console.error({ checks, errors, message: error.message.slice(0, 450), calls: JSON.stringify(calls.slice(-10)), fixture: failure,
     visible: await page?.locator('body').innerText({ timeout: 1000 }).catch(() => '') });
   throw error;
 } finally {
+  await page?.context().unrouteAll({ behavior: 'wait' }).catch(() => {});
   await browser?.close().catch(() => {});
   for (const child of [app, service]) {
     if (child?.pid && child.exitCode === null) {

@@ -20,9 +20,7 @@
     python -m pytest tests/test_superuser_privacy.py -v
 """
 
-import pytest
 from pathlib import Path
-from unittest.mock import MagicMock
 
 
 BACKEND_DIR = Path(__file__).parent.parent
@@ -192,15 +190,26 @@ class TestBusinessScenarioPrivacy:
 
     def test_superuser_cannot_list_others_private_documents(self):
         """验证超级管理员不能在列表中看到其他用户的私有文档"""
-        source = read_source("app/api/routes/documents.py")
-        # 验证 list_documents 的 accessible 逻辑不再有超管特殊处理
-        # 使用更精确的定位：查找 accessible 范围的 else 分支
-        else_pos = source.find("else:\n        # accessible（默认）")
-        assert else_pos > 0, "应有 accessible 范围的 else 分支"
-        following = source[else_pos:else_pos + 400]
-        # 确保没有超管特殊处理
-        assert "is_superuser" not in following, \
-            "accessible 范围不应检查 is_superuser"
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from app.api.routes.documents import _document_scope_filter
+        from app.core.database import Base
+        from app.models import Document, User
+
+        engine = create_engine("sqlite://")
+        Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            admin = User(id=1, username="admin", email="admin@example.test", hashed_password="fixture",
+                         is_superuser=True, user_type="regular")
+            db.add(admin)
+            for idx, owner, visibility in ((1, 1, "private"), (2, 2, "private"), (3, 2, "public")):
+                db.add(Document(id=idx, user_id=owner, title="Test", file_name="doc.txt", file_type=".txt",
+                                file_size=1, file_path=f"/synthetic/{idx}", status="completed", visibility=visibility))
+            db.commit()
+            for scope, expected in (("accessible", [1, 3]), ("private", [1]), ("public", [3]), ("mine", [1])):
+                rows = db.query(Document.id).filter(_document_scope_filter(db, admin, scope)).order_by(Document.id)
+                assert [row.id for row in rows] == expected
+        engine.dispose()
 
     def test_retrieval_scope_limited_for_superuser(self):
         """验证检索范围对超级管理员也有限制"""

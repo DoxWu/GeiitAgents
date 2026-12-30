@@ -28,6 +28,9 @@ interface UrlImportModalProps {
   folderId?: number | null;
   /** 指定时将网页导入组织共享知识库 */
   organizationId?: number;
+  targetName?: string;
+  targetVisibility?: DocumentVisibility;
+  disabled?: boolean;
 }
 
 /** URL 格式校验正则 */
@@ -40,6 +43,9 @@ export function UrlImportModal({
   onSuccess,
   folderId,
   organizationId,
+  targetName,
+  targetVisibility,
+  disabled,
 }: UrlImportModalProps) {
   const toast = useToastStore();
   const [url, setUrl] = useState("");
@@ -60,6 +66,7 @@ export function UrlImportModal({
   /** 提交导入 */
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (disabled || loading) return;
     const trimmedUrl = url.trim();
 
     const urlError = validateUrl(trimmedUrl);
@@ -74,7 +81,8 @@ export function UrlImportModal({
       await importFromUrl({
         url: trimmedUrl,
         title: title.trim() || undefined,
-        visibility: organizationId !== undefined ? "organization" : visibility,
+        visibility: organizationId !== undefined ? "organization" : targetVisibility ?? visibility,
+        ...(folderId != null ? { folder_id: folderId } : {}),
         ...(organizationId !== undefined ? { organization_id: organizationId } : {}),
       });
       toast.success("URL 导入成功", "文档正在后台处理中，请稍后查看。");
@@ -115,6 +123,7 @@ export function UrlImportModal({
             form="url-import-form"
             type="submit"
             loading={loading}
+            disabled={disabled}
           >
             导入
           </Button>
@@ -144,7 +153,8 @@ export function UrlImportModal({
         />
 
         {/* 可见性选择 */}
-        {organizationId !== undefined ? <p className="text-sm text-ink-secondary">此网页将导入到所选组织的共享知识库。</p> : <div>
+        {targetName ? <p className="text-sm text-ink-secondary">导入目标：{targetName}</p>
+          : organizationId !== undefined ? <p className="text-sm text-ink-secondary">此网页将导入到所选组织的共享知识库。</p> : <div>
           <label className="mb-1.5 block text-sm font-medium text-ink">
             可见性
           </label>
@@ -176,13 +186,9 @@ export function UrlImportModal({
 
         {/* 提示信息 */}
         <p className="text-xs text-ink-tertiary">
-          系统将下载网页内容并自动解析。内置 SSRF 防护，请勿尝试访问内网地址。
+          导入后会自动提取网页正文。仅支持公开可访问的网页。
         </p>
 
-        {/* folderId 隐藏传递（如有） */}
-        {folderId && (
-          <input type="hidden" name="folder_id" value={folderId} />
-        )}
       </form>
     </Modal>
   );

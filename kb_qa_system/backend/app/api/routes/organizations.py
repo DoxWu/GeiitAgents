@@ -134,10 +134,12 @@ def my_organizations(db: Session = Depends(get_db), user: User = Depends(get_cur
 
 @router.get("/admin")
 def admin_organizations(db: Session = Depends(get_db), _admin: User = Depends(get_current_superuser)):
-    rows = db.query(Organization).order_by(Organization.name).limit(500).all()
-    return [{**_organization(org), "memberCount": db.query(func.count(OrganizationMembership.id)).filter(
-        OrganizationMembership.organization_id == org.id,
-        OrganizationMembership.status == "active").scalar() or 0} for org in rows]
+    rows = db.query(Organization).order_by(Organization.name, Organization.id).limit(500).all()
+    counts = dict(db.query(OrganizationMembership.organization_id, func.count(OrganizationMembership.id)).filter(
+        OrganizationMembership.organization_id.in_([row.id for row in rows]),
+        OrganizationMembership.status == "active",
+    ).group_by(OrganizationMembership.organization_id).all())
+    return [{**_organization(org), "memberCount": counts.get(org.id, 0)} for org in rows]
 
 
 @router.get("/search-users")
@@ -247,6 +249,9 @@ def decide_membership_request(organization_id: int, user_id: int, body: Organiza
     if row is None or row.pending_action not in {"join", "leave"}:
         raise HTTPException(status_code=404, detail="membership_request_not_found")
     action = row.pending_action
+    if ((body.expectedAction and action != body.expectedAction)
+            or (body.expectedRequestedAt is not None and row.requested_at.isoformat() != body.expectedRequestedAt)):
+        raise HTTPException(409, "审批申请已变化，请刷新后重新核对。")
     if action == "leave" and body.decision == "approve":
         _protect_last_admin(db, organization_id, row)
     if body.decision == "approve":

@@ -309,6 +309,18 @@ async def replace_document(
     )
 
 
+def _upload_folder(db: Session, current_user: User, folder_id: int | None) -> int | None:
+    if not folder_id:
+        return None
+    from app.models.document_folder import DocumentFolder
+    folder = db.get(DocumentFolder, folder_id, populate_existing=True)
+    if not folder:
+        raise HTTPException(400, {"error": {"code": "FOLDER_NOT_FOUND", "message": "目标分支不存在"}})
+    if folder.user_id != current_user.id and not current_user.is_superuser:
+        raise HTTPException(403, {"error": {"code": "FOLDER_ACCESS_DENIED", "message": "无权使用该分支"}})
+    return folder.id
+
+
 async def _store_upload(
     db: Session, current_user: User, file: UploadFile, upload_id: uuid.UUID | None, title: str | None,
     category: str, tags: str, visibility: str, folder_id: int | None, organization_id: int | None,
@@ -365,27 +377,7 @@ async def _store_upload(
         visibility, current_user, db, organization_id
     )
 
-    # 修复问题3a：校验并设置 folder_id
-    # 作用：此前上传接口不接受 folder_id，文档一律归入未分类。
-    #       修复后支持上传时指定目标分支，并校验分支归属权限。
-    effective_folder_id = None
-    if folder_id is not None and folder_id > 0:
-        from app.models.document_folder import DocumentFolder
-        target_folder = db.query(DocumentFolder).filter(
-            DocumentFolder.id == folder_id,
-        ).first()
-        if not target_folder:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error": {"code": "FOLDER_NOT_FOUND", "message": "目标分支不存在"}},
-            )
-        # 分支是用户私有的，只能上传到自己的分支（超管例外）
-        if target_folder.user_id != current_user.id and not current_user.is_superuser:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error": {"code": "FOLDER_ACCESS_DENIED", "message": "无权使用该分支"}},
-            )
-        effective_folder_id = folder_id
+    effective_folder_id = _upload_folder(db, current_user, folder_id)
 
     # 2. 清洗文件名（防路径遍历攻击）
     # 作用：剥离路径前缀、移除危险字符、防止 ../../../etc/passwd 等攻击
@@ -553,6 +545,8 @@ async def _store_upload(
                 )
 
         queue_admission_token = acquire_document_admission(db, owner_id)
+        if effective_visibility == VISIBILITY_ORGANIZATION:
+            permission_service.validate_visibility(effective_visibility, current_user, db, organization_id)
 
         # 6. 创建数据库记录
         doc_title = title if title else safe_filename
@@ -651,6 +645,36 @@ async def _store_upload(
 # 获取文档列表
 # ============================================
 
+DOCUMENT_SCOPE_PATTERN = r"^(accessible|mine|private|public|organization:[1-9][0-9]{0,9})$"
+
+
+def _document_scope_filter(db: Session, current_user: User, scope: str):
+    """Keep list totals, cursor anchors and overview inside the same live membership boundary."""
+    if scope == "public":
+        return Document.visibility == VISIBILITY_PUBLIC
+    if current_user.user_type == "guest":
+        if scope != "accessible":
+            raise HTTPException(403, "游客仅可查看公共文档。")
+        return Document.visibility == VISIBILITY_PUBLIC
+    if scope == "private":
+        return and_(Document.visibility == VISIBILITY_PRIVATE, Document.user_id == current_user.id)
+    organization_ids = permission_service.get_active_organization_ids(db, current_user.id)
+    if scope.startswith("organization:"):
+        organization_id = int(scope.split(":", 1)[1])
+        if organization_id not in organization_ids:
+            raise HTTPException(403, "组织文档范围已不可用，请刷新成员资格。")
+        return and_(Document.visibility == VISIBILITY_ORGANIZATION, Document.organization_id == organization_id)
+    if scope == "mine":
+        return and_(Document.user_id == current_user.id,
+                    (Document.visibility != VISIBILITY_ORGANIZATION) | Document.organization_id.in_(organization_ids))
+    # accessible（默认）：隐私修复：超级管理员也只能看到自己的文档 + 公共文档及当前已加入组织的文档。
+    return or_(
+        Document.visibility == VISIBILITY_PUBLIC,
+        and_(Document.visibility == VISIBILITY_PRIVATE, Document.user_id == current_user.id),
+        and_(Document.visibility == VISIBILITY_ORGANIZATION, Document.organization_id.in_(organization_ids)),
+    )
+
+
 @router.get(
     "",
     response_model=DocumentListResponse,
@@ -688,8 +712,8 @@ def list_documents(
     date_to: Optional[date] = Query(None, description="创建日期止，含当天，按数据库存储日期"),
     scope: str = Query(
         default="accessible",
-        pattern=r"^(accessible|mine|public)$",
-        description="范围：accessible 我可访问的（自己的+公共库，默认）/ mine 我上传的 / public 公共文档库"
+        pattern=DOCUMENT_SCOPE_PATTERN,
+        description="accessible 全部可见 / mine 我上传的 / private 个人 / public 公共 / organization:编号 指定组织"
     ),
     # 修复 Issue 7：添加 folder_id 查询参数，实现分支文档隔离显示
     # 作用：此前 list_documents 不接受 folder_id，导致前端切换分支时仍返回所有文档，
@@ -723,7 +747,9 @@ def list_documents(
         自动过滤已软删除的文档。
 
         【权限隔离】通过 scope 控制可见范围：
-        - accessible（默认）：自己上传的 + 公共文档库（即可检索的全部）
+        - accessible（默认）：全部可见；游客限公共文档
+        - private：仅本人的个人文档
+        - organization:编号：指定的已加入组织
         - mine：仅自己上传的文档
         - public：仅公共文档库（visibility=public）
 
@@ -743,7 +769,7 @@ def list_documents(
         - status: 状态筛选（pending/processing/completed/failed/low_quality）
         - file_type: 文件扩展名筛选（例如 .pdf）
         - date_from/date_to: 含当天的创建日期范围，按数据库存储日期解释
-        - scope: 范围（accessible/mine/public）
+        - scope: 范围（accessible/mine/private/public/organization:编号）
         - folder_id: 文档库分支ID（≥1 指定分支；0 表示未分类；不传则不过滤）
         - sort_by: 排序字段（created_at/updated_at/file_name/file_type）
         - sort_order: 排序方向（asc/desc）
@@ -768,28 +794,7 @@ def list_documents(
             detail="date_from 不能晚于 date_to",
         )
 
-    # 按范围过滤（权限隔离核心）
-    # 作用：根据 scope 限定可见文档范围
-    if scope == "mine":
-        # 仅自己上传的
-        organization_ids = permission_service.get_active_organization_ids(db, current_user.id)
-        query = query.filter(Document.user_id == current_user.id).filter(
-            (Document.visibility != VISIBILITY_ORGANIZATION)
-            | Document.organization_id.in_(organization_ids)
-        )
-    elif scope == "public":
-        # 仅公共文档库
-        query = query.filter(Document.visibility == VISIBILITY_PUBLIC)
-    else:
-        # accessible（默认）：自己的 + 公共库
-        # 隐私修复：超级管理员也只能看到自己的文档 + 公共文档
-        # （不能看到其他用户的私有文档，避免侵犯隐私）
-        organization_ids = permission_service.get_active_organization_ids(db, current_user.id)
-        query = query.filter(
-            (Document.visibility == VISIBILITY_PUBLIC)
-            | ((Document.visibility == VISIBILITY_PRIVATE) & (Document.user_id == current_user.id))
-            | ((Document.visibility == VISIBILITY_ORGANIZATION) & Document.organization_id.in_(organization_ids))
-        )
+    query = query.filter(_document_scope_filter(db, current_user, scope))
 
     # 状态筛选
     if status:
@@ -859,18 +864,23 @@ def list_documents(
     # 构造 order_by 子句
     # 作用：sort_by 未传时默认按 created_at desc（与前端默认一致），保证结果顺序稳定
     sort_column = SORT_FIELD_MAP.get(sort_by, Document.created_at)
-    order_col = sort_column.desc() if sort_order != "asc" else sort_column.asc()
+    order_col = (sort_column.desc() if sort_order != "asc" else sort_column.asc()).nulls_last()
 
     if cursor:
-        anchor = query.filter(Document.id == cursor).first()
+        anchor = query.with_entities(sort_column).filter(Document.id == cursor).first()
         if anchor is None:
             raise HTTPException(status_code=422, detail="游标不在当前可见筛选范围内，请从第一页重新加载")
-        anchor_value = getattr(anchor, sort_by or "created_at")
-        primary_after = sort_column > anchor_value if sort_order == "asc" else sort_column < anchor_value
-        query = query.filter(or_(
-            primary_after,
-            (sort_column == anchor_value) & (Document.id > cursor),
-        ))
+        if anchor[0] is None:
+            query = query.filter(sort_column.is_(None), Document.id > cursor)
+        else:
+            # Compare against the stored key. Round-tripping a database timestamp through
+            # Python can change its precision and repeat the same page on SQLite.
+            anchor_value = db.query(sort_column).filter(Document.id == cursor).correlate(None).scalar_subquery()
+            primary_after = sort_column > anchor_value if sort_order == "asc" else sort_column < anchor_value
+            query = query.filter(or_(
+                primary_after, sort_column.is_(None),
+                (sort_column == anchor_value) & (Document.id > cursor),
+            ))
         documents = query.order_by(order_col, Document.id.asc()).limit(page_size).all()
     else:
         # offset/limit 分页（支持自定义排序）
@@ -2098,6 +2108,7 @@ def get_document_task_status(
 )
 def import_from_url(
     url: str = Form(..., description="网页 URL"),
+    folder_id: Optional[int] = Form(None, ge=0),
     title: Optional[str] = Form(None, description="文档标题"),
     category: str = Form(default="web", description="文档分类"),
     tags: str = Form(default="", description="标签，逗号分隔"),
@@ -2151,6 +2162,7 @@ def import_from_url(
     # 实现：计算 URL 哈希，存入 file_hash 字段，导入前检查是否已存在
     import hashlib
     effective_visibility = permission_service.validate_visibility(visibility, current_user, db, organization_id)
+    effective_folder_id = _upload_folder(db, current_user, folder_id)
     url_hash = hashlib.sha256(validated_url.encode("utf-8")).hexdigest()
     existing_url_doc = db.query(Document).filter(
         Document.file_hash == url_hash,
@@ -2197,7 +2209,7 @@ def import_from_url(
         )
     except Exception as e:
         # 网络错误、超时等
-        logger.error(f"URL 导入失败（url={validated_url[:100]}）: {e}", exc_info=True)
+        logger.error("URL 导入失败：%s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": {"code": "URL_FETCH_FAILED", "message": "网页内容下载失败，请检查 URL 是否可访问"}}
@@ -2227,6 +2239,7 @@ def import_from_url(
         user_id=current_user.id,
         visibility=effective_visibility,
         organization_id=organization_id if effective_visibility == VISIBILITY_ORGANIZATION else None,
+        folder_id=effective_folder_id,
         file_hash=url_hash,  # M-1：URL 哈希用于去重
         metadata_={
             "category": category,
@@ -2239,6 +2252,8 @@ def import_from_url(
     record_saved = False
     try:
         queue_admission_token = acquire_document_admission(db, current_user.id)
+        if effective_visibility == VISIBILITY_ORGANIZATION:
+            permission_service.validate_visibility(effective_visibility, current_user, db, organization_id)
         queue_admission_token.ensure_valid()
         db.add(db_document)
         queue_admission_token.ensure_valid()
@@ -2307,8 +2322,8 @@ def import_from_url(
 def get_documents_stats(
     scope: str = Query(
         default="accessible",
-        pattern=r"^(accessible|mine|public)$",
-        description="范围：accessible（默认）/ mine / public，同文档列表"
+        pattern=DOCUMENT_SCOPE_PATTERN,
+        description="范围：accessible（默认）/ mine / private / public / organization:编号，同文档列表"
     ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
@@ -2321,7 +2336,7 @@ def get_documents_stats(
         scope 语义与文档列表接口一致。
 
     查询参数：
-        - scope: accessible（默认）/ mine / public
+        - scope: accessible（默认）/ mine / private / public / organization:编号
 
     响应（200）：
         {
@@ -2335,24 +2350,7 @@ def get_documents_stats(
             "avg_quality_score": 82.5
         }
     """
-    from sqlalchemy import and_, func, or_
-
-    # 构建范围过滤条件（与 list_documents 保持一致）
-    # 作用：统一权限范围逻辑，避免统计接口绕过权限隔离
-    if scope == "mine":
-        organization_ids = permission_service.get_active_organization_ids(db, current_user.id)
-        scope_filter = and_(Document.user_id == current_user.id,
-            (Document.visibility != VISIBILITY_ORGANIZATION) | Document.organization_id.in_(organization_ids))
-    elif scope == "public":
-        scope_filter = Document.visibility == VISIBILITY_PUBLIC
-    else:
-        # accessible matches list_documents, including for superusers.
-        organization_ids = permission_service.get_active_organization_ids(db, current_user.id)
-        scope_filter = or_(
-            and_(Document.visibility == VISIBILITY_PRIVATE, Document.user_id == current_user.id),
-            Document.visibility == VISIBILITY_PUBLIC,
-            and_(Document.visibility == VISIBILITY_ORGANIZATION, Document.organization_id.in_(organization_ids)),
-        )
+    scope_filter = _document_scope_filter(db, current_user, scope)
 
     # 基础查询构造器（统一附加 scope + 未删除过滤）
     def _scoped_query():

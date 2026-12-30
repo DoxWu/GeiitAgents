@@ -198,6 +198,13 @@ def test_membership_leave_requires_org_admin_review_and_last_admin_is_protected(
     assert last_admin.value.status_code == 409
 
     organizations.request_leave(1, db=db, user=member)
+    original = organizations.list_membership_requests(1, db, admin)[0]
+    for action, stamp in [("join", original["requestedAt"]), ("leave", "2020-01-01")]:
+        with pytest.raises(HTTPException) as changed:
+            organizations.decide_membership_request(1, member.id, OrganizationMemberDecision(
+                decision="approve", expectedAction=action, expectedRequestedAt=stamp), db, admin)
+        assert changed.value.status_code == 409
+        assert member_membership.status == "active" and member_membership.pending_action == "leave"
     with pytest.raises(HTTPException) as non_admin:
         organizations.list_membership_requests(1, db=db, user=member)
     assert non_admin.value.status_code == 403

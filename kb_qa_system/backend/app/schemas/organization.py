@@ -19,15 +19,24 @@ class OrganizationCreate(BaseModel):
 
 
 class OrganizationPatch(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
     name: str | None = Field(default=None, min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=500)
-    is_active: bool | None = None
+    is_active: bool | None = Field(default=None, alias="isActive")
+
+    @field_validator("name", "description", "is_active")
+    @classmethod
+    def valid_patch(cls, value):
+        if value is None or (isinstance(value, str) and value and not value.strip()):
+            raise ValueError("Invalid organization field")
+        return value
 
 
 class OrganizationMemberDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["approve", "reject"]
+    expectedAction: Literal["join", "leave"] | None = None
+    expectedRequestedAt: str | None = Field(default=None, max_length=50)
 
 
 class DirectMembershipUpdate(BaseModel):

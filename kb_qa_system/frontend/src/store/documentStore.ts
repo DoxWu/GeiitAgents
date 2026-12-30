@@ -45,7 +45,8 @@ interface DocumentState {
   /**
    * 当前文档范围（修复 Issue 8：区分公用/个人文档库）
    * - accessible: 我可访问的（自己的+公共库，默认）
-   * - mine: 仅个人文档库
+   * - mine: 我上传的（包括仍可访问的共享文档）
+   * - private: 仅个人文档库，organization:编号：指定组织
    * - public: 仅公共文档库
    */
   currentScope: DocumentScope;
@@ -109,6 +110,8 @@ interface DocumentState {
   selectFolder: (id: number | null) => void;
   /** 选择文档范围（修复 Issue 8：公用/个人文档库切换） */
   selectScope: (scope: DocumentScope) => void;
+  refreshAccess: () => void;
+  clearView: () => void;
 
   // ===== 文档操作 =====
   /** 加载文档列表 */
@@ -443,15 +446,27 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
   },
 
   selectFolder: (id: number | null) => {
-    // 修复 Issue 8：选择分支时重置范围为 accessible，避免与 scope 冲突
-    set({ currentFolderId: id, currentScope: "accessible", page: 1 });
-    get().loadDocuments();
+    set({ currentFolderId: id });
+    get().refreshAccess();
   },
 
   selectScope: (scope: DocumentScope) => {
     // 修复 Issue 8：切换文档范围时清除分支选择，避免冲突
     set({ currentScope: scope, currentFolderId: null, page: 1 });
-    get().loadDocuments();
+    get().refreshAccess();
+  },
+
+  clearView: () => {
+    ++latestDocumentListRequest;
+    stopAllDocumentPolls();
+    set({ documents: [], total: 0, loading: false, error: null, previewOpen: false, previewDocument: null,
+      selectionMode: false, selectedDocIds: new Set<number>() });
+  },
+
+  refreshAccess: () => {
+    get().clearView();
+    set({ page: 1 });
+    void get().loadDocuments();
   },
 
   // ===== 文档操作 =====
@@ -477,6 +492,10 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       };
       const response = await documentApi.getDocuments(params);
       if (requestId !== latestDocumentListRequest) return;
+      if (state.page > 1 && (state.page - 1) * state.pageSize >= response.total) {
+        set({ page: Math.max(1, Math.ceil(response.total / state.pageSize)) });
+        return get().loadDocuments();
+      }
       const preview = get().previewDocument;
       set({
         documents: response.items,
@@ -488,7 +507,11 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
       get().startPollingIfNeeded();
     } catch (err) {
       if (requestId !== latestDocumentListRequest) return;
+      const denied = [401, 403, 404].includes((err as { status?: number })?.status ?? 0);
+      if (denied) stopAllDocumentPolls();
       set({
+        ...(denied ? { documents: [], total: 0, previewOpen: false, previewDocument: null,
+          selectionMode: false, selectedDocIds: new Set<number>() } : {}),
         loading: false,
         error: err instanceof Error ? err.message : "加载文档失败",
       });

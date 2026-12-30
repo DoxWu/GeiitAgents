@@ -68,10 +68,11 @@ interface UploadZoneProps {
   compact?: boolean;
   dropTarget?: HTMLDivElement | null;
   organizationName?: string;
+  disabled?: boolean;
 }
 
 /** UploadZone 组件 */
-export function UploadZone({ folderId, scope, organizationId, compact = false, dropTarget, organizationName }: UploadZoneProps) {
+export function UploadZone({ folderId, scope, organizationId, compact = false, dropTarget, organizationName, disabled }: UploadZoneProps) {
   const { uploadDocument, loadDocuments } = useDocumentStore();
   const toast = useToastStore();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -100,6 +101,7 @@ export function UploadZone({ folderId, scope, organizationId, compact = false, d
     decision.current?.(resolution); decision.current = undefined; setConflict(null);
   }
   function uploadFile(file: File, priorId?: string) {
+    if (disabled) { toast.error('请先重新选择上传目标'); return; }
     const error = validateDocumentFile(file);
     if (error) { toast.error('文件校验失败', error); return; }
     const id = priorId ?? crypto.randomUUID();
@@ -228,7 +230,7 @@ export function UploadZone({ folderId, scope, organizationId, compact = false, d
       />
       <div className="text-center">
         <p className="text-sm font-medium text-ink">
-          点击上传或拖拽文件到此处
+          {disabled ? '请先重新选择上传目标' : '点击上传或拖拽文件到此处'}
         </p>
         <p className="mt-0.5 text-xs text-ink-tertiary">
           支持 {SUPPORTED_FILE_TYPES.join("、")}，单个文件最大{" "}
@@ -239,9 +241,9 @@ export function UploadZone({ folderId, scope, organizationId, compact = false, d
   );
   return (
     <>
-      {compact ? <Button icon={<UploadCloud className="h-4 w-4" />} onClick={() => fileInputRef.current?.click()}>上传文档</Button> : dropArea}
+      {compact ? <Button disabled={disabled} icon={<UploadCloud className="h-4 w-4" />} onClick={() => fileInputRef.current?.click()}>上传文档</Button> : dropArea}
       {compact && dropTarget && createPortal(dropArea, dropTarget)}
-      <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} accept={SUPPORTED_FILE_TYPES.join(",")} />
+      <input ref={fileInputRef} type="file" multiple disabled={disabled} className="hidden" onChange={handleFileSelect} accept={SUPPORTED_FILE_TYPES.join(",")} />
       {uploadingFiles.length > 0 && <div className="max-h-56 w-full min-w-0 overflow-y-auto">
         <UploadProgressList files={uploadingFiles} onCancel={cancelUpload} />
       </div>}

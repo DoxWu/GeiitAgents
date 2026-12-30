@@ -169,12 +169,12 @@ export function Sidebar({ onCollapse }: SidebarProps) {
               <Globe className="h-3.5 w-3.5" />
               <span>公共文档库</span>
             </button>
-            {/* 个人文档库（mine）- 品牌色标识 */}
+            {user?.user_type !== 'guest' && <>
             <button
-              onClick={() => selectScope("mine")}
+              onClick={() => selectScope("private")}
               className={cn(
                 "mb-1 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors",
-                currentScope === "mine"
+                currentScope === "private"
                   ? "bg-brand-light text-brand"
                   : "text-ink-secondary hover:bg-muted hover:text-ink",
               )}
@@ -182,6 +182,13 @@ export function Sidebar({ onCollapse }: SidebarProps) {
               <UserIcon className="h-3.5 w-3.5" />
               <span>个人文档库</span>
             </button>
+            <button onClick={() => selectScope("mine")}
+              className={cn("mb-1 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors",
+                currentScope === "mine" ? "bg-brand-light text-brand" : "text-ink-secondary hover:bg-muted hover:text-ink")}>
+              <Files className="h-3.5 w-3.5" />
+              <span>我上传的</span>
+            </button>
+            </>}
           </div>
 
           {/* 分隔线 */}

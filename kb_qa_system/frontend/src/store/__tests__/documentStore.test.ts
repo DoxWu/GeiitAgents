@@ -106,6 +106,20 @@ describe("documentStore", () => {
   });
 
   describe("loadDocuments", () => {
+    it("离开页面后迟到的文档不能重新填充列表、预览或批量选择", async () => {
+      const doc = createMockDocument();
+      useDocumentStore.setState({ documents: [doc], total: 1, selectedDocIds: new Set([doc.id]),
+        selectionMode: true, previewOpen: true, previewDocument: doc });
+      mockDocumentApi.getDocuments.mockResolvedValueOnce({ items: [doc], total: 1, page: 1, page_size: 20 });
+      const pending = useDocumentStore.getState().loadDocuments();
+      useDocumentStore.getState().clearView();
+      await pending;
+      expect(useDocumentStore.getState()).toMatchObject({
+        documents: [], total: 0, loading: false, selectionMode: false, previewOpen: false, previewDocument: null,
+      });
+      expect(useDocumentStore.getState().selectedDocIds.size).toBe(0);
+    });
+
     it("成功加载文档列表", async () => {
       const mockDocs = [createMockDocument(), createMockDocument({ id: 2 })];
       mockDocumentApi.getDocuments.mockResolvedValueOnce({

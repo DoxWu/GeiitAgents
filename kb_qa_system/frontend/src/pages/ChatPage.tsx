@@ -20,7 +20,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { listMyOrganizations, type OrganizationSummary } from '@/api/organizations';
+import { useMemberOrganizations } from '@/hooks/useMemberOrganizations';
+import type { DocumentScope } from '@/types/document';
 import {
   Menu,
   MessageSquare,
@@ -136,15 +137,9 @@ export default function ChatPage() {
   /** 当前用户是否为游客（游客不能使用文档对话） */
   const isGuest = user?.user_type === "guest";
   const navigate = useNavigate();
-  const [scopes, setScopes] = useState<OrganizationSummary[]>([]);
-  useEffect(() => {
-    let active = true;
-    setScopes([]);
-    if (user?.id && !isGuest) void listMyOrganizations().then(items => {
-      if (active) setScopes(items.filter(m => m.status === 'active' && m.organization.isActive).map(m => m.organization));
-    }).catch(() => {});
-    return () => { active = false; };
-  }, [user?.id, isGuest, currentConversationId]);
+  const { items: scopes, refresh: refreshScopes, ready: scopesReady, failed: scopesFailed } = useMemberOrganizations(isGuest ? undefined : user?.id);
+  const libraryScope: DocumentScope = knowledgeScope === 'private' || knowledgeScope === 'public' || /^organization:[1-9]\d*$/.test(knowledgeScope)
+    ? knowledgeScope as DocumentScope : 'accessible';
   function changeScope(scope: string) {
     if (isStreaming || loadingMessages || scope === knowledgeScope) return;
     setDocMessages([]); setDocConversationId(null);
@@ -843,7 +838,7 @@ export default function ChatPage() {
           onSend={handleSend}
           onStop={handleStop}
           onFileSelect={isGuest ? undefined : handleFileSelect}
-          onOpenLibrary={isGuest ? undefined : () => setLibraryPickerOpen(true)}
+          onOpenLibrary={isGuest ? undefined : () => { refreshScopes(); setLibraryPickerOpen(true); }}
           uploadedFile={uploadedFile}
           onClearFile={inDocMode ? handleClearFile : undefined}
           uploading={uploading || selectingFromLibrary}
@@ -853,7 +848,13 @@ export default function ChatPage() {
 
       {/* 文档库选择弹窗 */}
       <DocumentLibraryPicker
+        key={user?.id}
         open={libraryPickerOpen}
+        initialScope={libraryScope}
+        organizations={scopes}
+        refresh={refreshScopes}
+        membershipPending={!scopesReady}
+        membershipError={scopesFailed}
         onClose={() => setLibraryPickerOpen(false)}
         onSelect={handleSelectFromLibrary}
       />

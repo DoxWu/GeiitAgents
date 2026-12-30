@@ -56,7 +56,7 @@ export function MoveToFolderModal({
   const { folders, moveDocument } = useDocumentStore();
   const { user } = useAuthStore();
   const toast = useToastStore();
-  const organizations = useOrganizationOptions();
+  const organizations = useOrganizationOptions(open);
   /** 选中的目标分支ID（null = 未分类） */
   const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null);
   /** 选中的目标文档库（修复问题3b） */
@@ -104,7 +104,7 @@ export function MoveToFolderModal({
       const visibilityArg = visibilityChanged ? selectedVisibility : undefined;
 
       await moveDocument(documentId, folderIdArg, visibilityArg,
-        selectedVisibility === "organization" ? selectedOrganizationId ?? undefined : undefined);
+        visibilityArg === "organization" ? selectedOrganizationId ?? undefined : undefined);
 
       // 构建友好提示
       const parts: string[] = [];

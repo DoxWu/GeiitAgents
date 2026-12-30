@@ -21,6 +21,7 @@ import type {
   UpdateFolderRequest,
   FolderListResponse,
   DocumentStats,
+  DocumentScope,
   DocumentVisibility,
   ImportUrlParams,
   BatchOperationResponse,
@@ -36,10 +37,12 @@ import type {
  */
 export async function getDocuments(
   params: DocumentQueryParams = {},
+  signal?: AbortSignal,
 ): Promise<DocumentListResponse> {
   // 构建查询字符串
   const query = new URLSearchParams();
   if (params.page) query.set("page", String(params.page));
+  if (params.cursor) query.set("cursor", String(params.cursor));
   if (params.page_size) query.set("page_size", String(params.page_size));
   if (params.status) query.set("status", params.status);
   if (params.quality_requests) query.set("quality_requests", "true");
@@ -60,7 +63,7 @@ export async function getDocuments(
     ? `${API_PATHS.DOCUMENTS}?${queryString}`
     : API_PATHS.DOCUMENTS;
 
-  return apiClient.get<DocumentListResponse>(endpoint);
+  return apiClient.get<DocumentListResponse>(endpoint, { cache: 'no-store', signal });
 }
 
 /**
@@ -286,14 +289,14 @@ export async function getTaskStatus(
  *
  * 调用 GET /documents/stats/overview，返回当前用户可见范围内的文档统计。
  *
- * @param scope - 范围：accessible（默认）/ mine / public
+ * @param scope - 与列表相同的可见范围
  * @returns 文档统计信息
  */
 export async function getDocumentStats(
-  scope?: "accessible" | "mine" | "public",
+  scope?: DocumentScope,
 ): Promise<DocumentStats> {
-  const query = scope ? `?scope=${scope}` : "";
-  return apiClient.get<DocumentStats>(`${API_PATHS.DOCUMENT_STATS}${query}`);
+  const query = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+  return apiClient.get<DocumentStats>(`${API_PATHS.DOCUMENT_STATS}${query}`, { cache: 'no-store' });
 }
 
 /**
@@ -313,6 +316,7 @@ export async function importFromUrl(
   if (params.title) formData.append("title", params.title);
   formData.append("category", params.category || "web");
   formData.append("visibility", params.visibility || "private");
+  if (params.folder_id !== undefined) formData.append("folder_id", String(params.folder_id));
   if (params.organization_id !== undefined) formData.append("organization_id", String(params.organization_id));
 
   return apiClient.upload<DocumentResponse>(

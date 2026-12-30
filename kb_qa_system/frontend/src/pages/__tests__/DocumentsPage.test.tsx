@@ -33,7 +33,7 @@ const { mockDocStore } = vi.hoisted(() => ({
     loadDocuments: vi.fn(),
     selectFolder: vi.fn(),
     setPage: vi.fn(),
-    stopAllPolling: vi.fn(),
+    clearView: vi.fn(),
   },
 }));
 
@@ -184,10 +184,10 @@ describe("DocumentsPage", () => {
     expect(screen.getByText("42")).toBeInTheDocument();
   });
 
-  it("组件卸载时调用 stopAllPolling", () => {
+  it("组件卸载时清理文档视图与轮询", () => {
     const { unmount } = renderPage();
     unmount();
-    expect(mockDocStore.stopAllPolling).toHaveBeenCalledTimes(1);
+    expect(mockDocStore.clearView).toHaveBeenCalledTimes(1);
   });
 
   it("当前分支有名称时显示分支名", () => {

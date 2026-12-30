@@ -88,8 +88,10 @@ export function listOrganizationRequests(id: number): Promise<OrganizationReques
   return apiClient.get(`/organizations/${id}/requests`, requestOptions);
 }
 
-export function decideOrganizationRequest(id: number, userId: number, decision: 'approve' | 'reject'): Promise<unknown> {
-  return apiClient.post(`/organizations/${id}/requests/${userId}`, { decision }, requestOptions);
+export function decideOrganizationRequest(id: number, userId: number, decision: 'approve' | 'reject', request: OrganizationRequest): Promise<unknown> {
+  return apiClient.post(`/organizations/${id}/requests/${userId}`, {
+    decision, expectedAction: request.action, expectedRequestedAt: request.requestedAt,
+  }, requestOptions);
 }
 
 export function searchOrganizationUsers(query: string): Promise<{ id: number; username: string; email: string }[]> {
