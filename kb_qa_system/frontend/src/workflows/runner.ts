@@ -55,7 +55,7 @@ export function prepareWorkflow(definition: WorkflowDefinition, input: WorkflowI
   checkFileBindings(graph, values);
   if (values.triggerNodeId && !graph.nodes.some(n => n.id === values.triggerNodeId && n.kind === 'trigger')) throw new Error('触发入口不存在。');
   if (graph.nodes.some(n => n.kind === 'function' && !n.fn?.reviewed)) throw new Error('请先检查并确认所有函数代码。');
-  if (graph.nodes.some(n => n.agent?.capabilities?.some(resource => resource.fn && !resource.fn.reviewed))) throw new Error('智能体绑定了尚未检查确认的工具函数，请在资源仓库检查并重新绑定。');
+  if (graph.nodes.some(n => n.agent?.capabilities?.some(resource => resource.fn && !resource.fn.reviewed))) throw new Error('智能体绑定了尚未检查确认的工具函数，请在对应步骤中审阅并保存。');
   // Reject static CSV/chart errors before a model is charged or a task is created.
   for (const node of graph.nodes) {
     const source = values.files?.find(file => file.nodeId === node.tablePort?.nodeId);

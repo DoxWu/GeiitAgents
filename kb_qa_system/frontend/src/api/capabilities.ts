@@ -5,6 +5,23 @@ import { stableJson } from '@/utils/stableJson';
 import { callLocalMcp, cancelLocalMcp, isLocalMcpDesktop as isDesktop, localMcpConfig, statusLocalMcp } from '@/services/localMcp';
 export interface SharedCapability { id: string; organizationId: number | null; ownerId: number; status: 'pending' | 'published' | 'disabled'; resource: CapabilityResource }
 export const listCapabilities = (page?: LibraryPage) => apiClient.get<SharedCapability[]>('/capabilities' + (page ? pageQuery(page) : ''), { cache: 'no-store' });
+export function resolveCapabilities(ids: string[], signal: AbortSignal): Promise<SharedCapability[]> {
+  const unique = [...new Set(ids)];
+  if (!unique.length) return Promise.resolve([]);
+  return apiClient.post<SharedCapability[]>('/capabilities/resolve', { ids: unique }, { signal, cache: 'no-store' });
+}
+
+function snapshot(resource: CapabilityResource) {
+  const copy = validateCapability(resource);
+  delete copy.sharedId;
+  if (copy.fn) copy.fn.reviewed = false;
+  if (copy.kind === 'mcp' && !copy.transport) copy.transport = 'https';
+  return stableJson(copy);
+}
+
+export function matchingCapability(resource: CapabilityResource, item: SharedCapability) {
+  return item.status === 'published' && item.id === resource.sharedId && snapshot(resource) === snapshot(item.resource);
+}
 export const publishCapability = (resource: CapabilityResource, organizationId: number | null) => {
   if (hasLocalMcp(resource)) throw new Error('本机 MCP 只能保存在私有能力仓库。');
   return apiClient.post<SharedCapability>('/capabilities', { resource, organizationId });
@@ -12,12 +29,10 @@ export const publishCapability = (resource: CapabilityResource, organizationId: 
 export const reviewCapability = (id: string, approved: boolean) => apiClient.post<SharedCapability>(`/capabilities/${id}/review`, { approved });
 export const disableCapability = (id: string) => apiClient.delete<void>(`/capabilities/${id}`);
 export async function verifyCapability(resource: CapabilityResource, signal: AbortSignal) {
+  if (!resource.sharedId && resource.kind === 'mcp' && !hasLocalMcp(resource)) throw new Error('远程 MCP 须先发布并经管理员审核，请核对与替换依赖。');
   if (!resource.sharedId) return resource;
   const item = await apiClient.get<SharedCapability>(`/capabilities/${resource.sharedId}`, { signal, cache: 'no-store' });
-  const remote = validateCapability(item.resource), local = structuredClone(resource); delete local.sharedId;
-  if (local.fn) local.fn.reviewed = false;
-  if (remote.fn) remote.fn.reviewed = false;
-  if (stableJson(local) !== stableJson(remote)) throw new Error('共享能力版本不匹配，请重新导入并审阅。');
+  if (!matchingCapability(resource, item)) throw new Error('共享能力版本不匹配，请重新导入并审阅。');
   return resource;
 }
 export async function callMcp(resource: CapabilityResource, inputs: Record<string, string | number | boolean>, signal: AbortSignal, sessionId: string) {

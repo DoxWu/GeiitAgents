@@ -13,6 +13,12 @@ export function AgentNodeFields({ node, definition, agents, onChange }: {
   }
   const parents = definition.nodes.filter(item => nodeContract(item) && definition.edges.some(edge => edge.from === item.id && edge.to === node.id));
   const contract = node.kind === 'function' && node.fn ? functionContract(node.fn) : node.agent;
+  function reviewTool(index: number, reviewed: boolean) {
+    if (!node.agent?.capabilities?.[index]?.fn) return;
+    const capabilities = node.agent.capabilities.map((tool, i) => i === index && tool.fn
+      ? { ...tool, fn: { ...tool.fn, reviewed } } : tool);
+    onChange({ agent: { ...node.agent, capabilities } });
+  }
   return <div className="grid gap-3 sm:col-span-2">
     {node.kind !== 'function' && <label className="work-label">从私有仓库选择智能体<select className="work-input" value="" onChange={event => {
       const agent = agents.find(item => item.id === event.target.value);
@@ -24,6 +30,15 @@ export function AgentNodeFields({ node, definition, agents, onChange }: {
     }}><option value="">{node.agent ? '替换 / 更新定义快照' : '请选择智能体'}</option>{agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>}
     {contract && <>
       <details className="border border-line p-3 text-sm"><summary>已选：{contract.name} · 查看指令与输出契约</summary><pre className="my-2 whitespace-pre-wrap">{contract.instructions}</pre><p>输出：{contract.outputFields.map(field => `${field.key} (${field.type}${field.required ? ', 必填' : ''})`).join('、')}</p></details>
+      {node.agent?.capabilities?.map((tool, index) => tool.fn && <details key={tool.id} className="min-w-0 rounded border border-line p-3 text-sm">
+        <summary>工具 · {tool.name} v{tool.version} · {tool.fn.reviewed ? '已审阅' : '待审阅'}</summary>
+        <p className="mt-2 break-words">{tool.description}</p>
+        <pre className="my-2 max-h-72 overflow-auto whitespace-pre-wrap break-all bg-muted p-2 text-xs">{tool.fn.code}</pre>
+        <p className="break-all">输入：{tool.fn.inputFields.map(f => f.key + ': ' + f.type + (f.required ? '（必填）' : '')).join('、') || '无'}</p>
+        <p className="break-all">输出：{tool.fn.outputFields.map(f => f.key + ': ' + f.type + (f.required ? '（必填）' : '')).join('、')}</p>
+        <label className="mt-2 flex items-center gap-2"><input type="checkbox" checked={tool.fn.reviewed}
+          onChange={e => reviewTool(index, e.target.checked)} />已审阅并允许此步骤调用 · {tool.name}</label>
+      </details>)}
       {contract.inputFields.map(field => {
         const value = node.bindings?.[field.key];
         return <fieldset key={field.key} className="grid gap-2 border border-line p-3 sm:grid-cols-2"><legend className="px-1 text-sm">{field.label} · {field.key} / {field.type}{field.required ? '（必填）' : ''}</legend>

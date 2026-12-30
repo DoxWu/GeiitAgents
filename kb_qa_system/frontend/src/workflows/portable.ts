@@ -2,7 +2,7 @@ import { newWorkflow, validateWorkflow, type WorkflowDefinition, type WorkflowNo
 import { workflowHasLocalMcp } from '@/agents/capabilities';
 
 const FORMAT = 'geiit-workflow-definition';
-const VERSION = 4;
+export const WORKFLOW_VERSION = 4;
 export const MAX_WORKFLOW_FILE_BYTES = 512 * 1024;
 
 function assertRecord(value: unknown, keys: string[]): asserts value is Record<string, unknown> {
@@ -15,46 +15,62 @@ export function exportWorkflowDefinition(value: WorkflowDefinition): string {
   if (workflowHasLocalMcp(workflow)) throw new Error('包含本机 MCP 的工作流不能导出；请移除本机连接以避免泄露配置。');
   const portable = {
     name: workflow.name,
-    nodes: workflow.nodes.map(({ profileId: _profileId, ...node }) => node),
+    nodes: workflow.nodes.map(({ profileId: _profileId, ...node }) => {
+      clearReviews(node);
+      return node;
+    }),
     edges: workflow.edges,
   };
-  const result = JSON.stringify({ format: FORMAT, version: VERSION, exportedAt: new Date().toISOString(), workflow: portable }, null, 2);
+  const result = JSON.stringify({ format: FORMAT, version: WORKFLOW_VERSION, exportedAt: new Date().toISOString(), workflow: portable });
   if (new TextEncoder().encode(result).byteLength > MAX_WORKFLOW_FILE_BYTES) throw new Error('工作流定义文件不能超过 512 KiB。');
   return result;
 }
 
+function clearReviews(node: WorkflowNode) {
+  if (node.fn) node.fn.reviewed = false;
+  if (node.capability?.fn) node.capability.fn.reviewed = false;
+  for (const resource of node.agent?.capabilities ?? []) if (resource.fn) resource.fn.reviewed = false;
+}
+
 export function importWorkflowDefinition(text: string): WorkflowDefinition {
+  return readWorkflowFile(text).definition;
+}
+
+export function readWorkflowFile(text: string): { definition: WorkflowDefinition; version: number } {
   if (new TextEncoder().encode(text).byteLength > MAX_WORKFLOW_FILE_BYTES) throw new Error('工作流定义文件不能超过 512 KiB。');
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error('工作流文件不是有效 JSON。'); }
   assertRecord(value, ['format', 'version', 'exportedAt', 'workflow']);
-  if (value.format !== FORMAT || ![1, 2, 3, VERSION].includes(value.version as number) || typeof value.exportedAt !== 'string' || !Number.isFinite(Date.parse(value.exportedAt))) {
-    throw new Error('不支持此工作流文件格式或版本。');
+  if (value.format !== FORMAT || ![1, 2, 3, WORKFLOW_VERSION].includes(value.version as number) || typeof value.exportedAt !== 'string' || !Number.isFinite(Date.parse(value.exportedAt))) {
+    throw new Error('不支持此工作流文件格式或版本。可读取 v1–v' + WORKFLOW_VERSION + '，请用兼容版本重新导出。');
   }
   assertRecord(value.workflow, ['name', 'nodes', 'edges']);
   if (!Array.isArray(value.workflow.nodes) || !Array.isArray(value.workflow.edges)) throw new Error('工作流步骤或连线格式无效。');
-  const base = newWorkflow();
-  const ids = new Map<string, string>();
-  const nodes = value.workflow.nodes.map(raw => {
-    assertRecord(raw, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability', 'tablePort', 'exportFormat']);
-    if (typeof raw.id !== 'string' || ids.has(raw.id)) throw new Error('工作流步骤标识缺失或重复。');
-    const id = crypto.randomUUID(); ids.set(raw.id, id);
-    const node = { ...raw, id, ...(raw.profileId === undefined ? {} : { profileId: undefined }) } as unknown as WorkflowNode;
-    delete (node as WorkflowNode & { profileId?: string }).profileId;
-    if (node.fn) node.fn.reviewed = false;
-    for (const resource of node.agent?.capabilities ?? []) if (resource.fn) resource.fn.reviewed = false;
+  const nodes = value.workflow.nodes.map((raw, index) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('步骤 ' + (index + 1) + '：定义格式无效。');
+    const node = raw as WorkflowNode;
+    delete node.profileId;
+    try {
+      if (workflowHasLocalMcp({ nodes: [node] })) throw new Error('本机 MCP 不可随模板导入，请在原设备替换为已审批的远程能力。');
+      clearReviews(node);
+    } catch (error) {
+      throw new Error('步骤 ' + (index + 1) + '：' + (error instanceof TypeError ? '能力定义格式无效。' : (error as Error).message));
+    }
     return node;
   });
-  const edges = value.workflow.edges.map(raw => {
-    assertRecord(raw, ['from', 'to', 'when']);
-    if (typeof raw.from !== 'string' || typeof raw.to !== 'string') throw new Error('工作流连线标识无效。');
-    const from = ids.get(raw.from), to = ids.get(raw.to);
-    if (!from || !to) throw new Error('工作流连线引用了不存在的步骤。');
-    return { ...raw, from, to } as WorkflowDefinition['edges'][number];
-  });
-  for (const node of nodes) if (node.tablePort) node.tablePort = { ...node.tablePort, nodeId: ids.get(node.tablePort.nodeId) ?? '' };
-  for (const node of nodes) for (const binding of Object.values(node.bindings ?? {})) {
-    if (binding.source === 'step' && binding.nodeId) binding.nodeId = ids.get(binding.nodeId) ?? '';
+  // Validate all references before remapping: missing fields must never turn into new, valid IDs.
+  const definition = validateWorkflow({ ...newWorkflow(), ...value.workflow, nodes });
+  const ids = new Map(definition.nodes.map(node => [node.id, crypto.randomUUID()]));
+  for (const node of definition.nodes) {
+    node.id = ids.get(node.id)!;
+    if (node.tablePort) node.tablePort.nodeId = ids.get(node.tablePort.nodeId)!;
+    for (const binding of Object.values(node.bindings ?? {})) {
+      if (binding.source === 'step') binding.nodeId = ids.get(binding.nodeId!)!;
+    }
   }
-  return validateWorkflow({ ...base, name: value.workflow.name, nodes, edges });
+  for (const edge of definition.edges) {
+    edge.from = ids.get(edge.from)!;
+    edge.to = ids.get(edge.to)!;
+  }
+  return { definition, version: value.version as number };
 }

@@ -13,7 +13,7 @@ from app.core.database import get_db
 from app.models.capability import SharedCapability
 from app.models.organization import Organization, OrganizationMembership
 from app.models.user import User
-from app.schemas.capability import CapabilityPublish, CapabilitySpec, McpCall
+from app.schemas.capability import CapabilityLookup, CapabilityPublish, CapabilitySpec, McpCall
 from app.services.mcp_client import call_mcp
 from app.services.request_concurrency import concurrency_limit
 from app.services.audit_service import audit_service
@@ -73,6 +73,30 @@ def list_resources(db: Session = Depends(get_db), user=Depends(get_current_activ
         query = query.filter(SharedCapability.definition.icontains(q.strip(), autoescape=True))
     rows = query.order_by(SharedCapability.created_at.desc(), SharedCapability.id).offset(offset).limit(limit).all()
     return [output(item) for item in rows]
+
+
+def published_resources(db, user, ids):
+    """Resolve visible approved snapshots in one query, independently of library pagination."""
+    if not ids or not user.is_active:
+        return {}
+    active_user = db.query(User.id).filter(User.id == user.id, User.is_active.is_(True)).correlate(None).exists()
+    orgs = db.query(Organization.id).filter(Organization.is_active.is_(True))
+    if not user.is_superuser:
+        orgs = orgs.join(OrganizationMembership).filter(
+            OrganizationMembership.user_id == user.id, OrganizationMembership.status == "active",
+        )
+    items = db.query(SharedCapability).join(User, User.id == SharedCapability.owner_id).filter(
+        SharedCapability.id.in_({str(key) for key in ids}),
+        active_user, SharedCapability.status == "published", User.is_active.is_(True),
+        or_(SharedCapability.organization_id.is_(None), SharedCapability.organization_id.in_(orgs)),
+    ).populate_existing().all()
+    return {item.id: item for item in items}
+
+
+@router.post("/resolve")
+def resolve_resources(body: CapabilityLookup, db: Annotated[Session, Depends(get_db)],
+                      user: Annotated[User, Depends(get_current_active_user)]):
+    return [output(item) for item in published_resources(db, user, body.ids).values()]
 
 
 @router.post("", status_code=201)

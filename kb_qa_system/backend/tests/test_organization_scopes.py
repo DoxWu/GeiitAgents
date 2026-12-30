@@ -14,7 +14,7 @@ from app.models.organization import Organization, OrganizationMembership, Organi
 from app.models.shared_agent import SharedAgent
 from app.models.user import User
 from app.schemas.agent import AgentSpec, SharedAgentCreate
-from app.schemas.organization import OrganizationMemberDecision
+from app.schemas.organization import OrganizationMemberDecision, OrganizationWorkflowRequest
 from app.services.account_handover import account_impact
 from app.services.permission import permission_service
 
@@ -31,6 +31,53 @@ def db():
     engine.dispose()
 
 
+def graph_template():
+    nodes = [{"id": str(i), "kind": "create_document", "title": str(i)} for i in range(12)]
+    edges = [{"from": str(i), "to": str(j)} for i in range(12) for j in range(i + 1, 12)]
+    return {"format": "geiit-workflow-definition", "version": 4, "exportedAt": "2026-12-29T12:00:00Z",
+            "workflow": {"name": "Weekly report", "nodes": nodes, "edges": edges}}
+
+
+@pytest.mark.parametrize("count", [33, 66])
+def test_large_workflow_accepts_all_dag_edges_and_rejects_an_invalid_update(db, count):
+    owner = seed_users(db)[0]
+    db.add(Organization(id=1, name="Alpha", slug="alpha", created_by=1))
+    db.flush()
+    db.add(OrganizationMembership(organization_id=1, user_id=owner.id, role="member", status="active"))
+    db.commit()
+    definition = graph_template()
+    definition["workflow"]["edges"] = definition["workflow"]["edges"][:count]
+    body = OrganizationWorkflowRequest(name="Weekly report", definition=definition)
+    saved = organizations.publish_organization_workflow(1, body, db, owner)
+    assert saved["definition"] == definition
+    body.definition["workflow"]["edges"][-1] = {"from": "1", "to": "0"}
+    with pytest.raises(HTTPException) as cycle:
+        organizations.update_organization_workflow(1, saved["id"], body, db, owner)
+    assert cycle.value.detail == "workflow_cycle"
+    assert organizations.list_organization_workflows(1, db, owner)[0]["definition"]["workflow"]["edges"][-1]["to"] != "0"
+
+
+@pytest.mark.parametrize("issue", ["missing", "duplicate", "invalid_branch", "version", "overflow", "unknown"])
+def test_rejects_bad_workflow_topology_before_storage(issue):
+    definition = graph_template()
+    graph = definition["workflow"]
+    if issue == "missing":
+        graph["edges"][0]["to"] = "absent"
+    elif issue == "duplicate":
+        graph["edges"][1] = graph["edges"][0]
+    elif issue == "invalid_branch":
+        graph["edges"][0]["when"] = "true"
+    elif issue == "version":
+        definition["version"] = 9
+    elif issue == "unknown":
+        graph["nodes"][0]["kind"] = "future-node"
+    else:
+        graph["edges"].append({"from": "11", "to": "1"})
+    with pytest.raises(HTTPException) as bad:
+        organizations._validate_workflow_definition(definition)
+    assert bad.value.status_code == 422
+
+
 def seed_users(db):
     users = [
         User(id=1, username="owner", email="owner@example.test", hashed_password="hash"),
@@ -41,6 +88,38 @@ def seed_users(db):
     db.add_all(users)
     db.commit()
     return users
+
+
+def test_workflow_list_summary_access_and_concurrent_updates(db):
+    owner, admin, member, outsider = seed_users(db)
+    db.add(Organization(id=1, name="Alpha", slug="alpha", created_by=1))
+    db.flush()
+    membership = OrganizationMembership(organization_id=1, user_id=member.id, role="member", status="active")
+    db.add_all([membership, OrganizationMembership(organization_id=1, user_id=owner.id, role="member", status="active"),
+                OrganizationMembership(organization_id=1, user_id=admin.id, role="org_admin", status="active")])
+    db.commit()
+    body = OrganizationWorkflowRequest(name="Original", definition=graph_template())
+    original = organizations.publish_organization_workflow(1, body, db, owner)
+    key, stamp = original["id"], original["updatedAt"]
+    summaries = organizations.list_organization_workflows(1, db, member, summary=True)
+    assert summaries == [{key: value for key, value in original.items() if key != "definition"}]
+    assert organizations.get_organization_workflow(1, key, db, member) == original
+    membership.status = "removed"
+    db.commit()
+    for user in (member, outsider):
+        with pytest.raises(HTTPException) as denied:
+            organizations.get_organization_workflow(1, key, db, user)
+        assert denied.value.status_code == 403
+    body.name = "New"
+    latest = organizations.update_organization_workflow(1, key, body, db, admin, expected_updated_at=stamp)
+    assert latest["updatedAt"] != stamp
+    with pytest.raises(HTTPException) as stale:
+        organizations.update_organization_workflow(1, key, body, db, owner, expected_updated_at=stamp)
+    assert stale.value.status_code == 409
+    with pytest.raises(HTTPException) as stale:
+        organizations.delete_organization_workflow(1, key, db, owner, expected_updated_at=stamp)
+    assert stale.value.status_code == 409
+    assert organizations.get_organization_workflow(1, key, db, owner)["name"] == "New"
 
 
 def agent_spec(name="Shared helper"):

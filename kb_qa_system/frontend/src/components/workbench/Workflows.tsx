@@ -17,7 +17,9 @@ import { ToolArtifact } from './ToolArtifact';
 import { GenerationPreview } from './GenerationPreview';
 import { finishLabel } from '@/services/modelStream';
 import type { TaskStatus } from '@/types/workbench';
-import { exportWorkflowDefinition, importWorkflowDefinition, MAX_WORKFLOW_FILE_BYTES } from '@/workflows/portable';
+import { exportWorkflowDefinition, readWorkflowFile, MAX_WORKFLOW_FILE_BYTES, WORKFLOW_VERSION } from '@/workflows/portable';
+import { dependencies, reviewRequired } from '@/workflows/sharing';
+import { WorkflowTransferPanel, type TransferRequest } from './WorkflowTransferPanel';
 import type { WorkflowSchedule, WorkflowScheduleKind } from '@/workflows/schedule';
 import { FunctionNodeFields } from './FunctionNodeFields';
 import { isBranchNode } from '@/workflows/definition';
@@ -26,7 +28,7 @@ import { useOrganizationOptions } from '@/hooks/useOrganizationOptions';
 import { useAuthStore } from '@/store/authStore';
 import { hasLocalMcp, workflowHasLocalMcp } from '@/agents/capabilities';
 import { Hint } from './Hint';
-import { deleteOrganizationWorkflow, listOrganizationWorkflows, publishOrganizationWorkflow, updateOrganizationWorkflow, type OrganizationWorkflowTemplate } from '@/api/organizations';
+import { deleteOrganizationWorkflow, getOrganizationWorkflow, listOrganizationWorkflows, publishOrganizationWorkflow, updateOrganizationWorkflow, type OrganizationWorkflowSummary } from '@/api/organizations';
 
 const statuses: Record<TaskStatus, string> = { running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 const scheduleStatuses = { enabled: '已启用', paused: '已暂停', 'awaiting-device': '待设备', 'awaiting-authorization': '待授权', error: '需处理' } as const;
@@ -54,8 +56,14 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
   const [coalesce, setCoalesce] = useState(false);
   const [scheduleConsent, setScheduleConsent] = useState<Record<string, boolean>>({});
   const [organizationId, setOrganizationId] = useState('');
+  const [transfer, setTransfer] = useState<TransferRequest | null>(null);
+  const transferEpoch = useRef(0);
+  useEffect(() => {
+    setTransfer(null);
+    transferEpoch.current++;
+  }, [userId, organizationId, active]);
   const [libraryPage, setLibraryPage] = useState(firstPage);
-  const [organizationTemplates, setOrganizationTemplates] = useState<OrganizationWorkflowTemplate[]>([]);
+  const [organizationTemplates, setOrganizationTemplates] = useState<OrganizationWorkflowSummary[]>([]);
   const [selectedOrganizationTemplateId, setSelectedOrganizationTemplateId] = useState('');
   const [selectedRun, setSelectedRun] = useState(''), [artifactId, setArtifactId] = useState(''), [runsPage, setRunsPage] = useState(1);
   const mounted = useRef(false), starting = useRef(false), dirtyRef = useRef(false), inputGeneration = useRef(0), inputFile = useRef<HTMLInputElement>(null);
@@ -137,7 +145,9 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
   const resumeSignature = JSON.stringify([run?.id, run?.workflow?.definition, run?.profileId, store.profiles, account]);
   useEffect(() => { setResumeConsent(false); }, [resumeSignature]);
   const artifact = store.artifacts.find(a => a.id === artifactId && run?.artifactIds.includes(a.id)) ?? store.artifacts.find(a => run?.artifactIds.includes(a.id));
-  const selectedTemplate = organizationTemplates.find(item => item.id === selectedOrganizationTemplateId);
+  const organization = organizations.find(item => item.id === Number(organizationId));
+  const selectedTemplate = organizationTemplates.find(item => item.id === selectedOrganizationTemplateId && item.organizationId === organization?.id);
+  const toReview = draft.nodes.filter(reviewRequired);
   const canManageSelectedTemplate = Boolean(selectedTemplate && (
     currentUser?.is_superuser || selectedTemplate.ownerId === userId
     || organizations.find(item => item.id === Number(organizationId))?.role === 'org_admin'
@@ -184,19 +194,24 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
     }
   }
   async function importDefinition(file?: File) {
-    if (!file) return;
+    if (!file || busy) return;
+    const epoch = ++transferEpoch.current;
+    setBusy(true); setError(''); setNotice('');
     try {
       if (!file.size || file.size > MAX_WORKFLOW_FILE_BYTES) throw new Error('工作流文件须为非空 JSON，且不能超过 512 KiB。');
-      const imported = importWorkflowDefinition(await file.text());
-      if (!mounted.current) return;
-      if (dirty && !window.confirm('放弃当前未保存的工作流修改并载入文件？')) return;
-      resetInput(); change(imported); setSelected(imported.nodes[0]?.id || ''); setFrom(''); setTo(''); setEdgeWhen(''); setNotice('定义已校验并载入本机草稿。节点模型连接已清除；保存后才能运行。'); setError('');
-    } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : '无法导入工作流定义。'); }
+      const imported = readWorkflowFile(await file.text());
+      if (!mounted.current || epoch !== transferEpoch.current) return;
+      if (imported.version !== WORKFLOW_VERSION || imported.definition.nodes.some(node => dependencies(node).length || reviewRequired(node))) {
+        setTransfer({ ...imported, purpose: 'file', userId, organizationId: null });
+      } else loadCopy(imported.definition, '定义');
+    } catch (e) {
+      if (mounted.current && epoch === transferEpoch.current) setError(e instanceof Error ? e.message : '无法导入工作流定义。');
+    } finally { if (mounted.current) setBusy(false); }
   }
   function exportDefinition() {
     try {
       if (!draft.revision) throw new Error('请先保存工作流定义再导出。');
-      if (draft.nodes.some(node => node.kind === 'agent') && !window.confirm('导出的工作流包含智能体指令、输入映射和输出字段契约。请确认这些内容适合保存或分享；模型连接和运行历史不会导出。')) return;
+      if (draft.nodes.some(node => node.agent || node.fn || node.bindings) && !window.confirm('导出的工作流可能包含智能体指令、工具代码、固定输入和字段契约。请确认这些内容适合保存或分享；模型连接和运行历史不会导出。')) return;
       const text = exportWorkflowDefinition(draft), url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
       const anchor = document.createElement('a'); anchor.href = url; anchor.download = `geiit-workflow-${draft.name.replace(/[^\p{L}\p{N}._-]+/gu, '-').slice(0, 64) || 'definition'}.json`; anchor.click(); URL.revokeObjectURL(url);
       setNotice('工作流定义已导出；节点模型连接不会写入文件。'); setError('');
@@ -207,42 +222,97 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
     if (store.workflowDraft) void clearDraft().catch(e => { if (mounted.current) setError(e instanceof Error ? e.message : '无法清除工作流草稿。'); });
     resetInput(); setDraft(clone(definition)); setSelected(definition.nodes[0]?.id || ''); setDirty(false); setDraftPending(false); setFrom(''); setTo(''); setEdgeWhen(''); setConsent(false); setError(''); setNotice(''); taskNavigation.showInput();
   }
-  async function publishToOrganization() {
-    if (!organizationId || !draft.revision || dirty) { setError('请先选择组织并保存当前工作流。'); return; }
-    if (!window.confirm('将当前工作流定义及其中的智能体指令共享给该组织成员？模型连接与运行历史不会共享。')) return;
+  function inspectDependencies() {
+    try {
+      setTransfer({ purpose: 'repair', userId, organizationId: null, definition: validateWorkflow(draft), version: WORKFLOW_VERSION });
+      setError(''); setNotice('');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : '请先检查工作流。'); }
+  }
+  async function openTransfer(purpose: 'publish' | 'organization') {
+    if (busy || transfer) return;
+    if (!organization) { setError('请先选择当前可访问的组织。'); return; }
+    if ((purpose === 'organization' || selectedOrganizationTemplateId) && !selectedTemplate) { setError('请重新选择组织工作流模板。'); return; }
+    if (purpose === 'publish' && (!draft.revision || dirty || (selectedTemplate && !canManageSelectedTemplate))) {
+      setError('请先保存当前工作流，并确认可管理目标模板。'); return;
+    }
+    const epoch = ++transferEpoch.current;
     setBusy(true); setError(''); setNotice('');
     try {
-      const definition = JSON.parse(exportWorkflowDefinition(draft)) as unknown;
-      const selectedTemplate = organizationTemplates.find(item => item.id === selectedOrganizationTemplateId);
-      const saved = selectedTemplate
-        ? await updateOrganizationWorkflow(Number(organizationId), selectedTemplate.id, draft.name.trim(), definition)
-        : await publishOrganizationWorkflow(Number(organizationId), draft.name.trim(), definition);
-      setOrganizationTemplates(items => [saved, ...items.filter(item => item.id !== saved.id)]);
-      setSelectedOrganizationTemplateId(saved.id);
-      setNotice(selectedTemplate ? '组织工作流模板已更新。' : '工作流已发布到组织共享模板。');
-    } catch (e) { setError(e instanceof Error ? e.message : '无法发布组织工作流。'); }
-    finally { setBusy(false); }
+      const item = purpose === 'organization' ? await getOrganizationWorkflow(organization.id, selectedTemplate!.id) : null;
+      if (!mounted.current || epoch !== transferEpoch.current) return;
+      if (item && (item.organizationId !== organization.id || item.id !== selectedTemplate!.id || item.updatedAt !== selectedTemplate!.updatedAt)) {
+        throw new Error('模板已经变化，请重新搜索后选择最新版本。');
+      }
+      const source = item ? readWorkflowFile(JSON.stringify(item.definition))
+        : { definition: validateWorkflow(draft), version: WORKFLOW_VERSION };
+      setTransfer({ purpose, ...source, userId, organizationId: organization.id, organizationName: organization.name,
+        templateId: selectedTemplate?.id, templateName: selectedTemplate?.name });
+      setError(''); setNotice('');
+    } catch (reason) {
+      if (mounted.current && epoch === transferEpoch.current) setError((reason as { status?: number })?.status
+        ? '无法读取模板。请检查组织成员资格，重新搜索后再试。' : reason instanceof Error ? reason.message : '无法读取工作流。');
+    } finally { if (mounted.current) setBusy(false); }
   }
-  function loadOrganizationTemplate() {
-    const selectedTemplate = organizationTemplates.find(item => item.id === selectedOrganizationTemplateId);
-    if (!selectedTemplate) { setError('请选择组织工作流模板。'); return; }
+  function loadCopy(imported: WorkflowDefinition, label: string) {
+    if (dirty && !window.confirm('放弃当前未保存的工作流修改并载入新草稿？')) return;
+    resetInput(); change(imported); setProfileId(''); setSelected(imported.nodes[0]?.id || '');
+    setFrom(''); setTo(''); setEdgeWhen(''); setTransfer(null);
+    setNotice(label + '已校验并载入本机草稿。请重新确认模型连接、文件和函数，保存后才能运行。');
+    setError(''); taskNavigation.showInput();
+  }
+  async function acceptTransfer(copy: WorkflowDefinition) {
+    if (!transfer || busy || transfer.userId !== userId) return;
+    if (transfer.purpose === 'repair') {
+      setTransfer(null);
+      if (JSON.stringify(draft) !== JSON.stringify(transfer.definition)) { setError('编辑内容已变化，请重新核对依赖。'); return; }
+      change(copy); setScheduleConsent({}); setError('');
+      setNotice('已应用到当前草稿，请核对步骤并保存工作流。');
+      return;
+    }
+    if (transfer.purpose === 'file') { loadCopy(copy, '定义'); return; }
+    if (!organization || organization.id !== transfer.organizationId || selectedTemplate?.id !== transfer.templateId) {
+      setTransfer(null); setError('组织或模板已变化，请重新检查。'); return;
+    }
+    if (transfer.purpose === 'organization') { loadCopy(copy, '组织模板'); return; }
+    if (!draft.revision || dirty || draft.id !== copy.id || draft.revision !== copy.revision
+        || (selectedTemplate && !canManageSelectedTemplate)) {
+      setTransfer(null); setError('当前工作流或权限已变化，请重新保存并检查。'); return;
+    }
+    const epoch = ++transferEpoch.current;
+    setBusy(true); setError(''); setNotice('');
     try {
-      const imported = importWorkflowDefinition(JSON.stringify(selectedTemplate.definition));
-      load(imported);
-      setNotice('组织模板已载入本机草稿。保存后即可运行。');
-      setError('');
-    } catch (e) { setError(e instanceof Error ? e.message : '组织工作流模板格式无效。'); }
+      const definition = JSON.parse(exportWorkflowDefinition(copy)) as unknown;
+      const saved = selectedTemplate
+        ? await updateOrganizationWorkflow(selectedTemplate, copy.name.trim(), definition)
+        : await publishOrganizationWorkflow(organization.id, copy.name.trim(), definition);
+      if (!mounted.current || epoch !== transferEpoch.current) return;
+      setOrganizationTemplates(items => [saved, ...items.filter(item => item.id !== saved.id)]);
+      setSelectedOrganizationTemplateId(saved.id); setTransfer(null);
+      setNotice(selectedTemplate ? '组织工作流模板已更新。' : '工作流已发布到组织共享模板。');
+    } catch (reason) {
+      if (!mounted.current || epoch !== transferEpoch.current) return;
+      const status = (reason as { status?: number })?.status;
+      if ((reason as { detail?: string })?.detail === 'workflow_template_changed') {
+        setTransfer(null); setError('其他成员已更新模板。请重新搜索并检查最新版本，当前工作流已保留。'); return;
+      }
+      setError(status && [403, 404, 409, 422].includes(status)
+        ? '组织权限、模板或依赖版本不再匹配，请重新核对依赖或刷新组织模板。'
+        : reason instanceof Error ? reason.message : '无法发布组织工作流。');
+    } finally { if (mounted.current) setBusy(false); }
   }
   async function deleteOrganizationTemplate() {
-    if (!organizationId || !selectedOrganizationTemplateId || !window.confirm('删除此组织工作流模板？组织成员之后将无法载入它。')) return;
+    if (!selectedTemplate || !canManageSelectedTemplate || !window.confirm('删除此组织工作流模板？组织成员之后将无法载入它。')) return;
+    const epoch = ++transferEpoch.current;
     setBusy(true); setError('');
     try {
-      await deleteOrganizationWorkflow(Number(organizationId), selectedOrganizationTemplateId);
+      await deleteOrganizationWorkflow(selectedTemplate);
+      if (!mounted.current || epoch !== transferEpoch.current) return;
       setOrganizationTemplates(items => items.filter(item => item.id !== selectedOrganizationTemplateId));
       setSelectedOrganizationTemplateId('');
       setNotice('组织工作流模板已删除。');
-    } catch (e) { setError(e instanceof Error ? e.message : '无法删除组织工作流模板。'); }
-    finally { setBusy(false); }
+    } catch {
+      if (mounted.current && epoch === transferEpoch.current) setError('无法删除，请检查权限并重新搜索最新模板。');
+    } finally { if (mounted.current) setBusy(false); }
   }
   async function save() {
     setBusy(true); setError('');
@@ -345,7 +415,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
           {(run.status === 'failed' || run.status === 'interrupted' || run.status === 'cancelled') && <>
             <button className="work-command bg-brand text-white" onClick={() => void resume(run.id)}>从失败步骤继续</button>
           </>}
-          <button className="work-command" onClick={() => { if (run.workflow) { if (dirty && !window.confirm('放弃尚未保存修改并复制历史快照？')) return; const copy = { ...clone(run.workflow.definition), id: crypto.randomUUID(), revision: 0, updatedAt: new Date().toISOString() }; change(copy); resetInput(structuredClone(run.workflow.input)); setFrom(''); setTo(''); setEdgeWhen(''); setProfileId(run.profileId); setConsent(false); setSelected(copy.nodes[0]?.id || ''); taskNavigation.showInput(); setNotice('已复制历史快照；保存后可作为新任务重新运行，可能再次计费。'); } }}>复制快照为新工作流</button>
+          <button className="work-command" disabled={busy || !!transfer} onClick={() => { if (run.workflow) { if (dirty && !window.confirm('放弃尚未保存修改并复制历史快照？')) return; const copy = { ...clone(run.workflow.definition), id: crypto.randomUUID(), revision: 0, updatedAt: new Date().toISOString() }; change(copy); resetInput(structuredClone(run.workflow.input)); setFrom(''); setTo(''); setEdgeWhen(''); setProfileId(run.profileId); setConsent(false); setSelected(copy.nodes[0]?.id || ''); taskNavigation.showInput(); setNotice('已复制历史快照；保存后可作为新任务重新运行，可能再次计费。'); } }}>复制快照为新工作流</button>
           <button className="work-command" onClick={() => { if (window.confirm('删除本次运行和成果？工作流定义保留。')) void store.removeTask(run.id).catch(e => { if (mounted.current) setError(e.message); }); }}>删除运行</button>
         </>}</div>
         {run.status === 'running' && store.generationPreviews[run.id] && <GenerationPreview value={store.generationPreviews[run.id]} label="工作流模型生成预览" />}
@@ -360,21 +430,25 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
       </div>
       <div ref={taskNavigation.inputRef} tabIndex={-1} className="scroll-mt-28 outline-none sm:scroll-mt-20 space-y-5">
     <div className="flex flex-wrap items-end gap-3">
-      <label className="work-label min-w-0 flex-1">已保存工作流<select aria-label="已保存工作流" className="work-input" value={store.workflows.some(d => d.id === draft.id) ? draft.id : ''} disabled={busy} onChange={e => { const saved = store.workflows.find(d => d.id === e.target.value); if (saved) load(saved); }}><option value="">未保存</option>{store.workflows.map(d => <option key={d.id} value={d.id}>{d.name} · 修订 {d.revision}</option>)}</select></label>
-      <button className="work-command" disabled={busy} onClick={() => load(newWorkflow())}>新建工作流</button>
-      <button className="work-command" disabled={busy} onClick={() => workflowFile.current?.click()}><FileUp size={16} />导入定义</button>
+      <label className="work-label min-w-0 flex-1">已保存工作流<select aria-label="已保存工作流" className="work-input" value={store.workflows.some(d => d.id === draft.id) ? draft.id : ''} disabled={busy || !!transfer} onChange={e => { const saved = store.workflows.find(d => d.id === e.target.value); if (saved) load(saved); }}><option value="">未保存</option>{store.workflows.map(d => <option key={d.id} value={d.id}>{d.name} · 修订 {d.revision}</option>)}</select></label>
+      <button className="work-command" disabled={busy || !!transfer} onClick={() => load(newWorkflow())}>新建工作流</button>
+      <button className="work-command" disabled={busy || !!transfer} onClick={() => workflowFile.current?.click()}><FileUp size={16} />导入定义</button>
       <input ref={workflowFile} hidden type="file" accept=".json,application/json" aria-label="选择工作流定义 JSON" onChange={e => { void importDefinition(e.target.files?.[0]); e.target.value = ''; }} />
-      <button className="work-command" disabled={busy || !draft.revision} onClick={exportDefinition}><Download size={16} />导出定义</button>
-      <button className="work-command" disabled={busy || !draft.revision} onClick={() => { if (window.confirm('删除此工作流定义？已运行任务与成果会保留。')) { setBusy(true); void store.removeWorkflow(draft.id, draft.revision).then(() => { if (mounted.current) { resetInput(); setDraft(newWorkflow()); setDirty(false); setFrom(''); setTo(''); setEdgeWhen(''); } }).catch(e => { if (mounted.current) setError(String(e.message)); }).finally(() => { if (mounted.current) setBusy(false); }); } }}>删除定义</button>
+      <button className="work-command" disabled={busy || dirty || !!transfer || !draft.revision} onClick={exportDefinition}><Download size={16} />导出定义</button>
+      {draft.nodes.some(n => dependencies(n).length > 0) && <button type="button" className="work-command" disabled={busy || !!transfer}
+        onClick={inspectDependencies}>核对与替换依赖</button>}
+      <button className="work-command" disabled={busy || !!transfer || !draft.revision} onClick={() => { if (window.confirm('删除此工作流定义？已运行任务与成果会保留。')) { setBusy(true); void store.removeWorkflow(draft.id, draft.revision).then(() => { if (mounted.current) { resetInput(); setDraft(newWorkflow()); setDirty(false); setFrom(''); setTo(''); setEdgeWhen(''); } }).catch(e => { if (mounted.current) setError(String(e.message)); }).finally(() => { if (mounted.current) setBusy(false); }); } }}>删除定义</button>
     </div>
-    {organizations.length > 0 && <section className="grid gap-3 border-t border-line pt-4 sm:grid-cols-[minmax(180px,1fr)_minmax(200px,1fr)_auto_auto]" aria-label="组织工作流共享">
+    {!transfer && organizations.length > 0 && <section className="grid gap-3 border-t border-line pt-4 sm:grid-cols-[minmax(180px,1fr)_minmax(200px,1fr)_auto_auto]" aria-label="组织工作流共享">
       {organizationId && <div className="sm:col-span-full"><LibrarySearch key={organizationId} page={libraryPage} count={organizationTemplates.length} disabled={busy} onLoad={setLibraryPage} /></div>}
       <label className="work-label">组织<select aria-label="工作流共享组织" className="work-input" value={organizationId} disabled={busy} onChange={event => { setLibraryPage(firstPage); setOrganizationId(event.target.value); }}><option value="">选择组织</option>{organizations.map(org => <option key={org.id} value={org.id}>{org.name}</option>)}</select></label>
-      <label className="work-label">组织模板<select aria-label="组织工作流模板" className="work-input" value={selectedOrganizationTemplateId} onChange={event => setSelectedOrganizationTemplateId(event.target.value)} disabled={!organizationId}><option value="">新模板</option>{organizationTemplates.slice(0, pageSize).map(item => <option key={item.id} value={item.id}>{item.name}{item.ownerId === userId ? ' · 我创建' : ''}</option>)}</select></label>
-      <button className="work-command self-end" disabled={busy || !organizationId || !draft.revision || dirty || Boolean(selectedOrganizationTemplateId && !canManageSelectedTemplate)} onClick={() => void publishToOrganization()}>{selectedOrganizationTemplateId ? '更新组织模板' : '发布到组织'}</button>
-      <div className="flex gap-2 self-end"><button className="work-command" disabled={busy || !selectedOrganizationTemplateId} onClick={loadOrganizationTemplate}>载入组织模板</button>{selectedOrganizationTemplateId && canManageSelectedTemplate && <button className="work-command" disabled={busy} onClick={() => void deleteOrganizationTemplate()}>删除</button>}</div>
+      <label className="work-label">组织模板<select aria-label="组织工作流模板" className="work-input" value={selectedOrganizationTemplateId} onChange={event => setSelectedOrganizationTemplateId(event.target.value)} disabled={busy || !organizationId}><option value="">新模板</option>{organizationTemplates.slice(0, pageSize).map(item => <option key={item.id} value={item.id}>{item.name}{item.ownerId === userId ? ' · 我创建' : ''}</option>)}</select></label>
+      <button className="work-command self-end" disabled={busy || !organization || !draft.revision || dirty || Boolean(selectedOrganizationTemplateId && !canManageSelectedTemplate)} onClick={() => openTransfer('publish')}>{selectedOrganizationTemplateId ? '更新组织模板' : '发布到组织'}</button>
+      <div className="flex gap-2 self-end"><button className="work-command" disabled={busy || !organization || !selectedTemplate} onClick={() => openTransfer('organization')}>载入组织模板</button>{selectedOrganizationTemplateId && canManageSelectedTemplate && <button className="work-command" disabled={busy} onClick={() => void deleteOrganizationTemplate()}>删除</button>}</div>
     </section>}
-    <fieldset disabled={busy} className="min-w-0 space-y-4">
+    {transfer && <WorkflowTransferPanel request={transfer} busy={busy} onAccept={copy => void acceptTransfer(copy)}
+      onCancel={() => { setTransfer(null); setError(''); }} />}
+    <fieldset disabled={busy || !!transfer} className="min-w-0 space-y-4">
       <label className="work-label">工作流名称<input className="work-input" maxLength={100} value={draft.name} onChange={e => change({ ...draft, name: e.target.value })} /></label>
       <div className="flex flex-wrap gap-2">{(Object.entries(NODE_LABELS) as [WorkflowNodeKind, string][]).map(([kind, label]) => <button key={kind} className="work-command" disabled={draft.nodes.length >= 12} onClick={() => { const next = newWorkflowNode(kind, draft.nodes.length); change({ ...draft, nodes: [...draft.nodes, next] }); setSelected(next.id); }}>添加{label}</button>)}</div>
       <WorkflowCanvas definition={draft} selected={selected} onSelect={setSelected} onMove={(id, x, y) => patchNode(id, { x, y })} onAutoLayout={autoLayout} onConnect={connectEdge} onDisconnect={edge => change(pruneAgentStepBindings({ ...draft, edges: draft.edges.filter(e => e !== edge) }))} />
@@ -404,7 +478,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
           {node.trigger?.kind === 'interval' && <label className="work-label">间隔分钟<input className="work-input" type="number" min={5} max={43200} value={node.trigger.intervalMinutes} onChange={e => patchNode(node.id, { trigger: { kind: 'interval', intervalMinutes: Number(e.target.value) } })} /></label>}
           {node.trigger?.kind === 'event' && <label className="work-label">事件名称<input className="work-input" maxLength={100} value={node.trigger.eventName} onChange={e => patchNode(node.id, { trigger: { kind: 'event', eventName: e.target.value } })} /></label>}
           <p className="text-xs text-ink-secondary sm:col-span-2">保存流程后可将此节点添加为下方的触发器入口。应用事件可由下方手动发送、参考资料保存、独立文档或待办完成触发；关闭应用或锁库后不运行。</p>
-          <button type="button" className="work-command" disabled={dirty || !draft.revision || missingFiles.length > 0 || workflowHasLocalMcp(draft) || node.trigger?.kind === 'manual'} onClick={() => void addNodeSchedule(node)}>启用此节点触发器</button>
+          <button type="button" className="work-command" disabled={!!toReview.length || dirty || !draft.revision || missingFiles.length > 0 || workflowHasLocalMcp(draft) || node.trigger?.kind === 'manual'} onClick={() => void addNodeSchedule(node)}>启用此节点触发器</button>
         </> : node.kind === 'condition' ? <>
           <label className="work-label">条件来源<select aria-label="条件来源" className="work-input" value={node.condition?.source || 'reference'} onChange={e => patchNode(node.id, { condition: { source: e.target.value as WorkflowConditionSource, operator: node.condition?.operator || 'contains', value: node.condition?.value || '' } })}><option value="reference">本次参考材料</option><option value="csv">本次 CSV</option><option value="previous">直接前置步骤结果</option></select></label>
           <label className="work-label">条件操作<select aria-label="条件操作" className="work-input" value={node.condition?.operator || 'contains'} onChange={e => patchNode(node.id, { condition: { source: node.condition?.source || 'reference', operator: e.target.value as WorkflowConditionOperator, value: node.condition?.value || '' } })}><option value="contains">包含</option><option value="not_contains">不包含</option><option value="equals">等于</option><option value="not_equals">不等于</option><option value="exists">有内容</option><option value="not_exists">为空</option><option value="gt">数字大于</option><option value="gte">数字大于等于</option><option value="lt">数字小于</option><option value="lte">数字小于等于</option></select></label>
@@ -451,7 +525,11 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
       <WorkflowPreview graph={draft} input={input} routes={routes} missingFiles={missingFiles} />
       {workflowHasLocalMcp(draft) && <p className="text-sm text-ink-secondary">此工作流包含本机 MCP，需要桌面端及已安装的工具，仅可手动运行。</p>}
       {cloud && <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} />允许本次按已保存工作流向所选云端模型发送节点要求、所选输入与前置结果，并允许绑定 MCP 按映射输入执行（最多 {maxWorkflowModelRequests(draft.nodes)} 次模型请求，可能计费）</label>}
-      <button className="work-command bg-brand text-white" disabled={busy || dirty || !draft.revision || Boolean(store.storageError) || missingFiles.length > 0 || routes.some(route => !route.destination) || Boolean(cloud && !consent) || runs.some(r => r.status === 'running' && r.workflow?.definition.id === draft.id)} onClick={() => void start()}>手动运行工作流</button>
+      {toReview.length > 0 && <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
+        <span>运行前需审阅代码：</span>{toReview.map(step => <button key={step.id} type="button" className="work-command"
+          onClick={() => { setSelected(step.id); taskNavigation.showInput(); }}>审阅 · {step.title}</button>)}
+      </div>}
+      <button className="work-command bg-brand text-white" disabled={busy || !!transfer || !!toReview.length || dirty || !draft.revision || Boolean(store.storageError) || missingFiles.length > 0 || routes.some(route => !route.destination) || Boolean(cloud && !consent) || runs.some(r => r.status === 'running' && r.workflow?.definition.id === draft.id)} onClick={() => void start()}>手动运行工作流</button>
     </section>
     <section aria-label="工作流触发器" className="space-y-3 border-t border-line pt-4"><h2 className="font-semibold">触发器</h2>
       <div><Hint label="触发器说明">触发器只在应用开启且密钥库解锁时运行。包括 reference.added、task.completed 和 todo.completed。关闭客户端期间不会后台执行，错过的工作不会自动重放。云端步骤需要本次授权；含本机 MCP 的工作流不能使用触发器。</Hint></div>
@@ -460,7 +538,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
         <label><input type="checkbox" checked={coalesce} onChange={e => setCoalesce(e.target.checked)} /> 待处理事件只保留最新一条</label></div>}
       <div className="grid gap-3 sm:grid-cols-[auto_1fr_auto]"><select aria-label="触发器类型" disabled={workflowHasLocalMcp(draft)} className="work-input" value={scheduleKind} onChange={e => setScheduleKind(e.target.value as WorkflowScheduleKind)}><option value="interval">定时</option><option value="event">事件</option></select>
         {scheduleKind === 'interval' ? <label className="work-label">间隔（分钟）<input aria-label="触发间隔分钟" className="work-input" type="number" min={5} max={43200} value={scheduleMinutes} onChange={e => setScheduleMinutes(e.target.value)} /></label> : <label className="work-label">事件名称<input aria-label="触发事件名称" className="work-input" maxLength={100} value={scheduleEvent} onChange={e => setScheduleEvent(e.target.value)} /></label>}
-        <button className="work-command self-end" disabled={dirty || !draft.revision || busy || missingFiles.length > 0 || workflowHasLocalMcp(draft)} onClick={() => void addSchedule()}>添加触发器</button></div>
+        <button className="work-command self-end" disabled={!!toReview.length || !!transfer || dirty || !draft.revision || busy || missingFiles.length > 0 || workflowHasLocalMcp(draft)} onClick={() => void addSchedule()}>添加触发器</button></div>
       {scheduleKind === 'event' && <button type="button" className="work-command" onClick={() => void store.triggerWorkflowEvent(scheduleEvent).then(() => setNotice('事件已发送；远程步骤等待本次授权。')).catch(e => setError(e instanceof Error ? e.message : '事件发送失败'))}>发送此应用事件</button>}
       <ul className="space-y-2">{(store.workflowSchedules ?? []).filter(item => item.workflowId === draft.id).map(item => {
         const itemCloud = (store.workflows.find(workflow => workflow.id === item.workflowId && workflow.revision === item.workflowRevision)?.nodes ?? []).some(node => {

@@ -17,6 +17,7 @@ async function freePort() {
 }
 
 const native = process.argv.includes('--native');
+const workflows = process.argv.includes('--workflow-sharing');
 const qaRoot = await mkdtemp(path.join(tmpdir(), 'geiit-doc-quality-'));
 const backendPort = await freePort();
 const backend = 'http://127.0.0.1:' + backendPort;
@@ -75,7 +76,7 @@ try {
     const url = new URL(req.url());
     if (url.pathname.startsWith('/api/v1/')) {
       if (url.pathname.startsWith('/api/v1/documents/folders')) return route.fulfill({ json: { items: [], total: 0 } });
-      if (url.pathname.startsWith('/api/v1/documents')) {
+      if (url.pathname.startsWith('/api/v1/documents') || workflows && /^\/api\/v1\/(organizations|capabilities)(?:\/|$)/.test(url.pathname)) {
         const response = await route.fetch({ url: backend + url.pathname + url.search,
           headers: { ...req.headers(), 'x-qa-user': actor } });
         calls.push([actor, req.method(), url.pathname, response.status()]);
@@ -94,79 +95,85 @@ try {
   const panel = page.getByRole('region', { name: '文档质量处理' });
   const openAs = async role => {
     actor = role;
-    await page.evaluate(({ person, server }) => {
+    await page.evaluate(({ person, server, target }) => {
       localStorage.setItem('kb_account_server', server);
       localStorage.setItem('kb_auth_server', server);
       localStorage.setItem('kb_auth_tokens', JSON.stringify({ access_token: 'synthetic-document-qa', refresh_token: 'fixture' }));
       localStorage.setItem('kb_auth_user', JSON.stringify(person));
-      history.replaceState({}, '', '/documents');
+      history.replaceState({}, '', target);
     // Use an intercepted test origin; WebView2 permits HTTPS but not random HTTP ports.
-    }, { person: user(), server: 'https://quality.example.test/api/v1' });
+    }, { person: user(), server: 'https://quality.example.test/api/v1', target: workflows ? '/workbench' : '/documents' });
     await page.reload();
-    await expect(page.getByText('report.txt', { exact: true }).first()).toBeVisible();
+    if (!workflows) await expect(page.getByText('report.txt', { exact: true }).first()).toBeVisible();
   };
   if (!native) await page.goto(base + '/workbench');
-  await openAs('member');
-  await button('预览').click();
-  await expect(button('查看提取内容')).toHaveCount(0);
-  await button('请求管理者处理').click();
-  await expect(panel).toContainText('已请求处理');
-  checks.push('member request and access');
-  await openAs('manager');
-  const inbox = page.getByLabel('待我处理的质量请求');
-  await inbox.check();
-  await button('预览').click();
-  await button('查看提取内容').click();
-  await expect(panel).toContainText('合成材料缺少正文');
-  await expect(panel).toContainText('示例组织');
-  checks.push('manager inbox and extract');
-  const upload = async (name, content) => {
-    await panel.locator('input[type=file]').setInputFiles({ name, mimeType: 'text/plain', buffer: Buffer.from(content) });
-    await button('确认替换').click();
-  };
-  const finish = async ok => {
-    const response = await fetch(backend + '/__qa__/finish', { method: 'POST' });
-    expect(response.ok).toBe(true);
-    expect(await response.json()).toEqual({ status: ok ? 'completed' : 'low_quality', source_retired: ok,
-      request_open: !ok, count: ok ? 1 : 0 });
-  };
-  await upload('missing.txt', 'empty extraction');
-  await button('查询上传结果').click();
-  await expect(button('查看原件')).toBeVisible();
-  expect(calls.filter(([, , url]) => url.endsWith('/replacement'))).toHaveLength(1);
-  expect(calls.filter(([, , url]) => url.includes('/uploads/'))).toHaveLength(1);
-  checks.push('lost response resolved without resubmitting');
-  await finish(false);
-  await expect(page.getByText(/未提取到可检索的正文片段/)).toBeVisible();
-  await expect(button('确认替换')).toHaveCount(0);
-  await expect(button('重新处理')).toBeVisible();
-  await button('查看原件').click();
-  await expect(button('查看替换件')).toBeVisible();
-  await expect(button('删除文档')).toHaveCount(0);
-  await button('查看替换件').click();
-  page.once('dialog', dialog => dialog.accept());
-  await button('移除替换件').click();
-  await expect(panel).toHaveCount(0);
-  checks.push('no usable chunks keep source, remove only candidate');
-  await button('预览').click();
-  await expect(panel).toContainText('收到质量请求');
-  await upload('revised.txt', 'approved project reference text');
-  await expect(button('查看原件')).toBeVisible();
-  await finish(true);
-  await expect(page.getByText(/approved project reference text/)).toBeVisible();
-  await button('关闭预览').click();
-  await expect(page.getByText('report.txt', { exact: true })).toHaveCount(0);
-  await expect(button('预览')).toHaveCount(0);
-  await inbox.uncheck();
-  await expect(page.getByText('revised.txt', { exact: true })).toBeVisible();
-  await expect(button('预览')).toHaveCount(1);
-  if (!native) {
-    await page.setViewportSize({ width: 390, height: 800 });
+  if (workflows) {
+    const { verifyWorkflowSharing } = await import('./workflow-sharing.qa.mjs');
+    await verifyWorkflowSharing({ backend, openAs, page, button, expect, native, checks, calls });
+  } else await checkQuality();
+  async function checkQuality() {
+    await openAs('member');
     await button('预览').click();
+    await expect(button('查看提取内容')).toHaveCount(0);
+    await button('请求管理者处理').click();
+    await expect(panel).toContainText('已请求处理');
+    checks.push('member request and access');
+    await openAs('manager');
+    const inbox = page.getByLabel('待我处理的质量请求');
+    await inbox.check();
+    await button('预览').click();
+    await button('查看提取内容').click();
+    await expect(panel).toContainText('合成材料缺少正文');
+    await expect(panel).toContainText('示例组织');
+    checks.push('manager inbox and extract');
+    const upload = async (name, content) => {
+      await panel.locator('input[type=file]').setInputFiles({ name, mimeType: 'text/plain', buffer: Buffer.from(content) });
+      await button('确认替换').click();
+    };
+    const finish = async ok => {
+      const response = await fetch(backend + '/__qa__/finish', { method: 'POST' });
+      expect(response.ok).toBe(true);
+      expect(await response.json()).toEqual({ status: ok ? 'completed' : 'low_quality', source_retired: ok,
+        request_open: !ok, count: ok ? 1 : 0 });
+    };
+    await upload('missing.txt', 'empty extraction');
+    await button('查询上传结果').click();
+    await expect(button('查看原件')).toBeVisible();
+    expect(calls.filter(([, , url]) => url.endsWith('/replacement'))).toHaveLength(1);
+    expect(calls.filter(([, , url]) => url.includes('/uploads/'))).toHaveLength(1);
+    checks.push('lost response resolved without resubmitting');
+    await finish(false);
+    await expect(page.getByText(/未提取到可检索的正文片段/)).toBeVisible();
+    await expect(button('确认替换')).toHaveCount(0);
+    await expect(button('重新处理')).toBeVisible();
+    await button('查看原件').click();
+    await expect(button('查看替换件')).toBeVisible();
+    await expect(button('删除文档')).toHaveCount(0);
+    await button('查看替换件').click();
+    page.once('dialog', dialog => dialog.accept());
+    await button('移除替换件').click();
+    await expect(panel).toHaveCount(0);
+    checks.push('no usable chunks keep source, remove only candidate');
+    await button('预览').click();
+    await expect(panel).toContainText('收到质量请求');
+    await upload('revised.txt', 'approved project reference text');
+    await expect(button('查看原件')).toBeVisible();
+    await finish(true);
     await expect(page.getByText(/approved project reference text/)).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await button('关闭预览').click();
+    await expect(page.getByText('report.txt', { exact: true })).toHaveCount(0);
+    await expect(button('预览')).toHaveCount(0);
+    await inbox.uncheck();
+    await expect(page.getByText('revised.txt', { exact: true })).toBeVisible();
+    await expect(button('预览')).toHaveCount(1);
+    if (!native) {
+      await page.setViewportSize({ width: 390, height: 800 });
+      await button('预览').click();
+      await expect(page.getByText(/approved project reference text/)).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    }
+    checks.push('replacement activated and inbox cleared');
   }
-  checks.push('replacement activated and inbox cleared');
   expect(calls.filter(([, , , status]) => status >= 400)).toEqual([]);
   expect(errors).toEqual([]);
   console.log(JSON.stringify({ target: native ? 'WebView2' : 'Chromium', checks, requests: calls.length }));

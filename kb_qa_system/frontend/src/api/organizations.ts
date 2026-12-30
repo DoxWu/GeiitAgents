@@ -38,13 +38,16 @@ export interface OrganizationRequest {
   requestedAt: string;
 }
 
-export interface OrganizationWorkflowTemplate {
+export interface OrganizationWorkflowSummary {
   id: string;
   organizationId: number;
   name: string;
-  definition: unknown;
   ownerId: number;
   updatedAt: string;
+}
+
+export interface OrganizationWorkflowTemplate extends OrganizationWorkflowSummary {
+  definition: unknown;
 }
 
 const requestOptions = { cache: 'no-store' as RequestCache, redirect: 'error' as RequestRedirect };
@@ -101,14 +104,18 @@ export function setOrganizationRole(id: number, userId: number, role: 'member' |
   return apiClient.request(`/organizations/${id}/members/${userId}/role`, { ...requestOptions, method: 'PUT', body: JSON.stringify({ role }), headers: { 'Content-Type': 'application/json' } });
 }
 
-export function listOrganizationWorkflows(id: number, page?: LibraryPage): Promise<OrganizationWorkflowTemplate[]> {
-  return apiClient.get(`/organizations/${id}/workflows` + (page ? pageQuery(page) : ''), requestOptions);
+export function listOrganizationWorkflows(id: number, page?: LibraryPage): Promise<OrganizationWorkflowSummary[]> {
+  return apiClient.get(`/organizations/${id}/workflows` + (page ? pageQuery(page) + '&' : '?') + 'summary=true', requestOptions);
+}
+
+export function getOrganizationWorkflow(id: number, workflowId: string): Promise<OrganizationWorkflowTemplate> {
+  return apiClient.get(`/organizations/${id}/workflows/${encodeURIComponent(workflowId)}`, requestOptions);
 }
 
 function checkSharedWorkflow(definition: unknown) {
   if (workflowHasLocalMcp((definition as { workflow?: object })?.workflow ?? definition as object)) throw new Error('请移除工作流中的本机 MCP 节点或替换为已审批的共享能力。');
   const serialized = JSON.stringify(definition, (key, value) => {
-    if (/^local(?:Env|Args|Package|ConnectionId|EntryPoint|InputMode|SchemaHash)$/i.test(key) && value !== undefined || key === 'transport' && value === 'stdio') throw new Error('共享模板中不能包含本机 MCP 参数。');
+    if (/^local(?:Env|Args|Package|ConnectionId|EntryPoint|InputMode|SchemaHash|RebindRequired)$/i.test(key) && value !== undefined || key === 'transport' && value === 'stdio') throw new Error('共享模板中不能包含本机 MCP 参数。');
     return value;
   });
   if (new TextEncoder().encode(serialized).length > 512 * 1024) throw new Error('组织模板超过 512 KiB，请缩短指令或拆分流程。');
@@ -119,11 +126,15 @@ export function publishOrganizationWorkflow(id: number, name: string, definition
   return apiClient.post(`/organizations/${id}/workflows`, { name, definition }, requestOptions);
 }
 
-export function updateOrganizationWorkflow(id: number, workflowId: string, name: string, definition: unknown): Promise<OrganizationWorkflowTemplate> {
-  checkSharedWorkflow(definition);
-  return apiClient.request(`/organizations/${id}/workflows/${workflowId}`, { ...requestOptions, method: 'PUT', body: JSON.stringify({ name, definition }), headers: { 'Content-Type': 'application/json' } });
+function templateUrl(item: OrganizationWorkflowSummary) {
+  return `/organizations/${item.organizationId}/workflows/${encodeURIComponent(item.id)}?expected_updated_at=${encodeURIComponent(item.updatedAt)}`;
 }
 
-export function deleteOrganizationWorkflow(id: number, workflowId: string): Promise<void> {
-  return apiClient.request(`/organizations/${id}/workflows/${workflowId}`, { ...requestOptions, method: 'DELETE' });
+export function updateOrganizationWorkflow(item: OrganizationWorkflowSummary, name: string, definition: unknown): Promise<OrganizationWorkflowTemplate> {
+  checkSharedWorkflow(definition);
+  return apiClient.request(templateUrl(item), { ...requestOptions, method: 'PUT', body: JSON.stringify({ name, definition }), headers: { 'Content-Type': 'application/json' } });
+}
+
+export function deleteOrganizationWorkflow(item: OrganizationWorkflowSummary): Promise<void> {
+  return apiClient.request(templateUrl(item), { ...requestOptions, method: 'DELETE' });
 }

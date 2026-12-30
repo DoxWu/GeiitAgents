@@ -17,7 +17,7 @@ from app.core.database import get_db
 from app.models.shared_agent import SharedAgent
 from app.models.organization import Organization, OrganizationMembership
 from app.models.user import User
-from app.schemas.agent import AgentSpec, SharedAgentCreate
+from app.schemas.agent import SharedAgentCreate
 
 
 class AgentRoute(APIRoute):
@@ -65,22 +65,32 @@ def _can_manage_agent(db: Session, item: SharedAgent, user: User) -> bool:
 
 
 def _validate_capability_dependencies(db, user, body):
+    from app.api.routes.capabilities import published_resources
+    resolved = published_resources(db, user, [r.sharedId for r in body.agent.capabilities if r.sharedId])
     for resource in body.agent.capabilities:
-        _validate_capability_snapshot(db, user, resource, body.organization_id)
+        _validate_capability_snapshot(db, user, resource, body.organization_id, resolved=resolved)
 
 
-def _validate_capability_snapshot(db, user, resource, organization_id):
+def _validate_capability_snapshot(db, user, resource, organization_id, *, resolved=None):
     from app.api.routes.capabilities import require_capability
     if not resource.sharedId:
         raise HTTPException(422, "publish_capabilities_before_sharing_agent")
-    item = require_capability(db, user, resource.sharedId)
+    item = (require_capability(db, user, resource.sharedId) if resolved is None
+            else resolved.get(str(resource.sharedId)))
+    if item is None:
+        raise HTTPException(404, "capability_not_available")
     if item.organization_id is not None and item.organization_id != organization_id:
         raise HTTPException(403, "capability_scope_mismatch")
     expected = json.loads(item.definition)
     actual = resource.model_dump(mode="json", by_alias=True, exclude_none=True)
     actual.pop("sharedId", None)
-    if actual.get("fn"):
-        actual["fn"]["reviewed"] = False
+    for snapshot in (actual, expected):
+        if snapshot.get("fn"):
+            snapshot["fn"]["reviewed"] = False
+    if actual.get("kind") == "mcp":
+        # HTTPS was implicit in older versions of the shared schema.
+        actual.setdefault("transport", "https")
+        expected.setdefault("transport", "https")
     if actual != expected:
         raise HTTPException(409, "capability_version_mismatch")
 

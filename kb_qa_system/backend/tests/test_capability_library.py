@@ -24,6 +24,118 @@ def db():
 def resource():
     return CapabilitySpec(id=uuid4(),name='Fixture skill',kind='skill',version=1,description='',content='Summarize evidence.')
 
+
+def test_workflow_remote_mcp_accepts_explicit_or_implicit_https_only(db):
+    from app.api.routes.organizations import _workflow_capabilities
+    owner = User(id=1, username="owner", email="owner@example.test", hashed_password="hash", is_superuser=True)
+    db.add(owner)
+    db.commit()
+    fields = [dict(key="result", label="Result", type="string", required=True, description="")]
+    for transport in (None, "https"):
+        spec = CapabilitySpec(id=uuid4(), name="MCP", kind="mcp", version=1, description="", content="",
+                              endpoint="https://example.test/mcp", transport=transport, toolName="lookup",
+                              inputFields=fields, outputFields=fields)
+        item = capabilities.publish(CapabilityPublish(resource=spec), db, owner)
+        snapshot = {**item["resource"], "sharedId": item["id"], "transport": "https"}
+        if transport:
+            snapshot.pop("transport")
+        definition = {"workflow": {"nodes": [{"agent": {"capabilities": [snapshot]}}]}}
+        _workflow_capabilities(db, owner, definition, 1)
+        snapshot["transport"] = "stdio"
+        with pytest.raises(HTTPException) as denied:
+            _workflow_capabilities(db, owner, definition, 1)
+        assert denied.value.status_code == 422
+
+def test_batch_check_filters_approval_permissions_current_members_and_owner_status(db):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.api.routes.organizations import _workflow_capabilities
+
+    owner = User(id=1, username="owner", email="owner@example.test", hashed_password="hash", is_superuser=True)
+    member = User(id=2, username="member", email="member@example.test", hashed_password="hash")
+    first = Organization(id=1, name="First", slug="first", created_by=1)
+    other = Organization(id=2, name="Other", slug="other", created_by=1)
+    membership = OrganizationMembership(organization_id=1, user_id=2, role="member", status="active")
+    db.add_all([owner, member, first, other, membership])
+    db.commit()
+    public, shared, hidden = [capabilities.publish(
+        CapabilityPublish(resource=resource(), organizationId=scope), db, owner
+    ) for scope in (None, 1, 2)]
+    pending = capabilities.publish(CapabilityPublish(resource=resource(), organizationId=1), db, member)
+    ids = [r["id"] for r in (public, shared, pending, hidden, shared)] + [str(uuid4())]
+    app = FastAPI()
+    app.include_router(capabilities.router)
+    app.dependency_overrides[capabilities.get_current_active_user] = lambda: member
+    app.dependency_overrides[capabilities.get_db] = lambda: db
+    with TestClient(app) as client:
+        def resolve():
+            response = client.post("/capabilities/resolve", json={"ids": ids})
+            assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+            return sorted(response.json(), key=lambda row: row["id"])
+
+        assert resolve() == sorted([public, shared], key=lambda row: row["id"])
+        for body in ({"ids": []}, {"ids": ids * 20}, {"ids": ids, "definition": "private-body"}):
+            bad = client.post("/capabilities/resolve", json=body)
+            assert bad.status_code == 422 and "private-body" not in bad.text
+        ref = {**shared["resource"], "sharedId": shared["id"]}
+        definition = {"workflow": {"nodes": [{"agent": {"capabilities": [ref]}}]}}
+        with pytest.raises(HTTPException) as denied:
+            _workflow_capabilities(db, owner, definition, 2)
+        assert denied.value.status_code == 403
+        membership.status = "removed"
+        db.commit()
+        assert resolve() == [public]
+        membership.status, first.is_active = "active", False
+        db.commit()
+        assert resolve() == [public]
+        first.is_active = True
+        db.commit()
+        capabilities.disable(shared["id"], db, owner)
+        assert resolve() == [public]
+        with pytest.raises(HTTPException) as revoked:
+            _workflow_capabilities(db, member, definition, 1)
+        assert revoked.value.status_code == 404
+        owner.is_active = False
+        db.commit()
+        assert resolve() == []
+
+
+def test_workflow_function_bindings_and_snapshot_must_match_an_approved_function(db):
+    from app.api.routes.organizations import _validate_workflow_definition, _workflow_capabilities
+    owner = User(id=1, username="owner", email="owner@example.test", hashed_password="hash", is_superuser=True)
+    db.add(owner)
+    db.commit()
+    fields = [dict(key="value", label="Value", type="string", required=True, description="")]
+    fn = dict(id=str(uuid4()), name="Copy", description="", code="return {value: inputs.value};", version=1,
+              reviewed=True, inputFields=fields, outputFields=fields)
+    spec = CapabilitySpec(id=uuid4(), name="Copy", kind="tool", version=1, content="", description="", fn=fn)
+    item = capabilities.publish(CapabilityPublish(resource=spec), db, owner)
+    ref = {**item["resource"], "sharedId": item["id"]}
+    one = dict(id="one", kind="function", title="First", fn=fn, functionBranch=False, capability=ref,
+               bindings={"value": {"source": "reference", "value": ""}})
+    two = dict(id="two", kind="function", title="Next", fn={**fn}, functionBranch=False,
+               bindings={"value": {"source": "step", "nodeId": "one", "field": "value", "value": ""}})
+    chart = dict(id="three", kind="render_chart", title="Chart", tablePort={"nodeId": "two", "path": ""})
+    graph = {"name": "Test", "nodes": [one, two, chart],
+             "edges": [{"from": "one", "to": "two"}, {"from": "two", "to": "three"}]}
+    definition = {"format": "geiit-workflow-definition", "version": 3, "exportedAt": "2026-12-29", "workflow": graph}
+    saved = json.loads(_validate_workflow_definition(definition))
+    assert saved["workflow"]["nodes"][0]["fn"]["reviewed"] is False
+    _workflow_capabilities(db, owner, saved, 1)
+    for target, key, invalid in ((chart["tablePort"], "nodeId", "one"),
+                                 (two["bindings"]["value"], "field", "wrong"),
+                                 (two, "functionBranch", True)):
+        before, target[key] = target[key], invalid
+        with pytest.raises(HTTPException) as error:
+            _validate_workflow_definition(definition)
+        assert error.value.status_code == 422
+        target[key] = before
+    fn["code"] = "return {value: 'other'};"
+    with pytest.raises(HTTPException) as mismatch:
+        _workflow_capabilities(db, owner, definition, 1)
+    assert mismatch.value.detail == "workflow_tool_function_mismatch"
+
+
 def test_approval_scopes_and_membership_revocation(db):
     owner=User(id=1,username='owner',email='owner@example.test',hashed_password='hash')
     admin=User(id=2,username='admin',email='admin@example.test',hashed_password='hash')

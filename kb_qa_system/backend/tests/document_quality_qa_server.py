@@ -12,7 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.api.deps import get_current_active_user, get_current_regular_user
-from app.api.routes import documents
+from app.api.routes import capabilities, documents, organizations
 from app.core import celery_app
 from app.core.config import settings
 from app.core.database import Base, get_db
@@ -92,6 +92,8 @@ store = SimpleNamespace(delete_document_chunks=lambda _: None, add_chunks=insert
 sys.modules["app.services.vector_store"] = SimpleNamespace(get_vector_store=lambda: store)
 app = FastAPI()
 app.include_router(documents.router, prefix="/api/v1")
+app.include_router(organizations.router, prefix="/api/v1")
+app.include_router(capabilities.router, prefix="/api/v1")
 app.dependency_overrides[get_db] = database
 app.dependency_overrides[get_current_active_user] = auth
 app.dependency_overrides[get_current_regular_user] = auth

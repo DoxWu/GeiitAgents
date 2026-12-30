@@ -6,7 +6,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.api.deps import get_current_active_user, get_current_regular_user, get_current_superuser
 from app.core.database import get_db
@@ -20,6 +20,7 @@ from app.schemas.organization import (
     OrganizationPatch,
     OrganizationWorkflowRequest,
 )
+from app.services.workflow_graph import validate_graph
 
 router = APIRouter(prefix="/organizations", tags=["组织"])
 
@@ -318,16 +319,25 @@ def list_membership_requests(organization_id: int, db: Session = Depends(get_db)
 def _validate_workflow_definition(definition: dict) -> str:
     if set(definition) != {"format", "version", "exportedAt", "workflow"}:
         raise HTTPException(status_code=422, detail="invalid_workflow_template")
-    if definition.get("format") != "geiit-workflow-definition" or definition.get("version") not in (3, 4):
+    if (definition.get("format") != "geiit-workflow-definition" or type(definition.get("version")) is not int
+            or definition.get("version") not in (3, 4)):
         raise HTTPException(status_code=422, detail="unsupported_workflow_template")
     workflow = definition.get("workflow")
     if not isinstance(workflow, dict) or set(workflow) != {"name", "nodes", "edges"}:
         raise HTTPException(status_code=422, detail="invalid_workflow_template")
+    if (not isinstance(workflow["name"], str) or not workflow["name"].strip() or len(workflow["name"]) > 100
+            or not isinstance(definition["exportedAt"], str)):
+        raise HTTPException(422, "invalid_workflow_template")
+    try:
+        datetime.fromisoformat(definition["exportedAt"].replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(422, "invalid_workflow_template") from None
     nodes, edges = workflow.get("nodes"), workflow.get("edges")
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= 12 or not isinstance(edges, list) or len(edges) > 66:
         raise HTTPException(status_code=422, detail="workflow_template_limit_exceeded")
     forbidden = {"apikey", "password", "secret", "authorization", "credential", "profileid", "accesstoken", "refreshtoken",
-                 "localenv", "localargs", "localentrypoint", "localpackage", "localconnectionid", "localinputmode", "localschemahash"}
+                 "localenv", "localargs", "localentrypoint", "localpackage", "localconnectionid", "localinputmode",
+                 "localschemahash", "localrebindrequired"}
 
     def scan(value: Any) -> None:
         if isinstance(value, dict):
@@ -340,8 +350,18 @@ def _validate_workflow_definition(definition: dict) -> str:
                 scan(child)
 
     scan(definition)
-    serialized = json.dumps(definition, ensure_ascii=False, separators=(",", ":"))
-    if len(serialized.encode("utf-8")) > 512 * 1024:
+    validate_graph(nodes, edges)
+    # Code approval is specific to the receiving device, even for older clients.
+    for node in nodes:
+        for resource in (node, node.get("capability"), *node.get("agent", {}).get("capabilities", [])):
+            if isinstance(resource, dict) and isinstance(resource.get("fn"), dict):
+                resource["fn"]["reviewed"] = False
+    try:
+        serialized = json.dumps(definition, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        size = len(serialized.encode("utf-8"))
+    except ValueError:
+        raise HTTPException(422, "invalid_workflow_template") from None
+    if size > 512 * 1024:
         raise HTTPException(status_code=413, detail="workflow_template_too_large")
     return serialized
 
@@ -352,34 +372,65 @@ def _workflow_can_manage(db: Session, item: OrganizationWorkflow, user: User) ->
 
 def _workflow_capabilities(db, user, definition, organization_id):
     from app.api.routes.agents import _validate_capability_snapshot
+    from app.api.routes.capabilities import published_resources
     from app.schemas.capability import CapabilitySpec
+    snapshots = []
     for node in definition['workflow']['nodes']:
         if not isinstance(node, dict):
             raise HTTPException(422, 'invalid_workflow_node')
-        agent = node.get('agent') or {}
+        agent = node.get('agent', {})
         if not isinstance(agent, dict) or not isinstance(agent.get('capabilities', []), list) or len(agent.get('capabilities', [])) > 12:
             raise HTTPException(422, 'invalid_workflow_capabilities')
-        resources = [*agent.get('capabilities', []), *([node['capability']] if node.get('capability') else [])]
+        resources = agent.get('capabilities', []) if 'capability' not in node else [node['capability']]
         for raw in resources:
             try:
                 resource = CapabilitySpec.model_validate(raw)
             except ValueError:
                 raise HTTPException(422, 'invalid_workflow_capability') from None
-            _validate_capability_snapshot(db, user, resource, organization_id)
+            if 'capability' in node:
+                fn = node.get('fn')
+                if (resource.kind != 'tool' or not isinstance(fn, dict)
+                        or {**fn, 'reviewed': False} != {**raw['fn'], 'reviewed': False}):
+                    raise HTTPException(422, 'workflow_tool_function_mismatch')
+            snapshots.append(resource)
+    resolved = published_resources(db, user, [r.sharedId for r in snapshots if r.sharedId])
+    for resource in snapshots:
+        _validate_capability_snapshot(db, user, resource, organization_id, resolved=resolved)
+
+
+def _workflow_output(row: OrganizationWorkflow, *, summary=False) -> dict:
+    result = {"id": row.id, "organizationId": row.organization_id, "name": row.name,
+              "ownerId": row.owner_id, "updatedAt": row.updated_at.isoformat()}
+    if not summary:
+        result["definition"] = json.loads(row.definition)
+    return result
 
 
 @router.get("/{organization_id}/workflows")
 def list_organization_workflows(organization_id: int, db: Session = Depends(get_db),
                                user: User = Depends(get_current_active_user), *, offset: Annotated[int, Query(ge=0)] = 0,
-        q: Annotated[str, Query(max_length=100)] = "", limit: Annotated[int, Query(ge=1, le=100)] = 100):
+        q: Annotated[str, Query(max_length=100)] = "", limit: Annotated[int, Query(ge=1, le=100)] = 100,
+        summary: bool = False):
     _require_org_access(db, organization_id, user)
     query = db.query(OrganizationWorkflow).filter(OrganizationWorkflow.organization_id == organization_id)
+    if summary:
+        query = query.options(load_only(OrganizationWorkflow.id, OrganizationWorkflow.organization_id,
+                                        OrganizationWorkflow.name, OrganizationWorkflow.owner_id,
+                                        OrganizationWorkflow.updated_at))
     if q.strip():
         query = query.filter(OrganizationWorkflow.name.icontains(q.strip(), autoescape=True))
     rows = query.order_by(OrganizationWorkflow.updated_at.desc(), OrganizationWorkflow.id).offset(offset).limit(limit).all()
-    return [{"id": row.id, "organizationId": row.organization_id, "name": row.name,
-             "definition": json.loads(row.definition), "ownerId": row.owner_id,
-             "updatedAt": row.updated_at.isoformat()} for row in rows]
+    return [_workflow_output(row, summary=summary) for row in rows]
+
+
+@router.get("/{organization_id}/workflows/{workflow_id}")
+def get_organization_workflow(organization_id: int, workflow_id: str, db: Annotated[Session, Depends(get_db)],
+                              user: Annotated[User, Depends(get_current_active_user)]):
+    _require_org_access(db, organization_id, user)
+    row = db.query(OrganizationWorkflow).filter_by(organization_id=organization_id, id=workflow_id).first()
+    if row is None:
+        raise HTTPException(404, "workflow_template_not_found")
+    return _workflow_output(row)
 
 
 @router.post("/{organization_id}/workflows", status_code=status.HTTP_201_CREATED)
@@ -397,39 +448,41 @@ def publish_organization_workflow(organization_id: int, body: OrganizationWorkfl
     db.add(row)
     db.commit()
     db.refresh(row)
-    return {"id": row.id, "organizationId": row.organization_id, "name": row.name,
-            "definition": json.loads(row.definition), "ownerId": row.owner_id,
-            "updatedAt": row.updated_at.isoformat()}
+    return _workflow_output(row)
 
 
 @router.put("/{organization_id}/workflows/{workflow_id}")
 def update_organization_workflow(organization_id: int, workflow_id: str, body: OrganizationWorkflowRequest,
-                                db: Session = Depends(get_db), user: User = Depends(get_current_active_user)):
+                                db: Session = Depends(get_db), user: User = Depends(get_current_active_user), *,
+                                expected_updated_at: Annotated[str | None, Query(max_length=50)] = None):
     _lock_organization(db, organization_id)
     _require_org_access(db, organization_id, user)
     row = db.query(OrganizationWorkflow).filter(OrganizationWorkflow.id == workflow_id,
-        OrganizationWorkflow.organization_id == organization_id).with_for_update().first()
+        OrganizationWorkflow.organization_id == organization_id).populate_existing().with_for_update().first()
     if row is None or not _workflow_can_manage(db, row, user):
         raise HTTPException(status_code=404, detail="workflow_template_not_found")
+    if expected_updated_at is not None and expected_updated_at != row.updated_at.isoformat():
+        raise HTTPException(409, "workflow_template_changed")
     serialized = _validate_workflow_definition(body.definition)
     _workflow_capabilities(db, user, body.definition, organization_id)
     row.name, row.definition = body.name, serialized
     row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
     db.refresh(row)
-    return {"id": row.id, "organizationId": row.organization_id, "name": row.name,
-            "definition": json.loads(row.definition), "ownerId": row.owner_id,
-            "updatedAt": row.updated_at.isoformat()}
+    return _workflow_output(row)
 
 
 @router.delete("/{organization_id}/workflows/{workflow_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_organization_workflow(organization_id: int, workflow_id: str, db: Session = Depends(get_db),
-                                 user: User = Depends(get_current_active_user)):
+                                 user: User = Depends(get_current_active_user), *,
+                                 expected_updated_at: Annotated[str | None, Query(max_length=50)] = None):
     _lock_organization(db, organization_id)
     _require_org_access(db, organization_id, user)
     row = db.query(OrganizationWorkflow).filter(OrganizationWorkflow.id == workflow_id,
-        OrganizationWorkflow.organization_id == organization_id).first()
+        OrganizationWorkflow.organization_id == organization_id).populate_existing().with_for_update().first()
     if row is None or not _workflow_can_manage(db, row, user):
         raise HTTPException(status_code=404, detail="workflow_template_not_found")
+    if expected_updated_at is not None and expected_updated_at != row.updated_at.isoformat():
+        raise HTTPException(409, "workflow_template_changed")
     db.delete(row)
     db.commit()

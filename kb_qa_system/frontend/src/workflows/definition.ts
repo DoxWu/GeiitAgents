@@ -82,8 +82,9 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
   if (!Number.isFinite(Date.parse(d.updatedAt))) fail();
   if (!Array.isArray(d.nodes) || (!allowEmpty && !d.nodes.length) || d.nodes.length > 12) fail('工作流需要 1–12 个步骤。');
   if (!Array.isArray(d.edges) || d.edges.length > 66) fail();
-  for (const value of d.nodes) {
+  function checkNode(value: unknown) {
     const n = record(value, ['id', 'kind', 'title', 'x', 'y', 'text', 'includeInputs', 'profileId', 'categoryColumn', 'valueColumns', 'chartType', 'unit', 'condition', 'loop', 'agent', 'bindings', 'fn', 'functionBranch', 'trigger', 'capability', 'tablePort', 'exportFormat']);
+    if (typeof n.kind !== 'string' || !Object.prototype.hasOwnProperty.call(NODE_LABELS, n.kind)) fail('当前版本不支持此步骤类型。');
     text(n.id, 200, 1); text(n.title, 80, allowEmpty ? 0 : 1); text(n.text, isWorkflowModelNode({ kind: n.kind as WorkflowNodeKind }) ? 10000 : 50000);
     if (n.kind === 'export_file' ? !['docx', 'xlsx', 'xls', 'pptx', 'png', 'svg'].includes(String(n.exportFormat)) || typeof n.exportFormat !== 'string' : n.exportFormat !== undefined) fail('请为导出文件步骤选择支持的格式。');
     if (n.tablePort !== undefined) {
@@ -92,7 +93,7 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
       text(port.nodeId, 200, 1); text(port.path, 240);
     }
     text(n.unit, 20); integer(n.x, 0, 2000); integer(n.y, 0, 2000); integer(n.categoryColumn, 0, 11);
-    if (typeof n.kind !== 'string' || !Object.prototype.hasOwnProperty.call(NODE_LABELS, n.kind) || typeof n.includeInputs !== 'boolean'
+    if (typeof n.includeInputs !== 'boolean'
       || !['bar', 'horizontal_bar', 'line', 'pie', 'scatter'].includes(String(n.chartType)) || !Array.isArray(n.valueColumns) || !n.valueColumns.length || n.valueColumns.length > 6
       || n.chartType === 'pie' && n.valueColumns.length !== 1) fail();
     n.valueColumns.forEach(v => integer(v, 0, 11));
@@ -100,7 +101,7 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
     if (!allowEmpty && !['agent', 'agent_condition'].includes(String(n.kind)) && isWorkflowModelNode({ kind: n.kind as WorkflowNodeKind }) && !n.text.trim()) fail('模型步骤需要生成要求。');
     if (n.kind === 'function') {
       if (n.agent !== undefined) fail('函数节点不能携带智能体配置。');
-      if (n.fn === undefined && allowEmpty) continue;
+      if (n.fn === undefined && allowEmpty) return;
       validateFunction(n.fn);
       if (n.capability !== undefined) {
         const resource = validateCapability(n.capability), fn = structuredClone(n.fn) as WorkflowFunction;
@@ -119,7 +120,7 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
       else if (trigger.eventName !== undefined) fail();
     } else if (n.trigger !== undefined) fail('触发配置仅适用于触发节点。');
     if (['agent', 'agent_condition', 'function'].includes(String(n.kind))) {
-      if (n.agent === undefined && n.fn === undefined && allowEmpty) continue;
+      if (n.agent === undefined && n.fn === undefined && allowEmpty) return;
       const agent = n.kind === 'function' ? functionContract(validateFunction(n.fn)) : validateAgent(n.agent);
       if (isBranchNode(n as unknown as WorkflowNode) && !agent.outputFields.some(f => f.key === 'decision' && f.type === 'boolean' && f.required)) fail('判断节点需要必填的 decision: boolean 输出。');
       const bindings = record(n.bindings, agent.inputFields.map(field => field.key));
@@ -151,6 +152,12 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
     } else if (n.loop !== undefined) fail('有界循环参数只能用于循环步骤。');
     if ([...n.title + n.unit].some(c => c.charCodeAt(0) < 32)) fail('步骤标题与单位不能包含控制字符。');
   }
+  d.nodes.forEach((node, index) => {
+    try { checkNode(node); }
+    catch (reason) {
+      fail('步骤 ' + (index + 1) + '：' + (reason instanceof Error && !(reason instanceof TypeError) ? reason.message : '请检查步骤字段与绑定。'));
+    }
+  });
   const definition = value as WorkflowDefinition;
   const ids = new Set(definition.nodes.map(n => n.id));
   if (ids.size !== definition.nodes.length) fail('步骤标识重复。');
@@ -158,7 +165,7 @@ export function validateWorkflow(value: unknown, allowEmpty = false): WorkflowDe
   const incomingKinds = new Map<string, boolean>();
   for (const value of d.edges) {
     const e = record(value, ['from', 'to', 'when']); text(e.from, 200, 1); text(e.to, 200, 1);
-    if (e.when !== undefined && !['true', 'false'].includes(String(e.when))) fail();
+    if (e.when !== undefined && e.when !== 'true' && e.when !== 'false') fail('分支连线应选择 true 或 false。');
     const sourceNode = definition.nodes.find(node => node.id === e.from);
     if (e.when !== undefined && (!sourceNode || !isBranchNode(sourceNode))) fail('只有条件步骤可以使用 true/false 连线。');
     if (sourceNode && isBranchNode(sourceNode) && e.when === undefined) fail('条件步骤的出线必须标注分支值。');
