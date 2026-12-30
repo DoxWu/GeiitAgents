@@ -7,7 +7,8 @@ import { DocumentTasks } from '../DocumentTasks';
 const { state } = vi.hoisted(() => ({ state: {
   taskRuns: [] as TaskRun[], artifacts: [], toolRuns: [], generationPreviews: {}, unlocked: true,
   profiles: [{ id: 'local', name: '本机模型', mode: 'local', model: 'test', baseUrl: 'http://localhost:1234/v1' }],
-  accountModel: null, startDocumentTask: vi.fn(), removeTask: vi.fn(),
+  standaloneVision: null as null | { userId: number; visionModel: string },
+  accountModel: null as null | { model: string; userId: number; visionModel: string }, startDocumentTask: vi.fn(), removeTask: vi.fn(), updateProject: vi.fn(),
 } }));
 vi.mock('@/store/workbenchStore', () => ({ ACCOUNT_MODEL_ID: '$account', useWorkbenchStore: Object.assign(() => state, { getState: () => state }) }));
 vi.mock('@/hooks/useWorkbenchFence', () => ({ useWorkbenchFence: () => () => () => state.unlocked }));
@@ -15,7 +16,7 @@ vi.mock('../DocumentArtifact', () => ({ DocumentArtifact: () => <p>已保存成�
 vi.mock('../ReferenceLibrary', () => ({ ReferenceLibrary: () => <div>参考资料库</div> }));
 vi.mock('../PptxDesigner', () => ({ PptxDesigner: ({ sourceTask }: { sourceTask?: TaskRun }) => <section aria-label="PPT 页面设计器">{sourceTask ? `恢复设计：${sourceTask.title}` : '新演示文稿设计'}</section> }));
 const task = (patch: Partial<TaskRun> = {}): TaskRun => ({ id: 'doc-1', type: 'document.generate-markdown', title: '项目报告', instruction: '整理本周进展', status: 'succeeded', profileId: 'local', createdAt: '2026-11-05T01:00:00Z', updatedAt: '2026-11-05T01:00:00Z', toolRunIds: [], artifactIds: [], outputFormat: 'docx', ...patch });
-beforeEach(() => { state.taskRuns = [task()]; state.startDocumentTask.mockReset(); });
+beforeEach(() => { state.accountModel = null; state.standaloneVision = null; state.taskRuns = [task()]; state.startDocumentTask.mockReset(); });
 afterEach(cleanup);
 
 it('pins creation before history and separates the new form from task details', async () => {
@@ -43,6 +44,40 @@ it('reuses history in a new form with its format and can clear it for a fresh ta
   await user.click(screen.getByRole('button', { name: '新建文档任务' }));
   expect(screen.getByLabelText('文档标题')).toHaveValue('');
   expect(screen.getByLabelText('生成要求')).toHaveValue('');
+});
+it('requests fresh consent when switching to the account vision model or returning to text', async () => {
+  state.accountModel = { userId: 1, model: 'text-model', visionModel: 'image-reader' };
+  const img = { name: 'photo.png', mimeType: 'image/png' as const, dataUrl: 'data:image/png;base64,iVBORw0KGgo=', bytes: 8 };
+  state.taskRuns = [task({ profileId: '$account', referenceImages: [img] })];
+  const user = userEvent.setup(); render(<DocumentTasks />);
+  await user.click(screen.getByRole('button', { name: '复用输入新建' }));
+  const vision = screen.getByLabelText(/使用账号视觉模型 · image-reader/);
+  const consent = screen.getByLabelText(/我允许本次/);
+  expect(vision).not.toBeChecked();
+  await user.click(consent); await user.click(vision);
+  expect(consent).not.toBeChecked();
+  expect(screen.getByRole('button', { name: '开始生成' })).toBeDisabled();
+  await user.click(consent); await user.click(screen.getByLabelText(/仅发送文字和素材清单/));
+  expect(consent).not.toBeChecked();
+  expect(screen.queryByLabelText(/使用账号视觉模型/)).toBeNull();
+  expect(state.startDocumentTask).not.toHaveBeenCalled();
+});
+it('does not send or silently switch to a personal model when a vision-only account loses its last image', async () => {
+  state.standaloneVision = { userId: 1, visionModel: 'picture-only' };
+  const img = { name: 'photo.png', mimeType: 'image/png' as const, dataUrl: 'data:image/png;base64,iVBORw0KGgo=', bytes: 8 };
+  state.taskRuns = [task({ profileId: '$account', referenceImages: [img] })];
+  const user = userEvent.setup(); render(<DocumentTasks />);
+  await user.click(screen.getByRole('button', { name: '复用输入新建' }));
+  expect(screen.getByLabelText('文档生成模型')).toHaveDisplayValue(/picture-only/);
+  await user.click(screen.getByLabelText(/我允许本次/));
+  expect(screen.getByRole('button', { name: '开始生成' })).toBeEnabled();
+  const textOnly = screen.getByLabelText(/仅发送文字和素材清单/);
+  await user.click(textOnly);
+  expect(screen.getByText(/账号视觉模型需要图片/)).toBeVisible();
+  expect(screen.getByRole('button', { name: '开始生成' })).toBeDisabled();
+  await user.click(textOnly);
+  expect(screen.getByLabelText(/我允许本次/)).not.toBeChecked();
+  expect(state.startDocumentTask).not.toHaveBeenCalled();
 });
 it('keeps PPT creation and saved designs within the common document task list', async () => {
   state.taskRuns = [task({ sourceName: 'pptx-layout.json' })];

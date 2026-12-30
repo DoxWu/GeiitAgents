@@ -123,6 +123,8 @@ def test_authenticated_route_validation_no_cache_and_key_header(monkeypatch):
             assert client.get(account_url).json() == {"available": True, "model": "server-model"}
         with patch.object(module, 'account_vision_name', return_value='fixture-vision'):
             assert client.get(account_url).json()['vision_model'] == 'fixture-vision'
+            status.return_value = {"available": False}
+            assert client.get(account_url).json() == {"available": False, "vision_model": "fixture-vision"}
         response = client.post(account_url + "/complete", json={"messages": body["messages"]})
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"

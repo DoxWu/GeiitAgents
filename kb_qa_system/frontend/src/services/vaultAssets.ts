@@ -1,8 +1,8 @@
-import type { VaultData, WorkImage, GeneratedWorkImage } from '@/types/workbench';
+import type { VaultData, GeneratedWorkImage } from '@/types/workbench';
 
 type WithImages = Pick<VaultData, 'conversations' | 'imageDraft' | 'imageTasks' | 'pptxDraft' | 'taskRuns' | 'workflowSchedules' | 'editorProjects'>;
 /** Count original bytes once across the editor, task snapshots and generated versions. */
-export function vaultImageBytes(data: WithImages, extra: WorkImage[] = []): number {
+export function vaultImageBytes(data: WithImages, extra: GeneratedWorkImage[] = []): number {
   const seen = new Set<string>();
   let sum = 0;
   const add = (image?: GeneratedWorkImage) => {
@@ -22,7 +22,8 @@ export function vaultImageBytes(data: WithImages, extra: WorkImage[] = []): numb
   for (const schedule of data.workflowSchedules ?? []) inputs(schedule.input);
   for (const slide of data.pptxDraft?.slides ?? []) { add(slide.image); slide.extraImages?.forEach(add); }
   for (const task of data.imageTasks ?? []) {
-    task.versions?.forEach(v => add(v.image));
+    task.receipt?.additionalImages?.forEach(add);
+    task.versions?.forEach(v => { add(v.image); v.additionalImages?.forEach(add); });
     task.draft.references.forEach(add); add(task.draft.result);
   }
   data.imageDraft?.references.forEach(add); add(data.imageDraft?.result); extra.forEach(add);

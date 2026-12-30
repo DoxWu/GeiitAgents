@@ -23,6 +23,7 @@ function unknownCapability(evidence: ModelCapabilityEvidence | undefined): strin
 export function ModelConnections({ initialId }: { initialId?: string } = {}) {
   const profiles = useWorkbenchStore(s => s.profiles);
   const accountModel = useWorkbenchStore(s => s.accountModel);
+  const vision = useWorkbenchStore(s => s.accountModel ?? s.standaloneVision);
   const accountLoading = useWorkbenchStore(s => s.accountLoading);
   const accountError = useWorkbenchStore(s => s.accountError);
   const userId = useAuthStore(s => s.isAuthenticated ? s.user?.id : undefined);
@@ -73,7 +74,8 @@ export function ModelConnections({ initialId }: { initialId?: string } = {}) {
     <div className="mb-5 flex items-center justify-between"><h2 className="text-lg font-semibold">模型连接</h2><button className="work-icon" title="新建连接" aria-label="新建连接" onClick={() => reset()} disabled={busy}><Plus size={18} /></button></div>
     <section aria-label="账号云端模型" className="mb-5 grid gap-2 rounded-lg border border-line p-3 text-sm">
       <h3 className="font-medium">账号云端模型</h3>
-      <p className="break-words">{accountModel && accountModel.userId === userId ? '已授权：' + accountModel.model : userId ? accountError || '当前账号没有可用的云端模型。' : '登录有权限的账号后，可使用账号云端模型。'}</p>
+      <p className="break-words">{accountModel && accountModel.userId === userId ? '已授权：' + accountModel.model : vision && vision.userId === userId ? '当前账号仅配置了视觉模型。' : userId ? accountLoading ? '正在检查账号权限…' : accountError || '当前账号没有可用的云端模型。' : '登录有权限的账号后，可使用账号云端模型。'}</p>
+      {vision?.visionModel && vision.userId === userId && <p className="break-words">账号视觉模型：{vision.visionModel}（仅图文）</p>}
       <p className="text-xs text-ink-secondary">仅显示账号获准使用的配置；由服务端管理。个人连接失败时不会自动切换。</p>
       {userId && <button type="button" className="work-command justify-self-start" disabled={accountLoading} onClick={() => void useWorkbenchStore.getState().refreshAccountModel()}>{accountLoading ? '正在检查权限…' : '刷新账号模型'}</button>}
     </section>

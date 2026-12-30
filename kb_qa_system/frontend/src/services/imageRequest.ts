@@ -52,7 +52,15 @@ export function imageResults(payload: unknown): { b64_json?: unknown; url?: unkn
   return images;
 }
 
+export function imagePending(payload: unknown) {
+  const p = payload as { status?: unknown; task_status?: unknown; output?: { task_status?: unknown; status?: unknown } };
+  return [p?.status, p?.task_status, p?.output?.task_status, p?.output?.status].some(v =>
+    typeof v === 'string' && /^(pending|queued|running|processing|in_progress|submitted|accepted)$/i.test(v.trim()));
+}
+
 export const IMAGE_REQUEST_ERRORS: Record<string, string> = {
+  IMAGE_RESULT_PENDING: '供应商已受理异步任务，尚未返回图片。请到供应商任务记录查看进度或下载结果，工作台不会自动重发生图请求。',
+  IMAGE_RESULT_EXPIRED: '供应商返回的图片地址已失效或无权访问。请从供应商记录取回原图，无需再次生图。',
   IMAGE_EDIT_QUOTA: '参考图编辑调用被百炼的“仅使用免费额度”限制拦截，请检查该模型的可用额度和调用设置。',
   IMAGE_REFERENCE_UNSUPPORTED: '参考图生成请求被拒绝，请确认所选模型支持图片编辑及当前接口格式；参考图未被丢弃重试。',
   IMAGE_REQUEST_REJECTED: '图像服务拒绝了请求参数、画布尺寸或参考图格式。若使用4K画布，请确认模型支持所选宽高；参考图请求还需支持图片输入。',
@@ -61,7 +69,7 @@ export const IMAGE_REQUEST_ERRORS: Record<string, string> = {
   IMAGE_RESULT_TOO_LARGE: '模型已经返回图片，但单张图片超过64 MiB接收上限。请降低输出尺寸后重试。',
   IMAGE_RESULT_INVALID_FORMAT: '模型已返回结果，但图片不是有效的PNG、JPEG、WebP、SVG或GIF文件。',
   IMAGE_OUTPUT_UNSUPPORTED: '所选模型或接口不支持当前SVG/GIF格式，或动画参数无效。',
-  IMAGE_RESULT_DOWNLOAD_FAILED: '模型已返回图片地址，但工作台无法安全下载该图片。请重试或检查模型返回的图片地址。',
+  IMAGE_RESULT_DOWNLOAD_FAILED: '模型已返回图片地址，但工作台无法安全下载该图片。请从供应商记录取回原图，或检查下载网络和重定向设置。',
   IMAGE_RESPONSE_TOO_LARGE: '模型返回数据超过88 MiB传输上限。请使用图片地址响应或降低输出尺寸。',
 };
 

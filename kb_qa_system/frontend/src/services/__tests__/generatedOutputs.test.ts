@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { apiClient } from '@/api/client';
-import { generateServerImage } from '@/api/serverImages';
+import { generateServerImage, recoverServerImage } from '@/api/serverImages';
 import { compositionPrompt, validateImageStudio } from '@/officeTasks/composition';
 import { generatedImageFromBase64, generatedImageFromDataUrl, otherResults } from '../generatedImages';
 import { downloadGeneratedWorkImage, validateWorkImage } from '../workbenchImages';
@@ -105,4 +105,33 @@ it('receives valid siblings individually without issuing a second generation req
   vi.mocked(apiClient.post).mockResolvedValue({ data_url:first.dataUrl, additional_images:otherResults(first).map(item => item.dataUrl) });
   const server = await generateServerImage('primary','subject',true,signal);
   expect(otherResults(server)[0].mimeType).toBe('image/svg+xml');
+  const recovered = await recoverServerImage('recovery-fixture', signal);
+  expect(otherResults(recovered)).toEqual(otherResults(server));
+  expect(apiClient.post).toHaveBeenLastCalledWith('/private-models/server-images/recover', { ticket: 'recovery-fixture' }, expect.objectContaining({ signal }));
+});
+
+it('reports an accepted job without exposing its details, following links or repeating the POST', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(null, { status: 202 }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ output: { task_status: 'QUEUED', task_id: 'opaque' } })))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'pending', data: [{ b64_json: gifEncoded }] }), { status: 202 }));
+  vi.stubGlobal('fetch', fetcher);
+  for (let i = 0; i < 2; i++) {
+    const result = generateWorkImage(profile, 'synthetic', 'subject', signal);
+    await expect(result).rejects.toThrow('异步任务');
+    await expect(result).rejects.not.toThrow('opaque');
+    expect(fetcher).toHaveBeenCalledTimes(i + 1);
+  }
+  await expect(generateWorkImage(profile, 'synthetic', 'subject', signal)).resolves.toMatchObject({ mimeType: 'image/gif' });
+  expect(fetcher).toHaveBeenCalledTimes(3);
+});
+
+it('distinguishes expired downloads from a refused generation without exposing a signed address', async () => {
+  const fetcher = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ data: [{ url: 'https://cdn.example/asset?sig=opaque' }] })))
+    .mockResolvedValueOnce(new Response(null, { status: 410 }));
+  vi.stubGlobal('fetch', fetcher);
+  const result = generateWorkImage(profile, 'synthetic', 'subject', signal);
+  await expect(result).rejects.toThrow('已失效');
+  await expect(result).rejects.not.toThrow('opaque');
+  expect(fetcher.mock.calls.map(([, options]) => options.method)).toEqual(['POST', 'GET']);
 });

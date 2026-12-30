@@ -9,7 +9,8 @@ import { BarChart3, Download, Eye, FileUp, Play, RotateCcw, Trash2 } from 'lucid
 import { checkChart, parseChartCsv, renderChartSvg, MAX_CHART_SERIES, type ChartInput } from '@/officeTasks/chart';
 import { chartSvgToPng } from '@/officeTasks/chartImage';
 import { exportChartXlsx, parseFirstXlsxSheet, XLSX_MIME } from '@/officeTasks/xlsx';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
+import { connectionMode } from './useVisionChoice';
 import type { TaskStatus } from '@/types/workbench';
 import { ChartProofPanel } from './ChartProof';
 import { beginProof, restoreProof, type ChartProof } from '@/officeTasks/chartProof';
@@ -45,14 +46,20 @@ export function ChartTasks() {
   const requestId = useRef(crypto.randomUUID()), mounted = useRef(false), fileGeneration = useRef(0), fileInput = useRef<HTMLInputElement>(null);
   const reviewController = useRef<AbortController | null>(null);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; reviewController.current?.abort(); }; }, []);
+  const account = store.accountModel ?? store.standaloneVision;
   useEffect(() => {
-    if (!store.profiles?.some(profile => profile.id === reviewProfileId) && store.profiles?.length) setReviewProfileId(store.profiles[0].id);
-  }, [store.profiles, reviewProfileId]);
+    if (!reviewProfileId) setReviewProfileId(store.profiles[0]?.id ?? (account?.visionModel ? ACCOUNT_MODEL_ID : ''));
+  }, [store.profiles, reviewProfileId, account]);
   const tasks = store.taskRuns.filter(task => task.type === 'chart.generate');
   const task = tasks.find(item => item.id === selected) ?? tasks[0];
   const taskNavigation = useTaskNavigation(task?.id);
   const artifact = store.artifacts.find(item => item.taskId === task?.id && item.kind === 'svg');
-  const reviewProfile = store.profiles?.find(profile => profile.id === reviewProfileId);
+  const reviewProfile = reviewProfileId === ACCOUNT_MODEL_ID && account?.visionModel
+    ? { id: ACCOUNT_MODEL_ID, mode: 'relay' } : store.profiles.find(profile => profile.id === reviewProfileId);
+  useEffect(() => {
+    setAllowCloudReview(false);
+    reviewController.current?.abort();
+  }, [store.unlocked, account, store.profiles, reviewProfileId, artifact?.id]);
   const columns = useMemo(() => { try { return parseChartCsv(input.csv, true).headers; } catch { return []; } }, [input.csv]);
   const selectedValueColumns = input.valueColumns ?? [input.valueColumn];
   const savedData = useMemo(() => { try { return task?.chartInput ? checkChart(task.chartInput) : null; } catch { return null; } }, [task?.chartInput]);
@@ -71,8 +78,9 @@ export function ChartTasks() {
     setReviewing(true); setError(''); setNotice(''); setAllowCloudReview(false);
     try {
       const image = await chartSvgToPng(artifact.content, artifact.name, controller.signal);
+      if (controller.signal.aborted) return;
       await useWorkbenchStore.getState().reviewChartImage(task.id, artifact.id, reviewProfile.id, image, reviewProfile.mode !== 'local' && allowCloudReview, controller.signal);
-      if (mounted.current) setNotice('图表视觉审阅已加密保存。请以本地数值表为准复核数据。');
+      if (mounted.current && !controller.signal.aborted) setNotice('图表视觉审阅已加密保存。请以本地数值表为准复核数据。');
     } catch (e) {
       if (mounted.current && !controller.signal.aborted) setError(e instanceof Error ? e.message : '图表视觉审阅失败。');
     } finally {
@@ -152,9 +160,11 @@ export function ChartTasks() {
         {artifact && <ChartDownloads key={artifact.id} svg={artifact.content} name={artifact.name} title={task.title} sha256={artifact.sha256} chartInput={task.chartInput} />}
         {artifact && task.status === 'succeeded' && <section aria-label="图表视觉审阅" className="mt-5 border-t border-line pt-4">
           <h3 className="font-medium">图表视觉审阅</h3>
-          {!store.profiles?.length ? <p className="mt-2 text-sm text-ink-secondary">请先在模型连接中添加一个兼容的视觉模型。</p> : <div className="mt-3 grid gap-3 sm:max-w-2xl">
-            <label className="work-label">审阅模型<select aria-label="图表审阅模型" className="work-input" disabled={reviewing} value={reviewProfileId || store.profiles[0].id} onChange={event => { setReviewProfileId(event.target.value); setAllowCloudReview(false); }}>
-              {store.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.capabilities?.vision?.state === 'supported' ? '图片已验证' : profile.capabilities?.vision?.state === 'unsupported' ? '图片测试未通过' : '图片能力未验证'}</option>)}
+          {!account?.visionModel && !store.profiles.length ? <p className="mt-2 text-sm text-ink-secondary">请先在模型连接中添加一个兼容的视觉模型。</p> : <div className="mt-3 grid gap-3 sm:max-w-2xl">
+            <label className="work-label">审阅模型<select aria-label="图表审阅模型" className="work-input" disabled={reviewing} value={reviewProfileId} onChange={event => { setReviewProfileId(event.target.value); setAllowCloudReview(false); }}>
+              {reviewProfileId && !reviewProfile && <option value={reviewProfileId} disabled>此连接不可用，请重新选择</option>}
+              {account?.visionModel && <option value={ACCOUNT_MODEL_ID}>账号视觉模型 · {account.visionModel}</option>}
+              {store.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {connectionMode(profile.mode)} · {profile.capabilities?.vision?.state === 'supported' ? '图片已验证' : profile.capabilities?.vision?.state === 'unsupported' ? '图片测试未通过' : '图片能力未验证'}</option>)}
             </select></label>
             {['relay', 'direct'].includes(reviewProfile?.mode || '') && <label className="flex items-start gap-2 text-sm leading-6"><input className="mt-1" type="checkbox" disabled={reviewing} checked={allowCloudReview} onChange={event => setAllowCloudReview(event.target.checked)} />我允许本次将此图表图片发送给所选云端模型审阅</label>}
             <p className="text-xs text-ink-secondary">只发送当前 SVG 成果转换的 PNG 图片，不发送原始 CSV。模型可能计费；审阅意见不能验证图表中的精确数值。</p>

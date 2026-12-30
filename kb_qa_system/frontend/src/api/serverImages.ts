@@ -1,5 +1,5 @@
 import { apiClient } from '@/api/client';
-import { generatedImageFromDataUrl, receivedBatch } from '@/services/generatedImages';
+import { receivedBatch } from '@/services/generatedImages';
 import type { GeneratedWorkImage, WorkImage } from '@/types/workbench';
 import { imageSizeValue, validateImagePrompt, imageOutputFields, type ImageOutputOptions, type ImageSize } from '@/services/imageGeneration';
 import { imageReferenceData } from '@/services/imageRequest';
@@ -24,7 +24,7 @@ export class ImageRecovery extends Error {
 }
 export async function recoverServerImage(ticket: string, signal: AbortSignal) {
   const result = await apiClient.post<ServerImageResponse>('/private-models/server-images/recover', { ticket }, { signal, cache: 'no-store', redirect: 'error' });
-  return generatedImageFromDataUrl(result.data_url, 'server-generated-image.png');
+  return receivedBatch(result, 'server-generated-image.png');
 }
 
 export async function generateServerImage(endpointId: string, prompt: string, consent: boolean, signal: AbortSignal, size?: ImageSize, references?: WorkImage[], output?: ImageOutputOptions, fallbackId?: string, actualModel?: (model: string) => void): Promise<GeneratedWorkImage> {

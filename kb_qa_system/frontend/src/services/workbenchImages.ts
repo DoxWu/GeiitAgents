@@ -54,7 +54,11 @@ export function validateGeneratedWorkImage(image: WorkImage): void {
   validateImage(image, MAX_GENERATED_IMAGE_BYTES);
 }
 
-export function downloadGeneratedWorkImage(image: GeneratedWorkImage): void {
+export function imageByteLabel(bytes: number) {
+  if (bytes < 1024) return bytes + ' B';
+  return bytes < 1024 ** 2 ? (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1024 ** 2).toFixed(2) + ' MiB';
+}
+function downloadData(image: GeneratedWorkImage, index?: number) {
   validateGeneratedImageAsset(image);
   const encoded = image.dataUrl.slice(image.dataUrl.indexOf(',') + 1);
   const bytes = decodeBase64(encoded);
@@ -63,10 +67,13 @@ export function downloadGeneratedWorkImage(image: GeneratedWorkImage): void {
     .replace(/\.(?:png|jpe?g|webp|svg|gif)$/i, '')
     .replace(/[. ]+$/g, '')
     .slice(0, 200) || 'generated-image';
-  const blobUrl = URL.createObjectURL(new Blob([bytes], { type: image.mimeType }));
+  return { bytes, fileName: (index === undefined ? '' : String(index + 1).padStart(2, '0') + '-') + baseName + '.' + extension };
+}
+function saveBlob(blob: Blob, name: string) {
+  const blobUrl = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = blobUrl;
-  link.download = `${baseName}.${extension}`;
+  link.download = name;
   link.hidden = true;
   try {
     document.body.append(link);
@@ -75,6 +82,23 @@ export function downloadGeneratedWorkImage(image: GeneratedWorkImage): void {
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   }
+}
+
+export function downloadGeneratedWorkImage(image: GeneratedWorkImage, index?: number): void {
+  const { bytes, fileName } = downloadData(image, index);
+  saveBlob(new Blob([bytes], { type: image.mimeType }), fileName);
+}
+
+export async function downloadImageBatch(images: GeneratedWorkImage[], current: () => boolean) {
+  const { default: Zip } = await import('jszip');
+  if (!current()) return;
+  const zip = new Zip();
+  for (const [i, image] of images.entries()) {
+    const { bytes, fileName } = downloadData(image, i);
+    zip.file(fileName, bytes);
+  }
+  const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+  if (current()) saveBlob(blob, 'generated-images.zip');
 }
 
 export function workImageFromDataUrl(dataUrl: string, name: string): WorkImage {
@@ -97,30 +121,60 @@ export function workImageFromBase64(encoded: string, name: string): WorkImage {
 }
 
 
-/** Only the selected vision inputs are resized; source bytes never change. */
-export async function visionCopies(images: WorkImage[]) {
+/** Cache only against live originals, never persist a reduced copy in the library. */
+const previews = new WeakMap<WorkImage, Map<string, Promise<WorkImage>>>();
+export function inputBudget(count: number) {
+  return Math.min(MAX_WORK_IMAGE_BYTES, Math.floor(MAX_CONVERSATION_IMAGE_BYTES / Math.max(1, count)));
+}
+
+async function fitImage(image: WorkImage, budget: number, editing: boolean) {
+  const source = new Image();
+  source.src = image.dataUrl;
+  try { await source.decode(); } catch { throw new Error(image.name + ' 无法在本机读取，请换图或移除该图片。'); }
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('无法创建图片副本，请移除或替换此图。');
+  try {
+    let previous = 0;
+    const edges = editing ? [4096, 3072, 2400, 1920, 1600, 1280, 960, 640, 384] : [1600, 1280, 960, 640, 384];
+    const preserveAlpha = editing && image.mimeType !== 'image/jpeg';
+    for (const edge of edges) {
+      const longest = Math.max(source.naturalWidth, source.naturalHeight);
+      const size = Math.min(edge, longest);
+      if (size === previous) continue;
+      previous = size;
+      canvas.width = Math.max(1, Math.round(source.naturalWidth * size / longest));
+      canvas.height = Math.max(1, Math.round(source.naturalHeight * size / longest));
+      if (!preserveAlpha) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, preserveAlpha ? 'image/webp' : 'image/jpeg', .86));
+      if (!blob || blob.size > budget) continue;
+      const suffix = blob.type === 'image/jpeg' ? 'jpg' : blob.type.slice(6);
+      const name = image.name.slice(0, 210) + '-' + canvas.width + 'x' + canvas.height + '.' + suffix;
+      return workImageFromBase64(encodeBase64(new Uint8Array(await blob.arrayBuffer())), name);
+    }
+    throw new Error(image.name + ' 的副本仍过大，请换图或移除该图片。');
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
+/** Editing transmits all selected references; only vision requests may select a subset. */
+export async function visionCopies(images: WorkImage[], editing = false) {
+  if (editing && images.length > 2) throw new Error('生图最多可发送2张参考图片。');
   const selected = images.slice(0, MAX_IMAGES_PER_MESSAGE);
-  const budget = Math.min(MAX_WORK_IMAGE_BYTES, Math.floor(MAX_CONVERSATION_IMAGE_BYTES / Math.max(1, selected.length)));
+  const budget = inputBudget(selected.length);
   const copies: WorkImage[] = [];
-  for (const [index, image] of selected.entries()) {
+  for (const image of selected) {
     validateGeneratedWorkImage(image);
     if (image.bytes <= budget) { copies.push(image); continue; }
-    const source = new Image(); source.src = image.dataUrl;
-    try { await source.decode(); } catch { throw new Error(image.name + ' 无法缩放，请换图或选仅文字。'); }
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('无法创建视觉副本，请选择仅文字。');
-    for (const edge of [1600, 1280, 960, 640, 384]) {
-      const scale = Math.min(1, edge / Math.max(source.naturalWidth, source.naturalHeight));
-      canvas.width = Math.max(1, Math.round(source.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(source.naturalHeight * scale));
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
-      const copy = workImageFromDataUrl(canvas.toDataURL('image/jpeg', .86), image.name.slice(0, 215) + '-' + canvas.width + 'x' + canvas.height + '.jpg');
-      if (copy.bytes <= budget) { copies.push(copy); break; }
+    const cache = previews.get(image) ?? new Map<string, Promise<WorkImage>>();
+    const key = (editing ? 'edit:' : 'vision:') + budget;
+    if (!cache.has(key)) {
+      previews.set(image, cache);
+      cache.set(key, fitImage(image, budget, editing).catch(e => { cache.delete(key); throw e; }));
     }
-    canvas.width = canvas.height = 0;
-    if (copies.length <= index) throw new Error('视觉副本仍过大，请选择仅文字。');
+    copies.push(await cache.get(key)!);
   }
   return copies;
 }

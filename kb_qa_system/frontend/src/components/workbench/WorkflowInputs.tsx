@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FileUp, X } from 'lucide-react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { studioPictures } from '@/officeTasks/composition';
 import type { GeneratedWorkImage, WorkImage } from '@/types/workbench';
 import { NODE_LABELS, type WorkflowDefinition, type WorkflowInput, type WorkflowNode } from '@/workflows/definition';
 import { acceptFiles, fileName, isFileNode, readWorkflowFile, validateInputFiles, type InputFileKind, type WorkflowFile } from '@/workflows/inputFiles';
 import { Hint } from './Hint';
+import { ImagePreflight } from './ImagePreflight';
+import { useImagePreflight } from '@/hooks/useImagePreflight';
 
 type Slot = WorkflowNode & { kind: InputFileKind };
 type Option = { label: string; file: WorkflowFile };
@@ -18,10 +21,7 @@ function choices(node: Slot, store: Library) {
     }
   }
   if (node.kind === 'input_image') {
-    for (const task of store.imageTasks ?? []) {
-      picture('生图 · ' + task.name, task.draft.result);
-      for (const version of task.versions ?? []) picture(task.name + ' · ' + new Date(version.createdAt).toLocaleString(), version.image);
-    }
+    for (const item of studioPictures(store.imageTasks ?? [])) picture('生图 · ' + item.name, item.image);
   }
   if (node.kind === 'input_document') {
     for (const ref of store.referenceDocuments ?? []) options.push({ label: '资料 · ' + ref.name, file: { nodeId, kind: node.kind, name: ref.name, content: ref.content } });
@@ -93,6 +93,14 @@ function InputSlot({ node, file, change }: { node: Slot; file?: WorkflowFile; ch
   </div>;
 }
 
+function StepImages({ title, images }: { title: string; images: WorkImage[] }) {
+  const plan = useImagePreflight(images);
+  return <div className="grid min-w-0 gap-1 text-xs">
+    <span>{title} · 按连线顺序预估，仅执行到的分支会发送</span>
+    {images.length > 3 ? <p className="text-danger">每个模型步骤最多 3 张图片，请拆分步骤。</p> : <ImagePreflight plan={plan} />}
+  </div>;
+}
+
 export function WorkflowInputs({ graph, input, change }: { graph: WorkflowDefinition; input: WorkflowInput; change: Change }) {
   const nodes = graph.nodes.filter(isFileNode);
   if (!nodes.length) return null;
@@ -101,5 +109,12 @@ export function WorkflowInputs({ graph, input, change }: { graph: WorkflowDefini
       <Hint label="工作流输入文件">文件按连线交给下游步骤。保存、导出和分享模板不包含这些附件。运行记录和触发器会在本机加密保存所选图片、提取的正文和表格快照。更换文件后请重新保存需要更新的触发器。</Hint>
     </div>
     <div className="grid min-w-0 gap-3 lg:grid-cols-2">{nodes.map(node => <InputSlot key={node.id} node={node} file={input.files?.find(file => file.nodeId === node.id)} change={change} />)}</div>
+    {graph.nodes.filter(node => ['generate_document', 'loop'].includes(node.kind)).map(node => {
+      const images = graph.edges.filter(edge => edge.to === node.id).flatMap(edge => {
+        const file = input.files?.find(f => f.nodeId === edge.from);
+        return file?.kind === 'input_image' ? [file.image] : [];
+      });
+      return images.length ? <StepImages key={node.id} title={node.title} images={images} /> : null;
+    })}
   </section>;
 }

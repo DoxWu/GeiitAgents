@@ -21,6 +21,8 @@ export interface DocumentTaskInput {
   sourceContent?: string;
   referenceImages?: WorkImage[];
   textOnly?: boolean;
+  /** Opt in for this invocation only. Do not persist in templates or resume inputs. */
+  accountVision?: string;
 }
 
 export type DocumentOutputFormat = 'markdown' | 'html' | 'docx' | 'pptx' | 'xlsx' | 'xls';

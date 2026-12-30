@@ -226,8 +226,10 @@ async def complete_stream(request: Request):
 
 @router.get("/account", dependencies=[Depends(rate_limit("account_model_status", per_minute=60))])
 async def account_status(user: ActiveUser):
-    result = await account_model_status() if can_use_account_model(user) else {"available": False}
-    if result.get('available') and (vision := account_vision_name()):
+    if not can_use_account_model(user):
+        return JSONResponse({"available": False}, headers=NO_STORE)
+    result = await account_model_status()
+    if vision := account_vision_name():
         result = {**result, 'vision_model': vision}
     return JSONResponse(result, headers=NO_STORE)
 

@@ -1,4 +1,4 @@
-import { MAX_VAULT_IMAGE_BYTES, validateWorkImage } from '@/services/workbenchImages';
+import { MAX_VAULT_IMAGE_BYTES, validateGeneratedWorkImage } from '@/services/workbenchImages';
 import { validateGeneratedImageAsset } from '@/services/generatedImages';
 import type { GeneratedWorkImage, WorkImage } from '@/types/workbench';
 import { imageOutputFields, imageSizeValue, validateImagePrompt, type ImageOutputOptions, type ImageSize } from '@/services/imageGeneration';
@@ -10,30 +10,82 @@ export const LEGACY_IMAGE_CANVAS: ImageCanvas = { width: 1536, height: 864, back
 export interface AnimationBrief { action: string; motion: string; loop: 'seamless' | 'pingpong' | 'once' }
 export const DEFAULT_ANIMATION: AnimationBrief = { action: '主体轻轻上下漂浮，完成一次自然眨眼后回到起始姿态', motion: '缓慢、平滑，固定镜头和背景', loop: 'seamless' };
 export interface ImageStudioDraft { prompt: string; finalPrompt?: string; shapes: CompositionShape[]; references: WorkImage[]; canvas?: ImageCanvas; result?: GeneratedWorkImage; output?: ImageOutputOptions; animation?: AnimationBrief }
-export interface ImageReceipt { model: string; prompt: string; createdAt: string }
-export interface ImageStudioTask { receipt?: ImageReceipt; versions?: Array<ImageReceipt & { image: GeneratedWorkImage }>; id: string; name: string; updatedAt: string; draft: ImageStudioDraft }
+// Keep the first image in its original slot so single-image vaults need no migration.
+export interface ImageRequestInfo {
+  connection: string;
+  size: string;
+  format: ImageOutputOptions['format'];
+  references: number;
+  recovered?: boolean;
+}
+export interface ImageReceipt { model: string; prompt: string; createdAt: string; additionalImages?: GeneratedWorkImage[]; request?: ImageRequestInfo }
+export interface ImageStudioTask { receipt?: ImageReceipt; pendingSince?: string; versions?: Array<ImageReceipt & { image: GeneratedWorkImage }>; id: string; name: string; updatedAt: string; draft: ImageStudioDraft }
+export function batchImages(first?: GeneratedWorkImage, receipt?: ImageReceipt) {
+  return first ? [first, ...(receipt?.additionalImages ?? [])] : [];
+}
+export function removeStudioResult(task: ImageStudioTask, version: number, index?: number): ImageStudioTask {
+  const versions = [...(task.versions ?? [])];
+  const record = version ? versions[version - 1] : task.receipt;
+  const first = version ? versions[version - 1]?.image : task.draft.result;
+  const batch = batchImages(first, record);
+  if (!batch.length || (index !== undefined && !batch[index])) throw new Error('图片已变化，请重新选择。');
+  const [image, ...additionalImages] = index === undefined ? [] : batch.filter((_, i) => i !== index);
+  const remaining = record && image ? { ...record, additionalImages: additionalImages.length ? additionalImages : undefined } : undefined;
+  if (version) {
+    if (remaining) versions[version - 1] = { ...remaining, image };
+    else versions.splice(version - 1, 1);
+  }
+  return { ...task, updatedAt: new Date().toISOString(), versions, ...(version === 0 && {
+    draft: { ...task.draft, result: image }, receipt: remaining,
+  }) };
+}
+export function studioPictures(tasks: ImageStudioTask[]) {
+  return tasks.flatMap(task => [batchImages(task.draft.result, task.receipt), ...(task.versions ?? []).map(v => batchImages(v.image, v))]
+    .flatMap((batch, v) => batch.flatMap((image, i) => {
+      if (image.mimeType === 'image/svg+xml' || image.mimeType === 'image/gif') return [];
+      const name = task.name + (v ? ' · 历史 ' + v : '') + (batch.length > 1 ? ' · 图 ' + (i + 1) : '');
+      return [{ id: task.id + ':' + v + ':' + i, image: image as WorkImage, name }];
+    })));
+}
+
+function validateReceipt(item: ImageReceipt, first?: GeneratedWorkImage, historical = false) {
+  if (!item || typeof item !== 'object' || !first
+    || Object.keys(item).some(k => !(historical && k === 'image') && !['model','prompt','createdAt','additionalImages','request'].includes(k))
+    || typeof item.model !== 'string' || item.model.length > 300 || typeof item.prompt !== 'string' || item.prompt.length > 6000
+    || typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) throw new Error('生图历史信息无效。');
+  if (historical) validateGeneratedImageAsset(first);
+  const r = item.request;
+  if (r !== undefined && (!r || typeof r !== 'object' || Object.keys(r).some(k => !['connection','size','format','references','recovered'].includes(k))
+    || typeof r.connection !== 'string' || !/^[a-f0-9]{64}$/.test(r.connection)
+    || typeof r.size !== 'string' || !/^(?:auto|\d{3,4}x\d{3,4})$/.test(r.size)
+    || !['png','svg','gif'].includes(r.format) || ![0,1,2].includes(r.references)
+    || r.recovered !== undefined && typeof r.recovered !== 'boolean')) throw new Error('生图请求信息无效。');
+  if (item.additionalImages !== undefined) {
+    if (!Array.isArray(item.additionalImages) || item.additionalImages.length > 7) throw new Error('每批最多保存 8 张生成图片。');
+    for (const image of item.additionalImages) validateGeneratedImageAsset(image);
+  }
+}
 export function validateImageTasks(value: unknown): ImageStudioTask[] {
   if (!Array.isArray(value) || value.length > 50) throw new Error('最多保存50个图片任务。');
   const ids = new Set<string>();
   for (const task of value) {
-    if (!task || typeof task !== 'object' || Object.keys(task).some(k => !['id', 'name', 'updatedAt', 'draft', 'versions', 'receipt'].includes(k))
+    if (!task || typeof task !== 'object' || Object.keys(task).some(k => !['id', 'name', 'updatedAt', 'draft', 'versions', 'receipt', 'pendingSince'].includes(k))
+      || task.pendingSince !== undefined && (typeof task.pendingSince !== 'string' || !Number.isFinite(Date.parse(task.pendingSince)))
       || typeof task.id !== 'string' || !task.id || task.id.length > 100 || ids.has(task.id)
       || typeof task.name !== 'string' || !task.name.trim() || task.name.length > 100
       || typeof task.updatedAt !== 'string' || !Number.isFinite(Date.parse(task.updatedAt))) throw new Error('图片任务无效。');
     if (task.versions !== undefined && (!Array.isArray(task.versions) || task.versions.length > 10)) throw new Error('历史图片版本无效。');
-    for (const item of [...(task.versions ?? []), ...(task.receipt ? [task.receipt] : [])]) {
-      if (!item || Object.keys(item).some(k => !['image','model','prompt','createdAt'].includes(k)) || typeof item.model !== 'string' || item.model.length > 300 || typeof item.prompt !== 'string' || item.prompt.length > 6000 || typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) throw new Error('生图历史信息无效。');
-      if (item !== task.receipt) validateGeneratedImageAsset(item.image);
-      else if ('image' in item) throw new Error('生图记录无效。');
-    }
-    validateImageStudio(task.draft); ids.add(task.id);
+    for (const item of task.versions ?? []) validateReceipt(item, item?.image, true);
+    if (task.receipt !== undefined) validateReceipt(task.receipt, task.draft?.result);
+    checkImageStudio(task.draft); ids.add(task.id);
   }
   return structuredClone(value);
 }
 export function imageStudioBytes(data: { imageDraft?: ImageStudioDraft | null; imageTasks?: ImageStudioTask[] }): number {
   return [...(data.imageDraft ? [data.imageDraft] : []), ...(data.imageTasks ?? []).map(task => task.draft)]
     .flatMap(draft => [...draft.references, ...(draft.result ? [draft.result] : [])]).reduce((sum, image) => sum + image.bytes, 0)
-    + (data.imageTasks ?? []).flatMap(task => task.versions ?? []).reduce((n, v) => n + v.image.bytes, 0);
+    + (data.imageTasks ?? []).flatMap(task => [...(task.receipt?.additionalImages ?? []),
+      ...(task.versions ?? []).flatMap(v => batchImages(v.image, v))]).reduce((n, image) => n + image.bytes, 0);
 }
 export function imageCanvas(value?: ImageCanvas): ImageCanvas {
   const canvas = value ?? LEGACY_IMAGE_CANVAS;
@@ -60,7 +112,7 @@ export function validateShapes(value: unknown): CompositionShape[] {
   }
   return structuredClone(value);
 }
-export function validateImageStudio(value: unknown): ImageStudioDraft {
+function checkImageStudio(value: unknown): ImageStudioDraft {
   const d = value as ImageStudioDraft;
   if (!d || typeof d !== 'object' || Object.keys(d).some(k => !['prompt','finalPrompt','shapes','references','canvas','result','output','animation'].includes(k)) || typeof d.prompt !== 'string' || d.prompt.length > 1000 || d.finalPrompt !== undefined && (typeof d.finalPrompt !== 'string' || d.finalPrompt.length > 6000) || !Array.isArray(d.references) || d.references.length > 2) throw new Error('图片草稿无效。');
   if (d.output) {
@@ -69,9 +121,13 @@ export function validateImageStudio(value: unknown): ImageStudioDraft {
   }
   if (d.animation && (Object.keys(d.animation).some(key => !['action','motion','loop'].includes(key)) || typeof d.animation.action !== 'string' || d.animation.action.length > 500 || typeof d.animation.motion !== 'string' || d.animation.motion.length > 300 || !['seamless','pingpong','once'].includes(d.animation.loop))) throw new Error('动画描述无效。');
   imageCanvas(d.canvas);
-  validateShapes(d.shapes); d.references.forEach(validateWorkImage); if (d.result) validateGeneratedImageAsset(d.result);
-  if ([...d.references, ...(d.result ? [d.result] : [])].reduce((n,i) => n+i.bytes,0) > MAX_VAULT_IMAGE_BYTES) throw new Error('图片草稿素材总量超过128 MiB。');
-  return structuredClone(d);
+  validateShapes(d.shapes); d.references.forEach(validateGeneratedWorkImage); if (d.result) validateGeneratedImageAsset(d.result);
+  const originals = new Map([...d.references, ...(d.result ? [d.result] : [])].map(i => [i.dataUrl, i.bytes]));
+  if ([...originals.values()].reduce((n, bytes) => n + bytes, 0) > MAX_VAULT_IMAGE_BYTES) throw new Error('图片草稿素材总量超过128 MiB。');
+  return d;
+}
+export function validateImageStudio(value: unknown): ImageStudioDraft {
+  return structuredClone(checkImageStudio(value));
 }
 export function compositionPrompt(draft: ImageStudioDraft, prompt = draft.prompt): string {
   const canvas = imageCanvas(draft.canvas);

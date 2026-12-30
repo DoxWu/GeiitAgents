@@ -165,7 +165,7 @@ export async function validateVaultBackup(value: unknown): Promise<VaultData> {
         }
       }
       if ((t.type === 'workflow.run') !== Boolean(t.workflow)) fail();
-      if (t.chartReview && (t.type !== 'chart.generate' || !data.profiles.some(profile => profile.id === t.chartReview!.profileId)
+      if (t.chartReview && (t.type !== 'chart.generate' || t.chartReview.profileId !== '$account' && !data.profiles.some(profile => profile.id === t.chartReview!.profileId)
         || !t.artifactIds.some(artifactId => artifacts.get(artifactId)?.sha256 === t.chartReview!.artifactSha256))) fail();
       const recordedPlans = t.toolRunIds.some(id => {
         const step = tools.get(id);

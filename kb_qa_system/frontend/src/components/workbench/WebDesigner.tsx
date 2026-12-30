@@ -1,10 +1,13 @@
+import { useVisionChoice } from './useVisionChoice';
+import { ImagePreflight } from './ImagePreflight';
+import { useImagePreflight } from '@/hooks/useImagePreflight';
 import { StudioLibrary } from './StudioLibrary';
 import { useProject } from './ProjectPicker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, ImagePlus, Loader2, Play, RotateCcw, Trash2 } from 'lucide-react';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
 import { useAuthStore } from '@/store/authStore';
-import { readWorkImages } from '@/services/workbenchImages';
+import { useImageIntake } from '@/hooks/useImageIntake';
 import type { WorkImage } from '@/types/workbench';
 import { generatedHtmlDocument } from '@/officeTasks/html';
 import { WebPagePreview } from './WebPagePreview';
@@ -76,6 +79,7 @@ export function WebDesigner() {
   const [consent, setConsent] = useState(false);
   const [view, setView] = useState<'canvas' | 'result' | 'code'>('canvas');
   const [textOnly, setTextOnly] = useState(false);
+  const plan = useImagePreflight(images, textOnly ? 'text' : 'vision');
   const [busy, setBusy] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState('');
   const [error, setError] = useState('');
@@ -84,7 +88,8 @@ export function WebDesigner() {
   const task = tasks.find(item => item.id === selectedTaskId) ?? tasks[0];
   const artifact = task?.artifactIds.map(id => store.artifacts.find(item => item.id === id)).find(item => item?.kind === 'markdown');
   const cloud = profileId === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(store.profiles.find(item => item.id === profileId)?.mode || '');
-  const imageSupport = store.profiles.find(item => item.id === profileId)?.capabilities?.vision?.state;
+  const vision = useVisionChoice(profileId, plan.sources.length > 0, setConsent);
+
   const generatedHtml = useMemo(() => {
     if (!artifact) return null;
     try { return generatedHtmlDocument(artifact.content, task?.referenceImages ?? []); } catch { return null; }
@@ -106,14 +111,13 @@ export function WebDesigner() {
     setComponents(current => current.map(item => item.id === id ? { ...item, ...changes } : item));
   }
 
-  async function selectImages(files: FileList | null) {
-    try {
-      if (!files?.length) return;
-      const next = [...images, ...await readWorkImages(Array.from(files), true)];
-      if (next.length > 50 || next.reduce((n, item) => n + item.bytes, 0) > 128 * 1024 * 1024) throw new Error('网页最多 50 张原图，合计 128 MiB。');
-      setImages(next); setError('');
+  const intake = useImageIntake(project.id, addImages, setError);
+  function addImages(incoming: WorkImage[]) {
+    const next = [...images, ...incoming];
+    if (next.length > 50 || next.reduce((n, item) => n + item.bytes, 0) > 128 * 1024 * 1024) {
+      setError('网页最多 50 张原图，合计 128 MiB。'); return;
     }
-    catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法读取。'); }
+    setConsent(false); setImages(next); setError('');
   }
   function toggleEffect(id: EffectId) {
     setSelectedEffects(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
@@ -137,7 +141,7 @@ export function WebDesigner() {
     } catch { setError('无法读取已保存的设计设置。'); }
   }
   async function generate(event: React.FormEvent) {
-    event.preventDefault(); if (busy || !profileId) return;
+    event.preventDefault(); if (vision.blocked || !plan.copies || intake.reading || busy || !profileId) return;
     setBusy(true); setError(''); setNotice(''); setConsent(false);
     const design = {
       layout,
@@ -157,7 +161,7 @@ export function WebDesigner() {
     ].join('\n');
     const spec = JSON.stringify(design, null, 2);
     const prior = new Set(store.taskRuns.map(item => item.id));
-    const pending = store.startDocumentTask(profileId, { title: `网页设计：${pageName.trim() || '新网页'}`, instruction, outputFormat: 'html', sourceName: 'web-design-spec.json', sourceContent: spec, referenceImages: images, textOnly }, consent);
+    const pending = store.startDocumentTask(profileId, { ...vision.input, title: `网页设计：${pageName.trim() || '新网页'}`, instruction, outputFormat: 'html', sourceName: 'web-design-spec.json', sourceContent: spec, referenceImages: images, textOnly }, consent);
     queueMicrotask(() => {
       const created = useWorkbenchStore.getState().taskRuns.find(item => !prior.has(item.id));
       if (created) setSelectedTaskId(created.id);
@@ -194,17 +198,19 @@ export function WebDesigner() {
         <fieldset className="grid gap-3"><legend className="text-sm font-medium">页面配色</legend><div className="grid grid-cols-2 gap-3">{([['primary', '主色'], ['secondary', '副色'], ['background', '页面底色'], ['text', '文字'], ['surface', '内容底色'], ['button', '按钮']] as const).map(([key, label]) => <label key={key} className="flex items-center gap-2 text-sm"><input aria-label={label} type="color" value={colors[key]} onChange={event => setColors(current => ({ ...current, [key]: event.target.value }))} className="h-9 w-11 cursor-pointer border-0 bg-transparent p-0" /><span>{label}</span><code className="ml-auto text-xs text-ink-secondary">{colors[key]}</code></label>)}</div></fieldset>
         <fieldset className="grid gap-2"><legend className="text-sm font-medium">滚动效果</legend><div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{effects.map(item => <label key={item.id} className="flex items-center gap-2 border border-line px-2 py-2 text-sm"><input type="checkbox" checked={selectedEffects.includes(item.id)} onChange={() => toggleEffect(item.id)} />{item.label}</label>)}</div><label className="work-label mt-1">动画示例<select aria-label="动画示例" className="work-input" value={demoEffect} onChange={event => setDemoEffect(event.target.value as EffectId)}>{effects.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label><Demo effect={demoEffect} /></fieldset>
         <label className="work-label">示例文字<textarea className="work-input min-h-24 resize-y" maxLength={10000} value={sampleText} onChange={event => setSampleText(event.target.value)} /></label>
-        <ImageGenerator contextKey={task?.id ?? 'new-web-design'} disabled={busy} onImage={image => { try { const next = [...images, image]; if (next.length > 50 || next.reduce((sum, item) => sum + item.bytes, 0) > 128 * 1024 * 1024) throw new Error('网页最多 50 张原图，合计 128 MiB。'); setImages(next); } catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法使用。'); } }} />
-        <StudioLibrary disabled={busy} onImage={image => { try { const next = [...images, image]; if (next.length > 50 || next.reduce((sum, item) => sum + item.bytes, 0) > 128 * 1024 * 1024) throw new Error('网页最多 50 张原图，合计 128 MiB。'); setImages(next); } catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法使用。'); } }} />
-        <section className="grid gap-2" aria-label="网页图片素材"><div className="flex items-center justify-between"><span className="text-sm font-medium">图片素材</span><button type="button" className="work-command" disabled={busy} onClick={() => fileInput.current?.click()}><ImagePlus size={16} />添加图片</button><input ref={fileInput} hidden type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="选择网页图片" onChange={event => { void selectImages(event.currentTarget.files); event.currentTarget.value = ''; }} /></div>
+        <ImageGenerator contextKey={project.id} disabled={busy || intake.reading || images.length >= 50} onImage={image => addImages([image])} />
+        <StudioLibrary disabled={busy || intake.reading || images.length >= 50} onImage={image => addImages([image])} />
+        <section className="grid gap-2" aria-label="网页图片素材"><div className="flex items-center justify-between"><span className="text-sm font-medium">图片素材</span><button type="button" className="work-command" disabled={busy || intake.reading || images.length >= 50} onClick={() => fileInput.current?.click()}><ImagePlus size={16} />添加图片</button><input ref={fileInput} hidden type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="选择网页图片" onChange={event => { setConsent(false); void intake.open(event.currentTarget, 50 - images.length); }} /></div>
           {images.length > 0 && <div className="flex flex-wrap gap-2">{images.map((image, index) => <figure key={index} className="relative w-24 border border-line p-1"><img className="h-16 w-full object-cover" src={image.dataUrl} alt={image.name} /><figcaption className="truncate text-xs" title={image.name}>{image.name}</figcaption><button type="button" className="work-icon absolute right-1 top-1 bg-surface" title={`移除 ${image.name}`} aria-label={`移除 ${image.name}`} onClick={() => { setImages(current => current.filter((_, i) => i !== index)); setComponents(current => current.map(c => c.imageIndex === undefined || c.imageIndex < index ? c : { ...c, imageIndex: c.imageIndex === index ? undefined : c.imageIndex - 1 })); }}><Trash2 size={14} /></button></figure>)}</div>}
           <p className="text-xs text-ink-secondary">原图保留在本机用于离线网页；模型最多接收前 3 张的视觉副本。</p><label className="text-sm"><input type="checkbox" checked={textOnly} onChange={e => setTextOnly(e.target.checked)} /> 只发送文字和素材清单</label>
-          {images.length > 0 && imageSupport !== 'supported' && <p className="text-xs text-ink-secondary">当前连接的视觉能力尚未验证或不支持，模型可能无法理解图片内容；可在模型连接页运行视觉测试。</p>}
+          {intake.reading ? <p role="status" className="text-xs">正在读取网页图片…</p> : <ImagePreflight plan={plan} />}
+
         </section>
-        <label className="work-label">网页生成模型<select aria-label="网页生成模型" className="work-input" required value={profileId} onChange={event => { setProfileId(event.target.value); setConsent(false); }}><option value="">请选择模型</option>{store.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.model}</option>)}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>
-        {cloud && <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={consent} onChange={event => setConsent(event.target.checked)} /><span>允许本次将需求、样例文字、颜色设置和所选图片发送给云端模型；可能产生费用。</span></label>}
+        <label className="work-label">网页生成模型<select aria-label="网页生成模型" className="work-input" required value={profileId} onChange={event => { setProfileId(event.target.value); setConsent(false); }}><option value="">请选择模型</option>{store.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.model}</option>)}{vision.option}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>
+        {vision.control}
+        {!vision.blocked && cloud && <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" disabled={intake.reading || !plan.copies} checked={consent} onChange={event => setConsent(event.target.checked)} /><span>允许本次将需求、样例文字、颜色设置{plan.sources.length > 0 ? '和上述图片内容' : ''}发送给云端模型；可能产生费用。</span></label>}
         {profileId && store.profiles.find(item => item.id === profileId)?.mode === 'local' && <p className="text-xs text-ink-secondary">请求发送到已配置的本机模型地址；其背后的服务是否离线取决于你的设置。</p>}
-        <button type="submit" className="work-command justify-self-start bg-brand text-white" disabled={busy || !profileId || !brief.trim() || cloud && !consent}><Play size={16} />{busy ? <><Loader2 size={15} className="animate-spin" />正在生成</> : '生成网页代码'}</button>
+        <button type="submit" className="work-command justify-self-start bg-brand text-white" disabled={!plan.copies || intake.reading || busy || vision.blocked || !profileId || !brief.trim() || cloud && !consent}><Play size={16} />{busy ? <><Loader2 size={15} className="animate-spin" />正在生成</> : '生成网页代码'}</button>
       </form>
       <section className="grid min-w-0 content-start gap-3" aria-label="网页预览与代码">
         <div className="flex items-center gap-2 border-b border-line pb-2"><h2 className="min-w-0 flex-1 text-sm font-semibold">{view === 'canvas' ? '设计画布' : view === 'code' ? '代码' : '生成结果预览'}</h2>{generatedHtml && <button type="button" className="work-command" onClick={() => downloadHtml(generatedHtml, `${pageName.replace(/[<>:"/\\|?*]/g, '_') || 'web-page'}.html`)}><Download size={15} />下载 HTML</button>}</div>

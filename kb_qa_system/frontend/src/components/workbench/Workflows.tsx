@@ -79,19 +79,22 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
     window.addEventListener('beforeunload', warn);
     return () => { mounted.current = false; window.removeEventListener('beforeunload', warn); };
   }, []);
-  const chosen = profileId || store.profiles[0]?.id || (store.accountModel ? ACCOUNT_MODEL_ID : '');
+  const account = store.accountModel ?? store.standaloneVision;
+  const accountOption = store.accountModel ? <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>
+    : store.standaloneVision ? <option value={ACCOUNT_MODEL_ID}>账号视觉模型 · {store.standaloneVision.visionModel}（仅图文）</option> : null;
+  const chosen = profileId || store.profiles[0]?.id || (account ? ACCOUNT_MODEL_ID : '');
   const usesModel = draft.nodes.some(isWorkflowModelNode);
   const missingFiles = draft.nodes.filter(isFileNode).filter(node => !input.files?.some(f => f.nodeId === node.id && f.kind === node.kind));
   const routeId = (node: WorkflowNode) => node.profileId || chosen;
   const routes = draft.nodes.filter(isWorkflowModelNode).map(n => {
     const id = routeId(n), profile = store.profiles.find(p => p.id === id);
     const vision = fileInputs(draft, n.id).some(source => source.kind === 'input_image');
-    const model = id === ACCOUNT_MODEL_ID ? (vision ? store.accountModel?.visionModel : store.accountModel?.model) : profile?.model;
+    const model = id === ACCOUNT_MODEL_ID ? (vision ? account?.visionModel : store.accountModel?.model) : profile?.model;
     const label = id === ACCOUNT_MODEL_ID ? '账号云端' : profile ? profile.name + (profile.mode === 'local' ? ' · 本机' : profile.mode === 'direct' ? ' · 直连' : ' · 中转') : '';
     return { nodeId: n.id, id, profile, vision, destination: model ? label + ' · ' + model : undefined };
   });
   const cloud = draft.nodes.some(n => n.agent?.capabilities?.some(r => r.kind === 'mcp')) || routes.some(({ id, profile }) => id === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(profile?.mode || ''));
-  const signature = JSON.stringify([routes, store.accountModel]);
+  const signature = JSON.stringify([routes, account]);
   useEffect(() => { setConsent(false); setScheduleConsent({}); setResumeConsent(false); }, [signature, active, currentUser, store.profiles]);
   const node = draft.nodes.find(n => n.id === selected);
   const inputs = node ? fileInputs(draft, node.id) : [];
@@ -131,7 +134,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
     const id = n.profileId || run.profileId;
     return id === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(store.profiles.find(p => p.id === id)?.mode || '');
   }));
-  const resumeSignature = JSON.stringify([run?.id, run?.workflow?.definition, run?.profileId, store.profiles, store.accountModel]);
+  const resumeSignature = JSON.stringify([run?.id, run?.workflow?.definition, run?.profileId, store.profiles, account]);
   useEffect(() => { setResumeConsent(false); }, [resumeSignature]);
   const artifact = store.artifacts.find(a => a.id === artifactId && run?.artifactIds.includes(a.id)) ?? store.artifacts.find(a => run?.artifactIds.includes(a.id));
   const selectedTemplate = organizationTemplates.find(item => item.id === selectedOrganizationTemplateId);
@@ -386,7 +389,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
           {node.tablePort && <label className="work-label">CSV 或明细数组路径<input className="work-input" value={node.tablePort.path} placeholder="例如 result.rows，留空使用整个结果" maxLength={240} onChange={e => patchNode(node.id, { tablePort: { nodeId:node.tablePort!.nodeId, path:e.target.value } })} /></label>}
         </>}
         {node.kind === 'create_document' || node.kind === 'function' || isWorkflowModelNode(node) ? <>
-          {isWorkflowModelNode(node) && <label className="work-label sm:col-span-2">此步骤模型连接<select aria-label="此步骤模型连接" className="work-input" value={node.profileId || ''} onChange={e => patchNode(node.id, { profileId: e.target.value || undefined })}><option value="">使用工作流默认模型 · {store.profiles.find(p => p.id === chosen)?.name || (chosen === ACCOUNT_MODEL_ID ? '账号云端模型' : '未选择')}</option>{store.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>}
+          {isWorkflowModelNode(node) && <label className="work-label sm:col-span-2">此步骤模型连接<select aria-label="此步骤模型连接" className="work-input" value={node.profileId || ''} onChange={e => patchNode(node.id, { profileId: e.target.value || undefined })}><option value="">使用工作流默认模型 · {store.profiles.find(p => p.id === chosen)?.name || (chosen === ACCOUNT_MODEL_ID ? '账号云端模型' : '未选择')}</option>{store.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}{accountOption}</select></label>}
           {node.kind === 'function' && <FunctionNodeFields key={node.id} node={node} onChange={patch => patchNode(node.id, patch)} />}
           {['agent', 'agent_condition', 'function'].includes(node.kind) ? <AgentNodeFields node={node} definition={draft} agents={store.agents} onChange={patch => patchNode(node.id, patch)} /> : <>
             <label className="work-label sm:col-span-2">{isWorkflowModelNode(node) ? '步骤生成要求' : 'Markdown 正文'}<textarea aria-label={isWorkflowModelNode(node) ? '步骤生成要求' : 'Markdown 正文'} className="work-input min-h-28" maxLength={isWorkflowModelNode(node) ? 10000 : 50000} value={node.text} onChange={e => patchNode(node.id, { text: e.target.value })} /></label>
@@ -443,7 +446,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
       <label className="work-label">工作流 CSV<textarea aria-label="工作流 CSV" className="work-input min-h-24 font-mono" maxLength={100000} value={input.csv} onChange={e => { inputGeneration.current++; setInput({ ...input, csv: e.target.value }); setInputSheet(''); setInputError(''); setConsent(false); }} placeholder={'月份,销量\n一月,12\n二月,18'} /></label>
       <div className="flex flex-wrap items-center gap-2"><button type="button" className="work-command" onClick={() => inputFile.current?.click()}><FileUp size={16} />导入 CSV / XLSX</button><input ref={inputFile} hidden type="file" accept=".csv,.xlsx" aria-label="选择工作流 CSV 或 XLSX 文件" onChange={e => { void importInputFile(e.target.files?.[0]); e.target.value = ''; }} />{inputSheet && <span role="status" className="text-sm text-ink-secondary">工作表：{inputSheet}</span>}{inputError && <span role="alert" className="text-sm text-danger">{inputError}</span>}</div>
       <p className="text-xs text-ink-secondary">公共参考材料和 CSV 与上方文件分开使用。CSV 最多 50 行、12 列；运行快照在本机加密保存。</p>
-      {usesModel && <label className="work-label">工作流默认模型<select aria-label="工作流默认模型" className="work-input" value={chosen} onChange={e => { setProfileId(e.target.value); setConsent(false); }}><option value="">选择模型</option>{store.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>}
+      {usesModel && <label className="work-label">工作流默认模型<select aria-label="工作流默认模型" className="work-input" value={chosen} onChange={e => { setProfileId(e.target.value); setConsent(false); }}><option value="">选择模型</option>{store.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}{accountOption}</select></label>}
       {draft.nodes.flatMap(node => [...(node.agent?.capabilities ?? []), ...(node.capability ? [node.capability] : [])]).filter(resource => resource.kind === 'mcp').map((resource,index) => <span key={resource.id+index} className="inline-flex items-center"><Hint label={'MCP 工具 ' + resource.name}>{hasLocalMcp(resource) ? `本机 stdio · ${resource.localPackage?.name}@${resource.localPackage?.version} · 工具 ${resource.toolName}。运行时按任务启动，并以本机用户权限执行。` : `远程 HTTPS · ${resource.endpoint} · 工具 ${resource.toolName}。执行会发送映射输入并可能产生外部操作。`}</Hint></span>)}
       <WorkflowPreview graph={draft} input={input} routes={routes} missingFiles={missingFiles} />
       {workflowHasLocalMcp(draft) && <p className="text-sm text-ink-secondary">此工作流包含本机 MCP，需要桌面端及已安装的工具，仅可手动运行。</p>}

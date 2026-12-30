@@ -1,3 +1,6 @@
+import { useVisionChoice } from './useVisionChoice';
+import { ImagePreflight } from './ImagePreflight';
+import { useImagePreflight } from '@/hooks/useImagePreflight';
 import { ModelProgress } from './ModelProgress';
 import { StudioLibrary } from './StudioLibrary';
 import { useProject } from './ProjectPicker';
@@ -7,7 +10,7 @@ import { CheckCircle2, ClipboardList, FileUp, Loader2, Play, Plus, RotateCcw, Sq
 import { DocumentArtifact } from './DocumentArtifact';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
 import { readLocalDocument } from '@/localKnowledge/documentImport';
-import { readWorkImages } from '@/services/workbenchImages';
+import { useImageIntake } from '@/hooks/useImageIntake';
 import type { EditorProject, TemplateFormat, WorkImage } from '@/types/workbench';
 import type { TaskRun } from '@/types/workbench';
 import type { DocumentOutputFormat } from '@/officeTasks/document';
@@ -39,10 +42,11 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
   const [title, setTitle] = useState('');
   const [instruction, setInstruction] = useState('');
   const [referenceImages, setReferenceImages] = useState<WorkImage[]>([]), [warnings, setWarnings] = useState<string[]>([]);
-  const latestImages = useRef(referenceImages); latestImages.current = referenceImages;
+
   const [sourceName, setSourceName] = useState('');
   const [sourceContent, setSourceContent] = useState('');
   const [textOnly, setTextOnly] = useState(false);
+  const plan = useImagePreflight(referenceImages, textOnly ? 'text' : 'vision');
   const [consent, setConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -55,6 +59,7 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
   const tools = task ? store.toolRuns.filter(item => item.taskId === task.id) : [];
   const profile = store.profiles.find(item => item.id === profileId);
   const cloud = profileId === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(profile?.mode || '');
+  const vision = useVisionChoice(profileId, plan.sources.length > 0, setConsent);
   const connectionSignature = JSON.stringify([profile, store.accountModel]);
   useEffect(() => { if (!profileId) setProfileId(store.profiles[0]?.id ?? (store.accountModel ? ACCOUNT_MODEL_ID : '')); }, [profileId, store.profiles, store.accountModel]);
   useEffect(() => { setConsent(false); }, [profileId, sourceContent, sourceName, instruction, title, outputFormat, referenceImages, textOnly, connectionSignature]);
@@ -82,10 +87,10 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
   }
 
   async function start(event: React.FormEvent) {
-    event.preventDefault(); const current = capture(); setError(''); setSubmitting(true);
+    event.preventDefault(); if (vision.blocked || submitting || intake.reading || !plan.copies) return; const current = capture(); setError(''); setSubmitting(true);
     const navigation = navigationVersion.current;
     const previous = new Set(store.taskRuns.map(item => item.id));
-    const pending = store.startDocumentTask(profileId, { title, instruction, outputFormat, referenceImages, textOnly, ...(sourceContent ? { sourceName: sourceName || '粘贴材料.txt', sourceContent } : {}) }, consent);
+    const pending = store.startDocumentTask(profileId, { ...vision.input, title, instruction, outputFormat, referenceImages, textOnly, ...(sourceContent ? { sourceName: sourceName || '粘贴材料.txt', sourceContent } : {}) }, consent);
     setConsent(false);
     queueMicrotask(() => {
       const created = useWorkbenchStore.getState().taskRuns.find(item => !previous.has(item.id));
@@ -101,6 +106,14 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
     setSourceName(draft.sourceName); setSourceContent(draft.sourceContent); onFormat(draft.outputFormat); setReferenceImages(images);
     setTextOnly(!!draft.textOnly); setConsent(false); setError(''); setWarnings([]);
   }, newTask, creating && !filling && outputFormat !== 'pptx');
+  const intake = useImageIntake([project.id, outputFormat, selectedId, templateId].join(':'), addPictures, setError);
+  function addPictures(incoming: WorkImage[]) {
+    const next = [...referenceImages, ...incoming];
+    if (next.length > MAX_IMAGES_PER_TASK || next.reduce((sum, image) => sum + image.bytes, 0) > MAX_VAULT_IMAGE_BYTES) {
+      setError('最多50张原图、合计128 MiB。'); return;
+    }
+    setConsent(false); setError(''); setReferenceImages(next);
+  }
   function reuse(item: TaskRun) {
     setTemplateId(null);
     project.fresh();
@@ -171,7 +184,7 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
             <label className="work-label">生成模板<select className="work-input" aria-label="生成模板" defaultValue="" key={outputFormat} onChange={e => { if (e.target.value) setInstruction(e.target.value); }}><option value="">空白 / 自定义要求</option>{(outputFormat === 'xlsx' || outputFormat === 'xls' ? [['数据台账','生成字段清晰的数据台账，包含日期、项目、负责人、数量、金额、状态；只使用参考材料数据，缺失留空。'],['预算明细','根据参考数据制作预算明细表，列出分类、项目、数量、单价、小计。']] : [['项目报告','生成项目报告，包含摘要、背景、进展、风险、下一步和待确认事项。'],['会议纪要','生成会议纪要，包含会议主题、讨论要点、决策、行动项、责任人和日期。'],['操作指南','按章节组织操作指南，包含目标、前提、步骤、示例、常见问题。']]).map(([name,value]) => <option value={value} key={name}>{name}</option>)}</select></label>
             <label className="work-label">生成模型<select aria-label="文档生成模型" className="work-input" required value={profileId} onChange={e => setProfileId(e.target.value)}><option value="">请选择模型</option>
               {store.profiles.map(item => <option key={item.id} value={item.id}>{item.name} · {item.model}</option>)}
-              {store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>
+              {vision.option}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>
             <label className="work-label sm:col-span-2">生成要求<textarea aria-label="生成要求" className="work-input min-h-28 resize-y" required maxLength={10000} value={instruction} onChange={e => setInstruction(e.target.value)} placeholder="例如：整理为项目周报，包含进展、风险、下周计划和待确认事项。" /></label>
             <label className="work-label sm:col-span-2">参考材料（可选）<textarea aria-label="参考材料（可选）" className="work-input min-h-32 resize-y" maxLength={100000} value={sourceContent} onChange={e => { setSourceContent(e.target.value); if (!e.target.value) setSourceName(''); }} placeholder="粘贴文本，或提取 PDF / DOCX / PPTX 参考内容；参考文件不会自动克隆原版式" /></label>
             <div className="sm:col-span-2"><ReferenceLibrary valueName={sourceName || '粘贴材料.txt'} valueContent={sourceContent} disabled={submitting} onLoad={(name, content) => { setSourceName(name); setSourceContent(content); setError(''); }} /></div>
@@ -182,14 +195,16 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
             <input ref={input} hidden type="file" accept=".md,.markdown,.txt,.pdf,.docx,.pptx,.xlsx,.csv" aria-label="选择任务参考文件" onChange={e => { void open(e.target.files?.[0]); e.target.value = ''; }} /></div>
           <p className="text-xs text-ink-secondary">参考文件提取可读文本，保留解析提示；图片另行插入。XLS为精简兼容工作簿，复杂公式和多表样式请使用XLSX。</p>
           {warnings.map((w,i) => <p className="text-xs text-ink-secondary" key={i}>{w}</p>)}
-          <label className="work-label">{outputFormat === 'docx' ? '文末插图（附图注）' : '参考图片'}<input className="work-input" type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={e => { const current=capture(), files=Array.from(e.target.files??[]); e.target.value=''; void readWorkImages(files, true).then(images => { if (!current()) return; const next=[...latestImages.current,...images]; if (next.length>MAX_IMAGES_PER_TASK || next.reduce((sum,image)=>sum+image.bytes,0)>MAX_VAULT_IMAGE_BYTES) throw new Error('最多50张原图、合计128 MiB。'); setReferenceImages(next); }).catch(e => { if (current()) setError(e instanceof Error?e.message:'图片无效'); }); }} /></label>
-          <StudioLibrary disabled={submitting || referenceImages.length >= 50} onImage={image => { setReferenceImages([...referenceImages, image]); setConsent(false); }} />
+          <label className="work-label">{outputFormat === 'docx' ? '文末插图（附图注）' : '参考图片'}<input className="work-input" type="file" accept="image/png,image/jpeg,image/webp" multiple disabled={submitting || intake.reading || referenceImages.length >= MAX_IMAGES_PER_TASK} onChange={e => { setConsent(false); void intake.open(e.currentTarget, MAX_IMAGES_PER_TASK - referenceImages.length); }} /></label>
+          <StudioLibrary disabled={submitting || intake.reading || referenceImages.length >= MAX_IMAGES_PER_TASK} onImage={image => addPictures([image])} />
           {!!referenceImages.length && <label className="text-sm"><input type="checkbox" checked={textOnly} onChange={e => setTextOnly(e.target.checked)} /> 仅发送文字和素材清单，原图留在本机</label>}
-          {referenceImages.map((image,index) => <div className="flex items-center gap-2" key={index}><img src={image.dataUrl} alt={image.name} className="h-12 w-16 object-contain" /><span className="text-xs">{image.name}</span><button type="button" className="work-command" onClick={() => setReferenceImages(images => images.filter((_,i) => i !== index))}>移除图片</button></div>)}
+          {intake.reading ? <p role="status" className="text-xs">正在读取图片…</p> : <ImagePreflight plan={plan} />}
+          {referenceImages.map((image,index) => <div className="flex min-w-0 items-center gap-2" key={index}><img src={image.dataUrl} alt={image.name} className="h-12 w-16 object-contain" /><span className="min-w-0 flex-1 truncate text-xs">{image.name}</span><button type="button" className="work-command" onClick={() => setReferenceImages(images => images.filter((_,i) => i !== index))}>移除图片</button></div>)}
           <p className="break-all text-xs text-ink-secondary">目标：{profile?.baseUrl ?? (profileId === ACCOUNT_MODEL_ID ? '账号配置的服务端模型供应商' : '尚未选择')}</p>
-          {cloud && <label className="flex items-start gap-2 text-sm leading-6"><input className="mt-1" type="checkbox" disabled={submitting} checked={consent} onChange={e => setConsent(e.target.checked)} />我允许本次将文档标题、生成要求、参考文本{!textOnly && referenceImages.length > 0 ? '及前 3 张图片的视觉副本' : ''}，{profile?.mode === 'direct' ? '直接发送给所选模型供应商' : '经应用服务端发送给所选云端模型'}</label>}
+          {vision.control}
+          {!vision.blocked && cloud && <label className="flex items-start gap-2 text-sm leading-6"><input className="mt-1" type="checkbox" disabled={submitting || intake.reading || !plan.copies} checked={consent} onChange={e => setConsent(e.target.checked)} />我允许本次将文档标题、生成要求、参考文本{!textOnly && referenceImages.length > 0 ? '及上方标明的图片内容' : ''}，{profile?.mode === 'direct' ? '直接发送给所选模型供应商' : '经应用服务端发送给所选云端模型'}</label>}
           {profile?.mode === 'local' && <p className="text-xs text-ink-secondary">请求发往上述本机接口；接口背后的模型是否完全离线取决于你的服务配置。</p>}
-          <div className="flex flex-wrap gap-2"><button className="work-command bg-brand text-white" disabled={submitting || !profileId || !title.trim() || !instruction.trim() || !!cloud && !consent}><Play size={16} />{submitting ? '任务运行中…' : '开始生成'}</button>
+          <div className="flex flex-wrap gap-2"><button className="work-command bg-brand text-white" disabled={intake.reading || !plan.copies || submitting || vision.blocked || !profileId || !title.trim() || !instruction.trim() || !!cloud && !consent}><Play size={16} />{submitting ? '任务运行中…' : '开始生成'}</button>
             {store.accountModel === null && <button type="button" className="work-command" disabled={store.accountLoading} onClick={() => void store.refreshAccountModel()}>检查账号模型权限</button>}</div>
         </form>
         </div>

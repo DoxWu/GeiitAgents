@@ -1,13 +1,18 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { completeModel, generateWorkImage, validateProfile } from "../workbenchModel";
+import { completeModel, generateWorkImage, getAccountModel, validateProfile } from "../workbenchModel";
 import { apiClient, getStoredTokens } from "@/api/client";
 import type { ModelProfile } from "@/types/workbench";
 import { invoke } from '@tauri-apps/api/core';
 
-vi.mock("@/api/client", () => ({ apiClient: { post: vi.fn(), streamPost: vi.fn() }, getStoredTokens: vi.fn(() => ({ access_token: "account-token" })) }));
+vi.mock("@/api/client", () => ({ apiClient: { get: vi.fn(), post: vi.fn(), streamPost: vi.fn() }, getStoredTokens: vi.fn(() => ({ access_token: "account-token" })) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 const profile: ModelProfile = { id: "test", name: "test", mode: "local", baseUrl: "http://127.0.0.1:11434/v1", model: "test", hasKey: false };
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
+
+it('preserves a separately available account vision model when text is unavailable', async () => {
+  vi.mocked(apiClient.get).mockResolvedValueOnce({ available: false, model: 'disabled', vision_model: 'only-vision' });
+  await expect(getAccountModel(new AbortController().signal)).resolves.toEqual({ visionModel: 'only-vision' });
+});
 
 it.each([
   ['Command generate_local_image not allowed by ACL', '未授予生图调用权限'],

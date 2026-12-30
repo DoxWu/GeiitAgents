@@ -10,7 +10,7 @@ import { generatedImageFromBase64, generatedImageFromDataUrl, receivedBatch, ima
 import { encodeBase64 } from './binaryBase64';
 import type { GeneratedWorkImage, WorkImage } from '@/types/workbench';
 import { imageSizeValue, validateImagePrompt, imageOutputFields, requireImageOutputModel, type ImageOutputOptions, type ImageSize } from './imageGeneration';
-import { imageReferenceData, imageRequest, imageResults, imageRequestError, IMAGE_REQUEST_ERRORS } from './imageRequest';
+import { imagePending, imageReferenceData, imageRequest, imageResults, imageRequestError, IMAGE_REQUEST_ERRORS } from './imageRequest';
 
 export const isDesktop = () => "__TAURI_INTERNALS__" in window;
 
@@ -103,7 +103,10 @@ async function providerImageDataUrl(image: { b64_json?: unknown; url?: unknown }
   if (typeof image.url !== 'string') throw new Error('图片服务没有返回可用图片。');
   const url = providerImageUrl(image.url, baseUrl);
   const response = await fetch(url, { method: 'GET', signal, credentials: 'omit', cache: 'no-store', redirect: 'error', headers: { Accept: 'image/png,image/jpeg,image/webp,image/gif,image/svg+xml' } });
-  if (response.status !== 200) { await response.body?.cancel(); throw new Error('生成图片下载失败。'); }
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    throw new Error([401, 403, 404, 410].includes(response.status) ? IMAGE_REQUEST_ERRORS.IMAGE_RESULT_EXPIRED : '生成图片下载失败。');
+  }
   const bytes = await readBoundedBody(response, MAX_GENERATED_IMAGE_BYTES, signal, GENERATED_IMAGE_TOO_LARGE);
   return generatedImageFromBase64(encodeBase64(bytes)).dataUrl;
 }
@@ -249,14 +252,18 @@ export async function generateWorkImage(profile: ModelProfile, apiKey: string, p
       headers: { ...(request.json ? { 'Content-Type': 'application/json' } : {}), ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) }, body: request.body });
     const data = response.body ? await readBoundedBody(response, MAX_IMAGE_RESPONSE_BYTES, signal, IMAGE_REQUEST_ERRORS.IMAGE_RESPONSE_TOO_LARGE) : new Uint8Array();
     if (!response.ok) throw imageRequestError(response.status, data, referenceImages.length > 0);
-    const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
+    let payload: unknown;
+    try { payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)); }
+    catch { throw new Error(response.status === 202 ? IMAGE_REQUEST_ERRORS.IMAGE_RESULT_PENDING : IMAGE_REQUEST_ERRORS.IMAGE_RESULT_INVALID_FORMAT); }
     const received: GeneratedWorkImage[] = [];
     let total = 0, lastError: unknown;
-    for (const item of imageResults(payload)) {
+    const results = imageResults(payload);
+    if (!results.length && (response.status === 202 || imagePending(payload))) throw new Error(IMAGE_REQUEST_ERRORS.IMAGE_RESULT_PENDING);
+    for (const item of results) {
       try {
         const dataUrl = await providerImageDataUrl(item, baseUrl, signal);
         const image = generatedImageFromDataUrl(dataUrl, 'generated-image');
-        if (total + dataUrl.length > MAX_IMAGE_RESPONSE_BYTES) break;
+        if (total + dataUrl.length > MAX_IMAGE_RESPONSE_BYTES) { lastError = new Error(IMAGE_REQUEST_ERRORS.IMAGE_RESPONSE_TOO_LARGE); continue; }
         received.push(image); total += dataUrl.length;
       } catch (e) { if (signal.aborted) throw e; lastError = e; }
     }
@@ -271,9 +278,12 @@ export async function generateWorkImage(profile: ModelProfile, apiKey: string, p
   }
 }
 
-export async function getAccountModel(signal: AbortSignal): Promise<{ model: string; visionModel?: string } | null> {
+export async function getAccountModel(signal: AbortSignal): Promise<{ model?: string; visionModel?: string } | null> {
   const result = await apiClient.get<{ available: boolean; model?: string; vision_model?: string }>("/private-models/account", { signal, cache: "no-store", redirect: "error" });
-  return result.available && result.model ? { model: result.model, ...(result.vision_model ? { visionModel: result.vision_model } : {}) } : null;
+  const model = result.available && typeof result.model === 'string' && result.model.trim();
+  const visionModel = typeof result.vision_model === 'string' && result.vision_model.trim();
+  if (!model && !visionModel) return null;
+  return { ...(model && { model }), ...(visionModel && { visionModel }) };
 }
 
 export function completeAccountVision(messages: { role: string; content: ModelMessageContent }[], signal: AbortSignal) {

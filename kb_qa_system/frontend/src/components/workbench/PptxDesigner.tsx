@@ -1,10 +1,13 @@
+import { useVisionChoice } from './useVisionChoice';
+import { ImagePreflight } from './ImagePreflight';
+import { useImagePreflight } from '@/hooks/useImagePreflight';
 import { splitDeck, restoreDeck, type DeckSnapshot } from '@/officeTasks/pptxSnapshot';
 import { StudioLibrary } from './StudioLibrary';
 import { useProject } from './ProjectPicker';
 import { useEffect, useRef, useState } from 'react';
 import { Download, ImagePlus, Loader2, Plus, Play, Save, Trash2 } from 'lucide-react';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
-import { readWorkImages } from '@/services/workbenchImages';
+import { useImageIntake } from '@/hooks/useImageIntake';
 import { pageImages, exportDesignedPptx, validatePptxDesign, type PptxDesignDeck, type PptxDesignSlide, type PptxSlideLayout } from '@/officeTasks/pptxDesign';
 import { markdownSlides } from '@/officeTasks/pptx';
 import type { TaskRun, WorkArtifact, WorkImage } from '@/types/workbench';
@@ -89,6 +92,7 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
     setDeck(restoreDeck(draft, images)); setSelectedSlide(draft.selectedSlide);
     setRunId(''); setConsent(false); setError(''); setNotice('');
   }, () => { const next = initialDeck(); setDeck(next); setSelectedSlide(next.slides[0].id); setRunId(''); setConsent(false); });
+  const { fresh } = project;
   const slides = deck.slides;
   const slide = slides.find(item => item.id === selectedSlide) ?? slides[0];
   const [onlyPage, setOnlyPage] = useState(false), [rewrite, setRewrite] = useState(false);
@@ -100,10 +104,12 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
     .filter(target => (!retry || retryKeys?.includes(target.key)) && (rewrite || !target.existing.trim()));
   const contextSlides = slides.filter(item => onlyPage ? item.id === slide.id : !retry || targets.some(target => target.key === 'slide:' + item.id || target.key.startsWith('region:' + item.id + ':')));
   const contextPages = contextSlides.flatMap(item => pageImages(item).map(() => slides.indexOf(item) + 1)).slice(0, 3);
+  const plan = useImagePreflight(contextSlides.flatMap(pageImages), textOnly ? 'text' : 'vision');
   useEffect(() => { setReview(undefined); setRetryKeys(undefined); }, [onlyPage, rewrite, selectedSlide]);
   const pictures = pageImages(slide);
   const profile = store.profiles.find(item => item.id === profileId);
   const cloud = profileId === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(profile?.mode || '');
+  const vision = useVisionChoice(profileId, plan.sources.length > 0, setConsent);
   const runs = store.taskRuns.filter(item => item.type === 'document.generate-markdown' && ['pptx-design.json', 'pptx-layout.json'].includes(item.sourceName ?? ''));
   const run = runs.find(item => item.id === runId) ?? (embedded ? undefined : runs[0]);
   const sourceLoaded = useRef<TaskRun>(), session = useRef(newSession), vaultStatus = useRef<boolean>();
@@ -123,16 +129,16 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
       setDeck(next); setSelectedSlide(next.slides[0].id); setRunId(''); setNotice(''); setError('');
     }
     if (session.current !== newSession) {
-      project.fresh(); session.current = newSession; sourceLoaded.current = undefined;
+      fresh(); session.current = newSession; sourceLoaded.current = undefined;
       const next = initialDeck(); setDeck(next); setSelectedSlide(next.slides[0].id); setRunId(''); setConsent(false); setError(''); setNotice('');
     }
     if (!store.unlocked || !sourceTask || sourceLoaded.current === sourceTask) return;
-    project.fresh(); sourceLoaded.current = sourceTask;
+    fresh(); sourceLoaded.current = sourceTask;
     try {
       const next = restoreGeneratedTask(sourceTask, store.artifacts);
       setDeck(next); setSelectedSlide(next.slides[0].id); setProfileId(sourceTask.profileId); setRunId(sourceTask.id); setConsent(false); setError(''); setNotice('');
     } catch (reason) { setError(reason instanceof Error ? reason.message : '设计恢复失败。'); }
-  }, [sourceTask, newSession, embedded, store.artifacts, store.unlocked]);
+  }, [sourceTask, newSession, embedded, store.artifacts, store.unlocked, fresh]);
 
   function patchDeck(patch: Partial<PptxDesignDeck>) { setDeck(current => ({ ...current, ...patch })); setError(''); }
   function patchSlide(patch: Partial<PptxDesignSlide>) { setDeck(current => ({ ...current, slides: current.slides.map(item => item.id === slide.id ? { ...item, ...patch } : item) })); setError(''); }
@@ -165,14 +171,7 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
     patchSlide({ image: next[0], extraImages: next.length > 1 ? next.slice(1) : undefined,
       regions: slide.regions?.map(r => r.imageIndex !== undefined && r.imageIndex > index ? { ...r, imageIndex: r.imageIndex - 1 } : r) });
   }
-  async function attachImage(files: FileList | null) {
-    if (!files?.length) return;
-    const current = capture(), original = deck;
-    try {
-      const incoming = await readWorkImages(Array.from(files), true);
-      if (current() && latest.current === original) addPictures(incoming);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '图片无法读取。'); }
-  }
+  const intake = useImageIntake(project.id + ':' + slide.id, addPictures, setError);
   function acceptPartial() {
     if (!review || review.original !== deck) return;
     const { changes, invalid } = review.response;
@@ -184,8 +183,8 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
     } catch (e) { setError(e instanceof Error ? e.message : '请检查可用区域。'); }
   }
   async function generateContent(event: React.FormEvent) {
-    event.preventDefault(); if (starting.current) return; starting.current = true; setBusy(true); setError(''); setNotice('');
-    const current = capture(), original = JSON.stringify(deck), allowed = consent; setConsent(false);
+    event.preventDefault(); if (vision.blocked || starting.current || intake.reading || !plan.copies) return; starting.current = true; setBusy(true); setError(''); setNotice('');
+    const current = capture(), original = deck, allowed = consent; setConsent(false);
     try {
       await store.savePptxDraft(deck);
       if (!current()) return;
@@ -193,7 +192,7 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
       const snapshot = taskSnapshot(validatePptxDesign(deck));
       const sourceContent = JSON.stringify({ ...JSON.parse(snapshot.content), targets, contextPageIds: contextSlides.map(s => s.id) });
       if (sourceContent.length > 100000) throw new Error('页面与区域要求过长，请缩短主题后再生成。');
-      const id = await store.startDocumentTask(profileId, { title: deck.title, instruction: '为 targets 中每个指定页面或区域撰写精炼文字。只输出一个 JSON 对象，键严格等于各 target.key，值为文字字符串。参考已发送页面，保留已确定事实，不增加键，不输出代码围栏。', sourceName: 'pptx-layout.json', outputFormat: 'pptx', sourceContent, textOnly, referenceImages: snapshot.images }, allowed);
+      const id = await store.startDocumentTask(profileId, { ...vision.input, title: deck.title, instruction: '为 targets 中每个指定页面或区域撰写精炼文字。只输出一个 JSON 对象，键严格等于各 target.key，值为文字字符串。参考已发送页面，保留已确定事实，不增加键，不输出代码围栏。', sourceName: 'pptx-layout.json', outputFormat: 'pptx', sourceContent, textOnly, referenceImages: snapshot.images }, allowed);
       if (!current()) return;
       setRunId(id); setConsent(false);
       const completed = useWorkbenchStore.getState().taskRuns.find(item => item.id === id);
@@ -204,7 +203,7 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
         if (response.changes.length) setReview({ original: deck, response });
       }
       if (!artifact || completed?.status !== 'succeeded' || artifact.finishReason !== 'stop') throw new Error(completed?.error || '模型任务没有完整完成，原设计已保留，请检查生成记录。');
-      if (JSON.stringify(latest.current) !== original) throw new Error('设计已修改，生成结果保留在记录中；可从记录恢复，当前设计未覆盖。');
+      if (latest.current !== original) throw new Error('设计已修改，生成结果保留在记录中；可从记录恢复，当前设计未覆盖。');
       const generated = applyPptxContent(deck, artifact.content, targets);
       setRetryKeys(undefined); setDeck(generated); await store.savePptxDraft(generated);
       setNotice('页面内容已生成并填入设计稿；版式和图片设置保持不变。');
@@ -247,9 +246,9 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
           <label className="work-label">页面版式<select aria-label="页面版式" className="work-input" value={slide.layout} onChange={event => patchSlide({ layout: event.target.value as PptxSlideLayout, ...(event.target.value === 'custom' && !slide.regions ? { regions: [{ ...newCompositionShape(0),kind:'text',color:deck.theme.text,text:slide.title,x:7,y:7,w:86,h:18 },{ ...newCompositionShape(1),kind:'text',color:deck.theme.text,text:slide.content,description:slide.topic,x:7,y:30,w:86,h:60 }] } : {}) })}>{layouts.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>
           <label className="work-label">文字内容<textarea className="work-input min-h-36 resize-y" maxLength={12000} value={slide.content} onChange={event => patchSlide({ content: event.target.value })} placeholder="直接输入本页要展示的文字或要点，每行一项" /></label>
           <label className="work-label">内容主题<textarea className="work-input min-h-20 resize-y" maxLength={2000} value={slide.topic} onChange={event => patchSlide({ topic: event.target.value })} placeholder="可指定主题，由模型生成本页具体文字内容" /></label>
-          <ImageGenerator contextKey={slide.id} disabled={busy} onImage={image => addPictures([image])} />
-          <StudioLibrary disabled={busy} onImage={image => addPictures([image])} />
-          <div className="grid gap-2"><div className="flex items-center justify-between"><span className="text-sm font-medium">本页图片</span><button type="button" className="work-command" disabled={busy || Boolean(slide.image && slide.layout !== 'custom')} onClick={() => fileInput.current?.click()}><ImagePlus size={15} />添加图片</button><input ref={fileInput} multiple={slide.layout === 'custom'} hidden type="file" accept="image/png,image/jpeg,image/webp" aria-label="选择本页图片" onChange={event => { void attachImage(event.currentTarget.files); event.currentTarget.value = ''; }} /></div>
+          <ImageGenerator contextKey={project.id + ':' + slide.id} disabled={busy || intake.reading} onImage={image => addPictures([image])} />
+          <StudioLibrary disabled={busy || intake.reading} onImage={image => addPictures([image])} />
+          <div className="grid gap-2"><div className="flex items-center justify-between"><span className="text-sm font-medium">本页图片</span><button type="button" className="work-command" disabled={busy || intake.reading || Boolean(slide.image && slide.layout !== 'custom')} onClick={() => fileInput.current?.click()}><ImagePlus size={15} />添加图片</button><input ref={fileInput} multiple={slide.layout === 'custom'} hidden type="file" accept="image/png,image/jpeg,image/webp" aria-label="选择本页图片" onChange={event => { setConsent(false); void intake.open(event.currentTarget, 50 - projectImages.length); }} /></div>
             {pictures.map((image, index) => <div key={index} className="flex items-center gap-3 border border-line p-2"><img className="h-16 w-24 object-contain" src={image.dataUrl} alt={image.name} /><span className="min-w-0 flex-1 truncate text-xs">{index + 1} · {image.name}</span><button type="button" className="work-icon" title="移除图片" aria-label="移除图片" onClick={() => removePicture(index)}><Trash2 size={15} /></button></div>)}
             <p className="text-xs text-ink-secondary">{slide.layout === 'custom' ? '在画布添加图片区，再为各区域选择素材。' : ['image', 'split'].includes(slide.layout) ? '本版式只显示首图；可切换自定义版式绑定多张。' : '此版式只使用文字。要显示插图，请切换图片、图文或自定义版式。'} 全稿最多 50 张、128 MiB。</p>
           </div>
@@ -273,11 +272,13 @@ export function PptxDesigner({ embedded = false, sourceTask, newSession = 0 }: {
           <label><input type="checkbox" checked={rewrite} onChange={e => setRewrite(e.target.checked)} /> 允许改写有主题的已有文字</label>
           <span>本次填写 {targets.length} 个区域 · 发送{contextSlides.length === slides.length ? '全稿' : '第 ' + contextSlides.map(item => slides.indexOf(item) + 1).join('、') + ' 页'}</span>
         </div>
-        <label className="work-label">页面内容生成模型<select className="work-input max-w-xl" required value={profileId} onChange={event => { setProfileId(event.target.value); setConsent(false); }}><option value="">请选择模型</option>{store.profiles.map(item => <option key={item.id} value={item.id}>{item.name} · {item.model}</option>)}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>
+        <label className="work-label">页面内容生成模型<select className="work-input max-w-xl" required value={profileId} onChange={event => { setProfileId(event.target.value); setConsent(false); }}><option value="">请选择模型</option>{store.profiles.map(item => <option key={item.id} value={item.id}>{item.name} · {item.model}</option>)}{vision.option}{store.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {store.accountModel.model}</option>}</select></label>
         {contextPages.length > 0 && <label className="flex gap-2 text-sm"><input type="checkbox" checked={textOnly} onChange={e => setTextOnly(e.target.checked)} />仅发送文字 · {textOnly ? '不发送图片' : '发送第 ' + contextPages.join('、') + ' 页图片，超过传输预算时缩至最长边 1600 像素以内'}，导出保留原图</label>}
-        {cloud && <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} /><span>允许本次发送演示标题、上述页面的标题、内容主题、已有文字{!textOnly && contextPages.length > 0 && '和上述图片'}到云端模型；可能产生费用。</span></label>}
+        {intake.reading ? <p role="status" className="text-xs">正在读取本页图片…</p> : <ImagePreflight plan={plan} pages={contextPages} />}
+        {vision.control}
+        {!vision.blocked && cloud && <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" disabled={intake.reading || !plan.copies} checked={consent} onChange={event => setConsent(event.target.checked)} /><span>允许本次发送演示标题、上述页面的标题、内容主题、已有文字{!textOnly && contextPages.length > 0 && '和上述图片'}到云端模型；可能产生费用。</span></label>}
         {profile?.mode === 'local' && <p className="text-xs text-ink-secondary">请求发往已配置的本机模型地址。</p>}
-        <div className="flex flex-wrap gap-2"><button className="work-command bg-brand text-white" disabled={busy || !profileId || cloud && !consent}><Play size={15} />{busy ? <><Loader2 size={15} className="animate-spin" />生成页面文字中</> : retry ? '仅补缺失区域' : '生成页面文字'}</button><button type="button" className="work-command" disabled={busy} onClick={() => void exportPptx()}><Download size={15} />生成并下载 PPTX</button></div>
+        <div className="flex flex-wrap gap-2"><button className="work-command bg-brand text-white" disabled={intake.reading || !plan.copies || busy || vision.blocked || !profileId || cloud && !consent}><Play size={15} />{busy ? <><Loader2 size={15} className="animate-spin" />生成页面文字中</> : retry ? '仅补缺失区域' : '生成页面文字'}</button><button type="button" className="work-command" disabled={busy || intake.reading} onClick={() => void exportPptx()}><Download size={15} />生成并下载 PPTX</button></div>
         {error && <p role="alert" className="text-sm text-danger">{error}</p>}{notice && <p role="status" className="text-sm text-ink-secondary">{notice}</p>}
         {review && review.original === deck && <section className="grid gap-2 rounded border border-line p-3 text-sm" aria-label="可采用的页面文字">
           <strong>可采用 {review.response.changes.length} 处 · 待补 {review.response.invalid.length} 处</strong>

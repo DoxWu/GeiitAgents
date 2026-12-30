@@ -116,6 +116,10 @@ def image_data_url(encoded: str, *, max_image_bytes: int = MAX_IMAGE_BYTES) -> s
     return f"data:{mime};base64,{encoded}"
 
 
+class ImageAddressUnavailableError(ProviderImageError):
+    """Expired or inaccessible links are not transient download tickets."""
+
+
 def _normalize_provider_image_url(image_url: str) -> str:
     """Normalize a provider result before the public SSRF-checked request."""
     try:
@@ -176,6 +180,8 @@ def download_provider_image_url(
                 image_url = _normalize_provider_image_url(urljoin(image_url, location))
                 redirects += 1
                 continue
+            if response.status_code in {401, 403, 404, 410}:
+                raise ImageAddressUnavailableError("供应商返回的图片地址已失效或无权访问。请从供应商记录取回原图，无需再次生图。")
             if response.status_code != 200:
                 raise ProviderImageError("图片下载失败。")
             content_length = response.headers.get("Content-Length")
@@ -213,13 +219,27 @@ async def image_data_url_from_provider_url(image_url: str) -> str:
         raise ProviderImageError("图片下载失败。") from None
 
 
-async def receive_images(payload: dict, download, decode=image_data_url) -> dict:
+async def receive_images(payload: dict, download, decode=image_data_url, *, accepted=False) -> dict:
     """Process each sibling independently, without repeating the paid request."""
     from app.core.image_request import image_results
     received = []
     used = 0
     failure = None
-    for item in image_results(payload):
+    try:
+        candidates = image_results(payload)
+    except ValueError:
+        root = payload if isinstance(payload, dict) else {}
+        pending = {"pending", "queued", "running", "processing", "in_progress", "submitted", "accepted"}
+        if accepted or any(
+            isinstance(status, str) and status.strip().lower() in pending
+            for entry in (root, root.get("output")) if isinstance(entry, dict)
+            for status in (entry.get("status"), entry.get("task_status"))
+        ):
+            raise ProviderImageError(
+                "供应商已受理异步任务，尚未返回图片。请到供应商任务记录查看进度或下载结果，工作台不会自动重发生图请求。"
+            ) from None
+        raise
+    for item in candidates:
         try:
             if isinstance(item.get('b64_json'), str):
                 url = decode(item['b64_json'])
@@ -228,7 +248,8 @@ async def receive_images(payload: dict, download, decode=image_data_url) -> dict
             else:
                 continue
             if len(url) + used > MAX_IMAGE_RESPONSE_BYTES:
-                break
+                failure = ProviderImageError("图片服务响应超出大小限制。")
+                continue
             used += len(url)
             received.append(url)
         except (ProviderImageError, ValueError) as exc:

@@ -13,7 +13,10 @@ import { OfficeTasks } from "@/components/workbench/OfficeTasks";
 import { ThemeToggle } from "@/components/common/ThemeToggle";
 import type { LocalDocument } from "@/types/workbench";
 import { finishLabel } from '@/services/modelStream';
-import { readWorkImages, visionCopies } from '@/services/workbenchImages';
+import { readWorkImages } from '@/services/workbenchImages';
+import { ImagePreflight } from '@/components/workbench/ImagePreflight';
+import { StudioLibrary } from '@/components/workbench/StudioLibrary';
+import { useImagePreflight } from '@/hooks/useImagePreflight';
 import type { WorkImage } from '@/types/workbench';
 import "@/styles/workbench.css";
 
@@ -39,7 +42,11 @@ export default function WorkbenchPage() {
   const [segment, setSegment] = useState(0);
   const [accountVision, setAccountVision] = useState(false);
   const [attach, setAttach] = useState(false);
-  const [images, setImages] = useState<WorkImage[]>([]);
+  const [originals, setImages] = useState<WorkImage[]>([]);
+  const [readingImages, setReadingImages] = useState(false);
+  const inputPlan = useImagePreflight(originals);
+  const images = inputPlan.copies ?? [];
+  const waitingForImages = readingImages || !inputPlan.copies;
   const [allowCloudImages, setAllowCloudImages] = useState(false);
   const imageEpoch = useRef(0);
   const [onlyNewImages, setOnlyNewImages] = useState(false);
@@ -62,8 +69,9 @@ export default function WorkbenchPage() {
   const hiddenMessageCount = messages.length - visibleMessages.length;
   const running = conversation ? state.running[conversation.id] : false;
   const archive = conversation?.kind === 'knowledge-answer';
-  const available = state.profiles.length > 0 || Boolean(state.accountModel);
-  const selectedProfile = conversation?.profileId || (!conversation && state.profiles[0]?.id) || (!state.profiles.length && state.accountModel ? ACCOUNT_MODEL_ID : "");
+  const account = state.accountModel ?? state.standaloneVision;
+  const available = state.profiles.length > 0 || Boolean(account);
+  const selectedProfile = conversation?.profileId || (!conversation && state.profiles[0]?.id) || (!state.profiles.length && account ? ACCOUNT_MODEL_ID : "");
   const selectedConnection = state.profiles.find(profile => profile.id === selectedProfile);
   const cloudModel = selectedProfile === ACCOUNT_MODEL_ID || ['relay', 'direct'].includes(selectedConnection?.mode || '');
   const conversationHasImages = messages.some(message => message.images?.length);
@@ -73,7 +81,11 @@ export default function WorkbenchPage() {
   const prompt = attach && document ? text.trim() + '\n\n文件：' + document.name + '\n\n' + excerpt : text.trim();
   const budget = chatRequest([...messages, { role: 'user', content: prompt.trim(), images }], onlyNewImages, selectedConnection);
   const tooLarge = Boolean(budget.maxBytes && budget.bytes > budget.maxBytes);
+  const visionOnly = selectedProfile === ACCOUNT_MODEL_ID && !state.accountModel && !!state.standaloneVision;
   const visionAvailable = selectedProfile === ACCOUNT_MODEL_ID && budget.imageCount > 0 && state.accountModel?.visionModel;
+  const useVision = visionOnly || Boolean(accountVision && visionAvailable);
+  const missingModel = !available || selectedProfile === ACCOUNT_MODEL_ID && (!account || visionOnly && !budget.imageCount);
+  const needsConsent = cloudModel && budget.imageCount > 0 && !allowCloudImages;
   function continueChat() {
     if (!conversation || !state.unlocked) return;
     const id = state.newConversation(selectedProfile);
@@ -108,26 +120,27 @@ export default function WorkbenchPage() {
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [conversation?.messages.length, running]);
 
   useLayoutEffect(() => {
-    imageEpoch.current++;
-    setImages([]); setAttach(false); setAccountVision(false);
+    const invalidate = () => { imageEpoch.current++; };
+    invalidate();
+    setImages([]); setReadingImages(false); setAttach(false); setAccountVision(false);
     setAllowCloudImages(false);
-    return () => { imageEpoch.current++; };
-  }, [state.unlocked, state.currentId, userId, authenticated, selectedProfile, selectedConnection, state.accountModel]);
+    return invalidate;
+  }, [state.unlocked, state.currentId, userId, authenticated, selectedProfile, selectedConnection, account]);
 
   async function chooseImages(input: HTMLInputElement) {
     const files = Array.from(input.files ?? []);
     input.value = '';
     if (!files.length) return;
     const epoch = ++imageEpoch.current;
-    setAllowCloudImages(false);
+    setAllowCloudImages(false); setReadingImages(true);
     try {
       if (files.length > 3) throw new Error('每条消息最多附加 3 张图片。');
-      const next = await visionCopies(await readWorkImages(files, true));
+      const next = await readWorkImages(files, true);
       if (epoch !== imageEpoch.current) return;
       setImages(next); setAllowCloudImages(false); setError('');
     } catch (reason) {
       if (epoch === imageEpoch.current) setError(reason instanceof Error ? reason.message : '图片无法读取。');
-    }
+    } finally { if (epoch === imageEpoch.current) setReadingImages(false); }
   }
 
   async function unlock(event: React.FormEvent) {
@@ -142,19 +155,19 @@ export default function WorkbenchPage() {
     finally { setUnlocking(false); }
   }
   async function send() {
-    if ((!text.trim() && !images.length) || running || archive) return;
+    if (missingModel || needsConsent || waitingForImages || (!text.trim() && !images.length) || running || archive) return;
     if (tooLarge) { setError('请移除图片或省略历史图片。'); return; }
     if (budget.tooLong) { setError('请缩短本次材料，或保留原对话并用摘录续聊。'); return; }
     let id = state.currentId;
     if (!id) id = state.newConversation();
     setError("");
     const epoch = ++imageEpoch.current;
-    try { const pending = state.send(id, prompt, images, allowCloudImages, onlyNewImages, Boolean(accountVision && visionAvailable)); writeMessage(""); setAttach(false); setAllowCloudImages(false); setImages([]); await pending; }
+    try { const pending = state.send(id, prompt, images, allowCloudImages, onlyNewImages, useVision); writeMessage(""); setAttach(false); setAllowCloudImages(false); setImages([]); await pending; }
     catch (e) {
       const active = useWorkbenchStore.getState();
       const first = !state.currentId && active.unlocked && active.currentId === id && useAuthStore.getState().user?.id === userId && active.conversations.find(c => c.id === id)?.profileId === selectedProfile;
       if (active.currentId === id && (epoch === imageEpoch.current || first)) {
-        setError(e instanceof Error ? e.message : "发送失败。"); writeMessage(text, 'chat:' + (userId ?? 'local') + ':' + id); setImages(images);
+        setError(e instanceof Error ? e.message : "发送失败。"); writeMessage(text, 'chat:' + (userId ?? 'local') + ':' + id); setImages(originals);
       }
     }
   }
@@ -213,7 +226,8 @@ export default function WorkbenchPage() {
             <select aria-label="当前对话模型" className="work-input min-w-0 flex-1 sm:max-w-80" disabled={running || archive} value={archive ? '' : selectedProfile} onChange={(e) => { setAllowCloudImages(false); if (conversation) state.setProfile(conversation.id, e.target.value); else state.newConversation(e.target.value); }}>
               <option value="">选择模型连接</option>{state.profiles.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
               {state.accountModel && <option value={ACCOUNT_MODEL_ID}>账号云端模型 · {state.accountModel.model}</option>}
-              {selectedProfile === ACCOUNT_MODEL_ID && !state.accountModel && <option value={ACCOUNT_MODEL_ID} disabled>账号云端模型不可用</option>}
+              {state.standaloneVision && <option value={ACCOUNT_MODEL_ID}>账号视觉模型 · {state.standaloneVision.visionModel}（仅图文）</option>}
+              {selectedProfile === ACCOUNT_MODEL_ID && !account && <option value={ACCOUNT_MODEL_ID} disabled>账号云端模型不可用</option>}
             </select>
             <span className="flex-1" />
             <button className="work-icon" title="导出 Markdown" aria-label="导出 Markdown" disabled={!conversation?.messages.length} onClick={download}><Download size={17} /></button>
@@ -222,7 +236,7 @@ export default function WorkbenchPage() {
           <div ref={messageListRef} data-testid="chat-message-scroll-region" style={{ overflowAnchor: 'none' }} className="min-h-0 flex-1 overflow-auto px-4 py-6 sm:px-8">
             <div className="mx-auto max-w-3xl space-y-6">
               {!conversation?.messages.length && <div className="py-16 text-center"><MessageSquare size={32} strokeWidth={1} className="mx-auto mb-4 text-ink-tertiary" /><h1 className="text-xl font-semibold">{conversation?.title || "新对话"}</h1>
-                {!state.profiles.length && <p className="mt-3 text-sm text-ink-secondary">{state.accountLoading ? "正在检查账号模型权限..." : state.accountModel ? "可直接使用账号云端模型。" : authenticated ? state.accountError || "当前账号没有可用的云端模型。" : "登录有权限的账号可使用云端模型，也可以添加自己的连接。"}</p>}
+                {!state.profiles.length && <p className="mt-3 text-sm text-ink-secondary">{state.accountLoading ? "正在检查账号模型权限..." : state.accountModel ? "可直接使用账号云端模型。" : state.standaloneVision ? "已配置账号视觉模型，可附图提问。" : authenticated ? state.accountError || "当前账号没有可用的云端模型。" : "登录有权限的账号可使用云端模型，也可以添加自己的连接。"}</p>}
                 {!available && <button className="work-command mx-auto mt-5" onClick={() => setTab("models")}><Plus size={16} />添加模型连接</button>}
                 {authenticated && !state.accountModel && <button className="work-command mx-auto mt-3" disabled={state.accountLoading} onClick={() => void state.refreshAccountModel()}>刷新账号模型</button>}
               </div>}
@@ -242,16 +256,22 @@ export default function WorkbenchPage() {
                 {!!messages.length && <button type="button" className="work-command" disabled={running} title="保留原对话，在新对话里编辑仅含文字的本机摘录" onClick={continueChat}>带摘录续聊</button>}
               </div>}
               {document && document.content.length > segmentLength && <label className="flex items-center gap-2 text-xs">引用段落<select className="work-input" value={segment} onChange={e => { setSegment(Number(e.target.value)); setAttach(false); setAllowCloudImages(false); }}>{Array.from({ length: Math.ceil(document.content.length / segmentLength) }, (_, i) => <option key={i} value={i}>字符 {i * segmentLength + 1}–{Math.min((i + 1) * segmentLength, document.content.length)}</option>)}</select></label>}
+              {visionOnly && !budget.imageCount && <p className="mb-2 text-xs text-ink-secondary">请附加图片或改用文字模型。</p>}
               {visionAvailable && <label className="mb-2 flex gap-2 text-xs"><input type="checkbox" checked={accountVision} disabled={running} onChange={e => { setAccountVision(e.target.checked); setAllowCloudImages(false); }} />本次改用账号视觉模型 · {visionAvailable}</label>}
               {document && <label className="mb-2 flex items-center gap-2 text-xs text-ink-secondary"><input type="checkbox" checked={attach} onChange={(e) => setAttach(e.target.checked)} disabled={running} /><span className="truncate">将 {document.name} 发送给所选模型</span></label>}
-              {images.length > 0 && <div className="mb-3 flex flex-wrap gap-2">{images.map((image, index) => <figure key={`${image.name}-${index}`} className="relative w-20"><img className="h-16 w-20 rounded border border-line object-cover" src={image.dataUrl} alt={image.name} /><button type="button" className="work-icon absolute right-0 top-0 h-6 w-6 bg-surface" aria-label={`移除图片 ${image.name}`} title="移除图片" disabled={running} onClick={() => { imageEpoch.current++; setAllowCloudImages(false); setImages(current => current.filter((_, itemIndex) => itemIndex !== index)); }}><X size={14} /></button><figcaption className="truncate text-xs text-ink-secondary">{image.name}</figcaption></figure>)}</div>}
+              {originals.length > 0 && <div className="mb-3 flex flex-wrap gap-2">{originals.map((image, index) => <figure key={`${image.name}-${index}`} className="relative w-20"><img className="h-16 w-20 rounded border border-line object-cover" src={image.dataUrl} alt={image.name} /><button type="button" className="work-icon absolute right-0 top-0 h-6 w-6 bg-surface" aria-label={`移除图片 ${image.name}`} title="移除图片" disabled={running} onClick={() => { imageEpoch.current++; setReadingImages(false); setAllowCloudImages(false); setImages(current => current.filter((_, itemIndex) => itemIndex !== index)); }}><X size={14} /></button><figcaption className="truncate text-xs text-ink-secondary">{image.name}</figcaption></figure>)}</div>}
+              {readingImages ? <p role="status" className="text-xs">正在读取图片…</p> : <ImagePreflight plan={inputPlan} />}
+              <StudioLibrary disabled={readingImages || running || originals.length >= 3} onImage={image => {
+                setImages(old => old.length < 3 ? [...old, image] : old);
+                setAllowCloudImages(false); setError('');
+              }} />
               {conversationHasImages && <label className="mb-2 flex items-center gap-2 text-xs"><input type="checkbox" checked={onlyNewImages} onChange={e => { setOnlyNewImages(e.target.checked); setAllowCloudImages(false); }} />本次不发送历史图片，保留文字上下文</label>}
-              {cloudModel && (conversationHasImages && !onlyNewImages || images.length > 0) && <label className="mb-2 flex items-start gap-2 text-xs text-ink-secondary"><input className="mt-0.5" type="checkbox" checked={allowCloudImages} onChange={event => setAllowCloudImages(event.target.checked)} disabled={running} /><span>本次将把本机图片{!onlyNewImages && conversationHasImages ? '（含此前对话中的图片）' : ''}发送到云端模型。每次发送需重新授权。</span></label>}
-              {!(accountVision && visionAvailable) && selectedConnection?.capabilities?.vision?.state !== 'supported' && budget.imageCount > 0 && <p className="mb-2 text-xs text-ink-secondary">此模型的图片理解能力尚未验证，可能不支持图像输入。</p>}
+              {cloudModel && (conversationHasImages && !onlyNewImages || images.length > 0) && <label className="mb-2 flex items-start gap-2 text-xs text-ink-secondary"><input className="mt-0.5" type="checkbox" checked={allowCloudImages} onChange={event => setAllowCloudImages(event.target.checked)} disabled={running || waitingForImages} /><span>本次将把本机图片{!onlyNewImages && conversationHasImages ? '（含此前对话中的图片）' : ''}发送到云端模型。每次发送需重新授权。</span></label>}
+              {!useVision && selectedConnection?.capabilities?.vision?.state !== 'supported' && budget.imageCount > 0 && <p className="mb-2 text-xs text-ink-secondary">此模型的图片理解能力尚未验证，可能不支持图像输入。</p>}
               <div className="flex items-end gap-3"><textarea aria-label="消息" className="work-input min-h-24 resize-y" value={text} maxLength={100000} placeholder="输入任务或问题" onChange={(e) => writeMessage(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); } }} />
                 <input ref={imageInput} className="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple aria-label="选择图片附件" onChange={event => void chooseImages(event.currentTarget)} />
                 <button type="button" className="work-icon mb-1" title="附加图片" aria-label="附加图片" disabled={running} onClick={() => imageInput.current?.click()}><ImagePlus size={18} /></button>
-                {running ? <button type="button" className="work-icon mb-1" title="停止" aria-label="停止" onClick={() => conversation && state.cancel(conversation.id)}><Square size={18} /></button> : <button type="submit" className="work-icon mb-1 bg-brand text-white" title="发送" aria-label="发送" disabled={(!text.trim() && !images.length) || budget.tooLong || tooLarge || !available || selectedProfile === ACCOUNT_MODEL_ID && !state.accountModel || cloudModel && (conversationHasImages && !onlyNewImages || images.length > 0) && !allowCloudImages}><Send size={18} /></button>}
+                {running ? <button type="button" className="work-icon mb-1" title="停止" aria-label="停止" onClick={() => conversation && state.cancel(conversation.id)}><Square size={18} /></button> : <button type="submit" className="work-icon mb-1 bg-brand text-white" title="发送" aria-label="发送" disabled={waitingForImages || (!text.trim() && !images.length) || budget.tooLong || tooLarge || missingModel || needsConsent}><Send size={18} /></button>}
               </div>
             </div>
           </form>}

@@ -76,7 +76,7 @@ enum GeneratedImage {
 
 #[cfg(test)]
 fn parse_image_result(body: &[u8], endpoint: &Url) -> Result<GeneratedImage, String> {
-    parse_candidates(body, endpoint)?
+    parse_candidates(body, endpoint, false)?
         .into_iter()
         .next()
         .ok_or_else(|| "IMAGE_RESULT_INVALID_FORMAT".to_string())?
@@ -85,9 +85,15 @@ fn parse_image_result(body: &[u8], endpoint: &Url) -> Result<GeneratedImage, Str
 fn parse_candidates(
     body: &[u8],
     endpoint: &Url,
+    accepted: bool,
 ) -> Result<Vec<Result<GeneratedImage, String>>, String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "IMAGE_RESULT_INVALID_FORMAT")?;
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+        if accepted {
+            "IMAGE_RESULT_PENDING"
+        } else {
+            "IMAGE_RESULT_INVALID_FORMAT"
+        }
+    })?;
     let mut results = Vec::new();
     if let Some(items) = value["data"].as_array() {
         for item in items.iter().take(8) {
@@ -105,6 +111,25 @@ fn parse_candidates(
         }
     }
     if results.is_empty() {
+        let pending = [&value, &value["output"]].iter().any(|item| {
+            ["status", "task_status"].iter().any(|key| {
+                item[*key].as_str().is_some_and(|state| {
+                    matches!(
+                        state.trim().to_ascii_lowercase().as_str(),
+                        "pending"
+                            | "queued"
+                            | "running"
+                            | "processing"
+                            | "in_progress"
+                            | "submitted"
+                            | "accepted"
+                    )
+                })
+            })
+        });
+        if accepted || pending {
+            return Err("IMAGE_RESULT_PENDING".into());
+        }
         return Err("IMAGE_RESULT_INVALID_FORMAT".into());
     }
     Ok(results)
@@ -298,6 +323,9 @@ async fn download_image(url: Url, endpoint: &Url) -> Result<Vec<u8>, String> {
             url = prepare_image_url(next_url, endpoint)?;
             redirects += 1;
             continue;
+        }
+        if matches!(response.status().as_u16(), 401 | 403 | 404 | 410) {
+            return Err("IMAGE_RESULT_EXPIRED".into());
         }
         if response.status() != reqwest::StatusCode::OK {
             return Err("Image download failed".into());
@@ -602,7 +630,7 @@ pub async fn generate(
         return Err(provider_error(status.as_u16(), &bytes, !references.is_empty()).into());
     }
     let provider_endpoint = url;
-    let candidates = parse_candidates(&bytes, &provider_endpoint)?;
+    let candidates = parse_candidates(&bytes, &provider_endpoint, status.as_u16() == 202)?;
     drop(bytes);
     let mut results = Vec::new();
     let mut total = 0;
@@ -620,7 +648,7 @@ pub async fn generate(
                 total += encoded.len();
                 results.push(encoded);
             }
-            Ok(_) => break,
+            Ok(_) => error = "IMAGE_RESPONSE_TOO_LARGE".into(),
             Err(e) => error = e,
         }
     }
@@ -649,7 +677,9 @@ async fn receive_candidate(
             let bytes = download_image(image_url, provider_endpoint)
                 .await
                 .map_err(|error| match error.as_str() {
-                    "IMAGE_RESULT_TOO_LARGE" | "IMAGE_RESULT_INVALID_FORMAT" => error,
+                    "IMAGE_RESULT_TOO_LARGE"
+                    | "IMAGE_RESULT_INVALID_FORMAT"
+                    | "IMAGE_RESULT_EXPIRED" => error,
                     _ => "IMAGE_RESULT_DOWNLOAD_FAILED".into(),
                 })?;
             validate_generated_image(&bytes)?;
@@ -909,11 +939,34 @@ mod tests {
     }
 
     #[test]
+    fn reports_pending_without_exposing_provider_details_and_prefers_ready_results() {
+        let endpoint = Url::parse("https://models.example/v1/images/generations").unwrap();
+        for (body, accepted) in [
+            ("", true),
+            (
+                r#"{"output":{"task_status":"PENDING","task_id":"opaque"}}"#,
+                false,
+            ),
+            (r#"{"status":"in_progress"}"#, false),
+        ] {
+            assert_eq!(
+                parse_candidates(body.as_bytes(), &endpoint, accepted)
+                    .err()
+                    .as_deref(),
+                Some("IMAGE_RESULT_PENDING")
+            );
+        }
+        let ready = br#"{"status":"queued","data":[{"b64_json":"aGVsbG8="}]}"#;
+        assert!(parse_candidates(ready, &endpoint, true).unwrap()[0].is_ok());
+    }
+
+    #[test]
     fn accepts_valid_siblings_when_one_result_is_invalid() {
         let endpoint = Url::parse("https://models.example/v1/images/generations").unwrap();
         let items = parse_candidates(
             br#"{"data":[{}, {"b64_json":"aGVsbG8="},{"url":"https://cdn.example/image"}]}"#,
             &endpoint,
+            false,
         )
         .unwrap();
         assert_eq!(items.len(), 3);

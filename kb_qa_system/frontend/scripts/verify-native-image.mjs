@@ -4,7 +4,7 @@ import { chromium, expect } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { deflateSync } from 'node:zlib';
+import { largeGeneratedPng } from './image-fixtures.mjs';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { parseArgs, parseEnv } from 'node:util';
@@ -26,25 +26,6 @@ const root = path.resolve(values.output);
 await mkdir(root, { recursive: true });
 const output = await mkdtemp(path.join(root, 'run-'));
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
-function crc32(bytes) {
-  let crc = 0xffffffff;
-  for (const byte of bytes) { crc ^= byte; for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0); }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-function pngChunk(type, data) {
-  const name = Buffer.from(type), checksum = Buffer.alloc(4); checksum.writeUInt32BE(crc32(Buffer.concat([name, data])));
-  const size = Buffer.alloc(4); size.writeUInt32BE(data.length);
-  return Buffer.concat([size, name, data, checksum]);
-}
-function largeGeneratedPng(width, height) {
-  const scanlines = Buffer.alloc((width * 3 + 1) * height); let state = 0x7f4a7c15;
-  for (let y = 0; y < height; y++) for (let x = 0; x < width * 3; x++) {
-    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
-    scanlines[y * (width * 3 + 1) + x + 1] = state & 255;
-  }
-  const header = Buffer.alloc(13); header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header.set([8, 2, 0, 0, 0], 8);
-  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', header), pngChunk('IDAT', deflateSync(scanlines)), pngChunk('IEND', Buffer.alloc(0))]);
-}
 const dimensions = values['large-4k'] ? [3840, 2160] : [1600, 1024];
 const generatedPng = largeGeneratedPng(...dimensions);
 if (generatedPng.length <= (values['large-4k'] ? 20 : 4) * 1024 * 1024 || generatedPng.length > 64 * 1024 * 1024) throw new Error('Synthetic large PNG fixture has an unexpected size');

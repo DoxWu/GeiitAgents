@@ -21,6 +21,7 @@ from app.core.provider_image import (
     MAX_IMAGE_BYTES,
     MAX_IMAGE_DOWNLOAD_SECONDS,
     MAX_IMAGE_RESPONSE_BYTES,
+    ImageAddressUnavailableError,
     download_provider_image_url,
     receive_images,
 )
@@ -82,14 +83,20 @@ def _recovery_key(user_id: int, ticket: str) -> str:
     return f"image-recovery:{user_id}:{sha256(ticket.encode()).hexdigest()}"
 
 
-async def recover_server_image(user_id: int, ticket: str) -> dict[str, str]:
+async def recover_server_image(user_id: int, ticket: str) -> dict:
     key = _recovery_key(user_id, ticket)
     saved = RedisManager.get(key)
-    if not isinstance(saved, dict) or not saved.get('url'):
+    if not isinstance(saved, dict) or not isinstance(saved.get('url'), str) or not saved['url']:
         raise ImageGenerationError('图片取回凭据已失效。请先在供应商控制台核对结果。')
-    data_url = await _image_data_url_from_provider_url(saved['url'])
+    # Keep the original single-URL ticket readable across a rolling upgrade.
+    links = [saved['url']]
+    if isinstance(saved.get('additional_urls'), list):
+        links.extend(url for url in saved['additional_urls'][:7] if isinstance(url, str) and url)
+    results = await receive_images(
+        {'data': [{'url': link} for link in links]}, _image_data_url_from_provider_url
+    )
     RedisManager.delete(key)
-    return {'data_url': data_url, 'model': saved['model']}
+    return {**results, 'model': saved['model']}
 
 
 async def generate_server_image(
@@ -177,17 +184,23 @@ async def generate_server_image(
             async def download(url, failures=retry_urls):
                 try:
                     return await _image_data_url_from_provider_url(url)
+                except ImageAddressUnavailableError:
+                    raise
                 except ImageGenerationError:
                     if len(url) <= 16384:
                         failures.append(url)
                     raise
 
             try:
-                results = await receive_images(payload, download, _image_data_url)
+                results = await receive_images(
+                    payload, download, _image_data_url, accepted=response.status_code == 202
+                )
             except ImageGenerationError:
                 ticket = secrets.token_urlsafe(32)
                 if user_id and retry_urls and RedisManager.set(
-                    _recovery_key(user_id, ticket), {"url": retry_urls[0], "model": endpoint.model}, ttl=600
+                    _recovery_key(user_id, ticket),
+                    {"url": retry_urls[0], "additional_urls": retry_urls[1:8], "model": endpoint.model},
+                    ttl=600,
                 ):
                     return {"recovery_ticket": ticket, "model": endpoint.model}
                 if retry_urls:

@@ -68,11 +68,10 @@ export async function checkImageStudio(page, output, bodies, png, checks = [], e
   await expect.poll(() => bodies.length).toBe(priorRequests + 1);
   await button('新建图片任务').click();
   await expect(field('图片提示词')).toHaveValue('');
-  await page.waitForTimeout(1700);
   await expect(studio.getByRole('img', { name: '模型生成结果', exact: true })).toHaveCount(0);
   await field('图片任务').selectOption(secondId);
-  await expect(studio.getByRole('img', { name: '模型生成结果', exact: true })).toHaveCount(0);
-  checks.push('switch cancels in-flight generation; late response does not enter either task');
+  await expect(studio.getByRole('img', { name: '模型生成结果', exact: true })).toBeVisible();
+  checks.push('switch keeps generation active and the late response returns only to its owner');
 
   await field('图片宽度（像素）').fill('1008'); await field('图片高度（像素）').fill('784');
   await button('应用尺寸').click();

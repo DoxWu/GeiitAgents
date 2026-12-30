@@ -35,7 +35,7 @@ beforeEach(async () => {
   vi.mocked(probeToolCallModel).mockReset();
   vi.mocked(completeAccountModel).mockReset(); vi.mocked(completeAccountVision).mockReset(); vi.mocked(getAccountModel).mockReset();
   useAuthStore.setState({ user: null, isAuthenticated: false });
-  store.setState({ accountModel: null });
+  store.setState({ accountModel: null, standaloneVision: null });
   await store.getState().unlock(password); await store.getState().saveProfile(profile, "fixture-key");
 });
 afterEach(async () => { await store.getState().lock(); vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -418,6 +418,60 @@ it("uses the authorized account model when no personal connection exists", async
   expect(completeModel).not.toHaveBeenCalled();
   expect(completeAccountModel).toHaveBeenCalledWith([{ role: "user", content: "hello" }], expect.any(AbortSignal), expect.any(Function), expect.any(Function));
   expect(store.getState().conversations[0].messages[1]).toMatchObject({ content: "cloud reply", model: "actual-server-model" });
+});
+
+it('recognizes a chart with a vision-only account, keeps text routes unavailable and clears on logout', async () => {
+  login();
+  await store.getState().removeProfile(profile.id);
+  vi.mocked(getAccountModel).mockResolvedValue({ visionModel: 'only-vision' });
+  vi.mocked(completeAccountVision).mockResolvedValue({ content: chartImageReply, model: 'only-vision', finish_reason: 'stop' });
+  await store.getState().refreshAccountModel();
+  expect(store.getState().accountModel).toBeNull();
+  expect(store.getState().standaloneVision).toEqual({ userId: 42, visionModel: 'only-vision' });
+  const chart = await store.getState().extractChartImage(ACCOUNT_MODEL_ID, chartImage, '', true, new AbortController().signal);
+  expect(chart.input.csv).toContain('一月,20');
+  await expect(store.getState().startDocumentTask(ACCOUNT_MODEL_ID, { title: 'test', instruction: 'text' }, true)).rejects.toThrow('没有可用');
+  expect(completeAccountVision).toHaveBeenCalledOnce();
+  expect(completeAccountModel).not.toHaveBeenCalled();
+  useAuthStore.setState({ user: null, isAuthenticated: false });
+  expect(store.getState().standaloneVision).toBeNull();
+});
+
+it('calls a vision-only account for chat and workflow images, never for a text-only request', async () => {
+  login();
+  await store.getState().removeProfile(profile.id);
+  store.setState({ standaloneVision: { userId: 42, visionModel: 'picture-only' } });
+  vi.mocked(completeAccountVision).mockResolvedValue({ content: 'visible', model: 'picture-only', finish_reason: 'stop' });
+  const id = store.getState().newConversation();
+  await expect(store.getState().send(id, 'inspect', [chartImage], false, false, true)).rejects.toThrow('授权');
+  await expect(store.getState().send(id, 'inspect', [], true, false, true)).rejects.toThrow('需要图片');
+  await store.getState().send(id, 'inspect', [chartImage], true, false, true);
+  expect(store.getState().conversations[0].messages.at(-1)).toMatchObject({ content: 'visible', model: 'picture-only' });
+  await expect(store.getState().send(id, 'skip history', [], true, true, true)).rejects.toThrow('需要图片');
+  const photo = newWorkflowNode('input_image', 0), visual = newWorkflowNode('generate_document', 1);
+  const graph = await store.getState().saveWorkflow({ ...newWorkflow(), nodes: [photo, visual], edges: [{ from: photo.id, to: visual.id }] });
+  const input = { reference: '', csv: '', files: [{ nodeId: photo.id, kind: 'input_image' as const, image: chartImage }] };
+  await store.getState().startWorkflow(graph.id, graph.revision, input, ACCOUNT_MODEL_ID, true);
+  expect(completeAccountVision).toHaveBeenCalledTimes(2);
+  expect(completeAccountModel).not.toHaveBeenCalled();
+  expect(completeModel).not.toHaveBeenCalled();
+});
+
+it('uses only the chosen account vision model for an authorized document with images', async () => {
+  login();
+  const input = { title: 'Visual document', instruction: 'Read picture', referenceImages: [chartImage], accountVision: 'fixture-vision' };
+  store.setState({ accountModel: { userId: 42, model: 'main', visionModel: 'other' } });
+  await expect(store.getState().startDocumentTask(ACCOUNT_MODEL_ID, input, true)).rejects.toThrow('重新选择');
+  store.setState({ accountModel: { userId: 42, model: 'main', visionModel: 'fixture-vision' } });
+  await expect(store.getState().startDocumentTask(ACCOUNT_MODEL_ID, input, false)).rejects.toThrow('授权');
+  await expect(store.getState().startDocumentTask(ACCOUNT_MODEL_ID, { ...input, textOnly: true }, true)).rejects.toThrow('待发送图片');
+  expect(completeAccountVision).not.toHaveBeenCalled();
+  vi.mocked(completeAccountVision).mockResolvedValue({ content: '# checked image', finish_reason: 'stop', model: 'fixture-vision' });
+  const id = await store.getState().startDocumentTask(ACCOUNT_MODEL_ID, input, true);
+  expect(completeAccountVision).toHaveBeenCalledOnce();
+  expect(vi.mocked(completeAccountVision).mock.calls[0][0][1].content).toContainEqual({ type: 'image_url', image_url: { url: chartImage.dataUrl } });
+  expect(store.getState().toolRuns.find(run => run.taskId === id)).toMatchObject({ model: 'fixture-vision', status: 'succeeded' });
+  expect(completeAccountModel).not.toHaveBeenCalled();
 });
 
 it("blocks unauthorized accounts before dispatch and does not silently switch a missing personal profile", async () => {
@@ -849,6 +903,28 @@ it('reviews only the generated PNG, requires cloud consent, and encrypts the rev
   expect(localStorage.getItem(VAULT_STORAGE_KEY)).not.toContain('图例颜色相近');
   await store.getState().lock(); await store.getState().unlock(password);
   expect(store.getState().taskRuns[0].chartReview?.answer).toBe('图例颜色相近，建议提高对比度。');
+});
+it('keeps account chart reviews bound to the authorized account, response and original chart', async () => {
+  login();
+  store.setState({ standaloneVision: { userId: 42, visionModel: 'vision' } });
+  const id = await store.getState().startChartTask(chartInput, crypto.randomUUID()), artifact = store.getState().artifacts[0];
+  const review = (allowed: boolean) => store.getState().reviewChartImage(id, artifact.id, ACCOUNT_MODEL_ID, chartImage, allowed, new AbortController().signal);
+  await expect(review(false)).rejects.toThrow('授权');
+  expect(completeAccountVision).not.toHaveBeenCalled();
+  vi.mocked(completeAccountVision).mockResolvedValueOnce({ content: 'cut', finish_reason: 'length', model: 'vision' });
+  await expect(review(true)).rejects.toThrow('未正常完成');
+  let release!: () => void;
+  vi.mocked(completeAccountVision).mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ content: 'stale', model: 'vision' }); }));
+  const pending = review(true);
+  store.setState({ standaloneVision: { userId: 42, visionModel: 'new-vision' } });
+  release();
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  expect(store.getState().taskRuns[0].chartReview).toBeUndefined();
+  vi.mocked(completeAccountVision).mockResolvedValueOnce({ content: '清楚。', finish_reason: 'stop', model: 'actual' });
+  await review(true);
+  expect(store.getState().taskRuns[0].chartReview).toMatchObject({ model: 'actual', profileId: ACCOUNT_MODEL_ID, answer: '清楚。', artifactSha256: artifact.sha256 });
+  expect(completeAccountModel).not.toHaveBeenCalled();
+  expect(completeModel).not.toHaveBeenCalled();
 });
 it('requires per-run opt-in before a relay model can inspect a chart image', async () => {
   await store.getState().saveProfile({ ...profile, id: 'relay', name: 'relay', mode: 'relay', baseUrl: 'https://models.example/v1' }, 'relay-key');

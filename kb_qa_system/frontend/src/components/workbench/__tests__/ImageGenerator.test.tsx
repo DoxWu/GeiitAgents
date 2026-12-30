@@ -1,3 +1,4 @@
+import { webcrypto } from 'node:crypto';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { useWorkbenchStore } from '@/store/workbenchStore';
@@ -9,7 +10,7 @@ const capture = () => () => true;
 vi.mock('@/hooks/useWorkbenchFence', () => ({ useWorkbenchFence: () => capture }));
 const reference: WorkImage = { name: 'first.png', mimeType: 'image/png', bytes: 8, dataUrl: 'data:image/png;base64,iVBORw0KGgo=' };
 const initial = useWorkbenchStore.getState();
-afterEach(() => { cleanup(); useWorkbenchStore.setState(initial); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); useWorkbenchStore.setState(initial); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it('revokes consent and cancels old generation when reference images change', async () => {
   let resolve!: (image: WorkImage) => void;
@@ -32,6 +33,9 @@ it('revokes consent and cancels old generation when reference images change', as
 });
 
 it('keeps a studio job running across format changes and lets its owner cancel explicitly', async () => {
+  vi.stubGlobal('crypto', webcrypto);
+  const mark = vi.fn().mockResolvedValue(undefined);
+  useWorkbenchStore.setState({ saveImageTask: mark });
   let resolve!: (image: WorkImage) => void;
   const generate = vi.fn<typeof initial.generateImage>(() => new Promise(done => { resolve = done; }));
   useWorkbenchStore.setState({ unlocked: true, profiles: [{ id: 'direct', name: 'direct', mode: 'direct', baseUrl: 'https://models.example/v1', model: 'chat', imageModel: 'gpt-image-2.6-flare', hasKey: true }], generateImage: generate });
@@ -41,6 +45,7 @@ it('keeps a studio job running across format changes and lets its owner cancel e
   fireEvent.click(screen.getByText('由模型生成图片')); fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button', { name: '生成图片并放入设计' }));
   await waitFor(() => expect(generate).toHaveBeenCalledTimes(1));
+  expect(mark.mock.calls[0][0].pendingSince).toBeTruthy();
   const signal = generate.mock.calls[0][3]!;
   view.rerender(<ImageGenerator contextKey="task" requestPrompt="subject" output={{ format: 'gif', frameCount: 12 }} onImage={onImage} />);
   expect(signal.aborted).toBe(false);

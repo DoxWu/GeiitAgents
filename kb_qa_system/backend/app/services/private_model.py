@@ -9,11 +9,16 @@ from collections.abc import AsyncGenerator
 from urllib.parse import urlsplit
 
 import httpx
-from app.core.image_request import image_target, image_request_options, image_error_message
 
+from app.core.image_request import image_error_message, image_request_options, image_target
 from app.core.model_text_stream import read_text_response
+from app.core.provider_image import (
+    MAX_IMAGE_RESPONSE_BYTES,
+    image_data_url,
+    image_data_url_from_provider_url,
+    receive_images,
+)
 from app.core.provider_image import ProviderImageError as ImageGenerationError
-from app.core.provider_image import MAX_IMAGE_RESPONSE_BYTES, image_data_url, image_data_url_from_provider_url, receive_images
 from app.schemas.private_model import PrivateCompletion, PrivateImageGeneration, PrivateModelList
 
 
@@ -129,10 +134,12 @@ async def generate_private_image(request: PrivateImageGeneration, api_key: str) 
                         data = json.loads(chunks)
                     except ValueError:
                         data = {}
-                    if response.status_code != 200:
+                    if not 200 <= response.status_code < 300:
                         raise PrivateModelError(429 if response.status_code == 429 else 502,
                                                 image_error_message(response.status_code, data, bool(request.reference_images)))
-                    return await receive_images(data, image_data_url_from_provider_url, image_data_url)
+                    return await receive_images(
+                        data, image_data_url_from_provider_url, image_data_url, accepted=response.status_code == 202
+                    )
     except PrivateModelError:
         raise
     except ImageGenerationError as exc:

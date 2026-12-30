@@ -66,7 +66,8 @@ export function validateGeneratedImageAsset(image: GeneratedWorkImage): void {
   if (result.bytes !== image.bytes || result.mimeType !== image.mimeType) throw new Error(INVALID);
 }
 
-// Extra results belong to the running task. Never write them into a single-image draft implicitly.
+// Transport adapters also serve single-image editors. The studio snapshots all
+// alternatives in its receipt before any cloning, persistence or task switch.
 const alternatives = new WeakMap<GeneratedWorkImage, GeneratedWorkImage[]>();
 export function imageBatch(images: GeneratedWorkImage[]) {
   if (!images.length) throw new Error('图片服务没有返回可用图片。');

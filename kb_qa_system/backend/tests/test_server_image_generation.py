@@ -347,8 +347,8 @@ def test_provider_image_url_obeys_total_download_deadline(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('status', [200, 503, 202])
-async def test_no_second_image_post_after_uncertain_or_accepted_result(monkeypatch, status):
+@pytest.mark.parametrize(('status', 'count'), [(200, 1), (200, 3), (503, 0), (202, 0)])
+async def test_no_second_image_post_after_uncertain_or_accepted_result(monkeypatch, status, count):
     endpoints = [ProviderEndpointConfig(name=n, type='openai_images', model=n, api_key='test',
                                         api_base='https://example.test/v1', enabled=True)
                  for n in ['main', 'backup']]
@@ -357,10 +357,11 @@ async def test_no_second_image_post_after_uncertain_or_accepted_result(monkeypat
     posts, cache = [], {}
     def handler(request):
         posts.append(request.method)
-        return httpx.Response(status, json={'data': [{'url': 'https://assets.example.test/signed'}]} if status == 200 else {})
+        return httpx.Response(status, json={'data': [{'url': f'https://assets.example.test/signed/{i}'} for i in range(count)]} if status == 200 else {})
     client = httpx.AsyncClient
     monkeypatch.setattr(image_generation.httpx, 'AsyncClient', lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
-    download = AsyncMock(side_effect=[image_generation.ImageGenerationError('network'), 'image-data'])
+    download = AsyncMock(side_effect=[image_generation.ImageGenerationError('network') for _ in range(count)]
+                         + [f'image-{i}' for i in range(count)])
     monkeypatch.setattr(image_generation, '_image_data_url_from_provider_url', download)
     monkeypatch.setattr(image_generation.RedisManager, 'set', lambda k, v, ttl: cache.setdefault(k, v) and ttl == 600)
     monkeypatch.setattr(image_generation.RedisManager, 'get', cache.get)
@@ -372,10 +373,15 @@ async def test_no_second_image_post_after_uncertain_or_accepted_result(monkeypat
         ticket = result['recovery_ticket']
         with pytest.raises(image_generation.ImageGenerationError):
             await image_generation.recover_server_image(3, ticket)
-        assert (await image_generation.recover_server_image(2, ticket))['data_url'] == 'image-data'
-        assert download.await_count == 2 and not cache
-    else:
+        if count == 1:
+            next(iter(cache.values())).pop('additional_urls', None)  # Ticket issued by an older API.
+        recovered = await image_generation.recover_server_image(2, ticket)
+        assert [recovered['data_url'], *recovered.get('additional_images', [])] == [f'image-{i}' for i in range(count)]
+        assert download.await_count == count * 2 and not cache
         with pytest.raises(image_generation.ImageGenerationError):
+            await image_generation.recover_server_image(2, ticket)
+    else:
+        with pytest.raises(image_generation.ImageGenerationError, match="异步任务" if status == 202 else "结果不明"):
             await generate
     assert posts == ['POST']
 
@@ -392,3 +398,27 @@ async def test_multiple_results_keep_valid_images_when_a_sibling_is_broken():
     result = await receive_images(payload, download)
     assert result['data_url'].startswith('data:image/png;')
     assert result['additional_images'] == [result['data_url']]
+
+
+@pytest.mark.asyncio
+async def test_pending_status_is_sanitized_and_never_hides_ready_results(monkeypatch):
+    from app.core import provider_image
+
+    payload = {"output": {"task_status": "PENDING", "task_id": "opaque-task-id"}}
+    with pytest.raises(provider_image.ProviderImageError, match="异步任务") as exc:
+        await provider_image.receive_images(payload, AsyncMock())
+    assert "opaque" not in str(exc.value)
+    monkeypatch.setattr(provider_image, "MAX_IMAGE_RESPONSE_BYTES", 6)
+    payload["data"] = [{"b64_json": text} for text in ("aaa", "bbbb", "cc")]
+    result = await provider_image.receive_images(payload, AsyncMock(), str, accepted=True)
+    assert result == {"data_url": "aaa", "additional_images": ["cc"]}
+
+
+def test_expired_address_does_not_leak_or_offer_a_retry_ticket(monkeypatch):
+    from app.core.provider_image import ImageAddressUnavailableError
+
+    response = httpx.Response(410)
+    monkeypatch.setattr(image_generation, "public_get", lambda *_args, **_kwargs: response)
+    with pytest.raises(ImageAddressUnavailableError, match="失效") as exc:
+        image_generation._download_provider_image_url("https://images.example/path?token=opaque")
+    assert "opaque" not in str(exc.value)
