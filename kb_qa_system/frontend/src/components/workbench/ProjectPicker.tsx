@@ -30,6 +30,12 @@ export function useProject<T extends object>(kind: ProjectKind, title: string, c
       previous.current = undefined; setId(project.id); setError('');
     } catch { setError('草稿无法读取，原记录已保留。'); }
   }
+  function saveCopy(nextTitle: string, nextContent: T, nextImages: WorkImage[] = originals) {
+    const copy: EditorProject = { id: crypto.randomUUID(), kind, title: nextTitle.trim().slice(0, 120) || '未命名',
+      updatedAt: new Date().toISOString(), content: JSON.stringify(nextContent), images: nextImages };
+    updateProject(copy.id, copy);
+    load(copy);
+  }
   const current = saved.find(p => p.id === id);
   const picker = <div className="grid min-w-0 gap-1"><div className="flex flex-wrap items-center gap-2">
     <select className="work-input min-w-0 flex-1" aria-label="本机加密草稿" value={current?.id ?? ''} onChange={e => { const p = saved.find(v => v.id === e.target.value); if (p) load(p); }}>
@@ -39,5 +45,5 @@ export function useProject<T extends object>(kind: ProjectKind, title: string, c
     <button type="button" className="work-command" onClick={() => { fresh(); reset(); }}>新草稿</button>
     {current && <button type="button" className="work-command" onClick={() => { if (window.confirm('删除这份本机草稿？')) { store.updateProject(id); fresh(); reset(); } }}>删除草稿</button>}
   </div>{error && <p role="alert" className="text-sm text-danger">{error}</p>}</div>;
-  return { id, picker, fresh, load, saved };
+  return { id, picker, fresh, load, saveCopy, saved };
 }

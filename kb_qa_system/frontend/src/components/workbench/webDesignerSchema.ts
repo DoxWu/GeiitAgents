@@ -37,7 +37,8 @@ export interface WebDesignComponent {
   height: number;
   background: string;
   color: string;
-  imageIndex?: number;
+  imageId?: string;
+  bindFirst?: boolean;
 }
 
 export interface WebDesignColors {
@@ -57,7 +58,7 @@ export const initialColors: WebDesignColors = {
 export const defaultWebComponents: WebDesignComponent[] = [
   { id: 'starter-nav', kind: 'navbar', label: '主导航', content: '首页\n服务\n案例\n联系', description: '顶部品牌导航，简洁清楚，移动端可折叠。', shape: 'outline', x: 4, y: 3, width: 92, height: 10, background: '#ffffff', color: initialColors.primary },
   { id: 'starter-title', kind: 'text', label: '主标题', content: '为你的内容设计一个清晰的入口', description: '页面首屏主标题与简短介绍，突出品牌价值。', shape: 'rectangle', x: 7, y: 21, width: 45, height: 24, background: '#ffffff', color: initialColors.text },
-  { id: 'starter-image', kind: 'image', label: '主视觉', content: '展示品牌或产品图片', description: '使用上传的主视觉图片，保持主体完整。', shape: 'rounded', x: 57, y: 20, width: 36, height: 31, background: '#ffffff', color: initialColors.text, imageIndex: 0 },
+  { id: 'starter-image', kind: 'image', label: '主视觉', content: '展示品牌或产品图片', description: '使用上传的主视觉图片，保持主体完整。', shape: 'rounded', x: 57, y: 20, width: 36, height: 31, background: '#ffffff', color: initialColors.text, bindFirst: true },
   { id: 'starter-button', kind: 'button', label: '行动按钮', content: '了解更多', description: '引导访客查看服务或发起咨询。', shape: 'pill', x: 7, y: 51, width: 24, height: 9, background: initialColors.button, color: '#ffffff' },
   { id: 'starter-tabs', kind: 'tabs', label: '内容页签', content: '服务\n案例\n联系', description: '用页签切换服务、案例和联系信息。', shape: 'rounded', x: 7, y: 69, width: 86, height: 13, background: '#ffffff', color: initialColors.primary },
 ];
@@ -79,7 +80,7 @@ function bounded(component: WebDesignComponent): WebDesignComponent {
   };
 }
 
-export function normalizeWebComponents(value: unknown): WebDesignComponent[] {
+export function normalizeWebComponents(value: unknown, assets: { id: string }[] = []): WebDesignComponent[] {
   if (!Array.isArray(value)) return structuredClone(defaultWebComponents);
   if (value.length === 0) return [];
   if (value.length > 16) return structuredClone(defaultWebComponents);
@@ -87,7 +88,7 @@ export function normalizeWebComponents(value: unknown): WebDesignComponent[] {
   const ids = new Set<string>();
   for (const raw of value) {
     if (!raw || typeof raw !== 'object') continue;
-    const item = raw as Partial<WebDesignComponent>;
+    const item = raw as Partial<WebDesignComponent> & { imageIndex?: number };
     if (typeof item.id !== 'string' || !item.id || item.id.length > 100 || ids.has(item.id)
       || !allowedKinds.has(String(item.kind))) continue;
     const kind = webComponentKinds.find(candidate => candidate.id === item.kind)!;
@@ -104,15 +105,21 @@ export function normalizeWebComponents(value: unknown): WebDesignComponent[] {
       height: Number(item.height) || kind.height,
       background: typeof item.background === 'string' && COLOR.test(item.background) ? item.background : initialColors.surface,
       color: typeof item.color === 'string' && COLOR.test(item.color) ? item.color : initialColors.text,
-      ...(Number.isInteger(item.imageIndex) && Number(item.imageIndex) >= 0 && Number(item.imageIndex) < 50 ? { imageIndex: item.imageIndex } : {}),
     });
+    if (kind.id === 'image') {
+      if (typeof item.imageId === 'string' && item.imageId) component.imageId = item.imageId.slice(0, 80);
+      else if (Number.isInteger(item.imageIndex) && item.imageIndex! >= 0 && item.imageIndex! < 50) {
+        component.imageId = assets[item.imageIndex!]?.id ?? 'missing-' + (item.imageIndex! + 1);
+        if (!assets.length && item.imageIndex === 0) { delete component.imageId; component.bindFirst = true; }
+      } else if (item.bindFirst === true) component.bindFirst = true;
+    }
     components.push(component);
     ids.add(component.id);
   }
   return components.length ? components : structuredClone(defaultWebComponents);
 }
 
-export function createWebComponent(kind: WebComponentKind, count: number): WebDesignComponent {
+export function createWebComponent(kind: WebComponentKind, count: number, firstAsset?: string): WebDesignComponent {
   const template = webComponentKinds.find(item => item.id === kind)!;
   const offset = count % 6;
   return bounded({
@@ -128,7 +135,7 @@ export function createWebComponent(kind: WebComponentKind, count: number): WebDe
     height: template.height,
     background: ['button', 'floating-button'].includes(kind) ? initialColors.button : initialColors.surface,
     color: ['button', 'floating-button'].includes(kind) ? '#ffffff' : initialColors.text,
-    ...(kind === 'image' ? { imageIndex: 0 } : {}),
+    ...(kind === 'image' ? firstAsset ? { imageId: firstAsset } : { bindFirst: true } : {}),
   });
 }
 

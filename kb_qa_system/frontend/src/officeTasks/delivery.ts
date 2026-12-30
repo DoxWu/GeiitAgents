@@ -1,10 +1,11 @@
 import type { TaskRun, WorkArtifact } from '@/types/workbench';
+import { WEB_SPEC } from './webAssets';
 
 /** Exercise the same offline renderer used by the download button, before reporting success. */
 export async function deliveryError(task: Pick<TaskRun, 'title' | 'outputFormat' | 'sourceName' | 'sourceContent' | 'referenceImages'>,
   artifact: Pick<WorkArtifact, 'content' | 'finishReason'>, signal: AbortSignal): Promise<string | undefined> {
   const { content, finishReason } = artifact;
-  const format = task.outputFormat;
+  const format = task.sourceName === WEB_SPEC ? 'html' : task.outputFormat;
   if (!format && task.sourceName !== 'pptx-layout.json') return;
   try {
     if (finishReason && finishReason !== 'stop') throw new Error('模型没有完整输出，请检查截断内容。');
@@ -22,7 +23,7 @@ export async function deliveryError(task: Pick<TaskRun, 'title' | 'outputFormat'
       return;
     }
     if (format === 'html') {
-      (await import('./html')).generatedHtmlDocument(content, task.referenceImages);
+      (await import('./html')).generatedHtmlDocument(content, task);
       return;
     }
     if (!format || format === 'markdown') return;

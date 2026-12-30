@@ -8,6 +8,7 @@ import { Hint } from './Hint';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ClipboardList, FileUp, Loader2, Play, Plus, RotateCcw, Square, Trash2, XCircle } from 'lucide-react';
 import { DocumentArtifact } from './DocumentArtifact';
+import { WEB_SPEC } from '@/officeTasks/webAssets';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
 import { readLocalDocument } from '@/localKnowledge/documentImport';
 import { useImageIntake } from '@/hooks/useImageIntake';
@@ -24,7 +25,7 @@ const statusText: Record<TaskRun['status'], string> = { running: '运行中', su
 
 const PptxDesigner = lazy(() => import('./PptxDesigner').then(m => ({ default: m.PptxDesigner })));
 const OfficeTemplateEditor = lazy(() => import('./OfficeTemplateEditor'));
-export function DocumentTasks({ active = true }: { active?: boolean }) {
+export function DocumentTasks({ active = true, openWeb }: { active?: boolean; openWeb?: (taskId: string) => void }) {
   const store = useWorkbenchStore();
   const capture = useWorkbenchFence(), fileRequest = useRef(0), navigationVersion = useRef(0);
   const [selectedId, setSelectedId] = useState(() => store.taskRuns.find(item => item.type === 'document.generate-markdown')?.id ?? '');
@@ -55,6 +56,7 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
   const task = documentTasks.find(item => item.id === selectedId);
   const creating = !task;
   const pptTask = task && ['pptx-design.json', 'pptx-layout.json'].includes(task.sourceName ?? '');
+  const webTask = task?.sourceName === WEB_SPEC;
   const artifacts = task ? store.artifacts.filter(item => item.kind === 'markdown' && task.artifactIds.includes(item.id)) : [];
   const tools = task ? store.toolRuns.filter(item => item.taskId === task.id) : [];
   const profile = store.profiles.find(item => item.id === profileId);
@@ -115,6 +117,11 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
     setConsent(false); setError(''); setReferenceImages(next);
   }
   function reuse(item: TaskRun) {
+    if (openWeb && item.sourceName === WEB_SPEC) {
+      setConsent(false);
+      openWeb(item.id);
+      return;
+    }
     setTemplateId(null);
     project.fresh();
     fileRequest.current++; navigationVersion.current++;
@@ -154,7 +161,7 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
       <div>
         {task && <section className="py-6" aria-label="任务详情">
           <div className="flex flex-wrap items-start gap-3"><div className="min-w-0 flex-1"><h2 className="truncate text-lg font-semibold">{task.title}</h2><p className="mt-1 text-xs text-ink-secondary">{statusText[task.status]} · {new Date(task.updatedAt).toLocaleString()}</p></div>
-            {task.status === 'running' ? <button className="work-command" onClick={() => store.cancelTask(task.id)}><Square size={15} />停止</button> : <button className="work-command" onClick={() => reuse(task)}><RotateCcw size={15} />{pptTask ? '继续编辑与导出 PPTX' : '复用输入新建'}</button>}
+            {task.status === 'running' ? <button className="work-command" onClick={() => store.cancelTask(task.id)}><Square size={15} />停止</button> : <button className="work-command" onClick={() => reuse(task)}><RotateCcw size={15} />{pptTask ? '继续编辑与导出 PPTX' : webTask && openWeb ? '复制到网页画布' : '复用输入新建'}</button>}
             <button className="work-icon" title="删除任务" aria-label="删除任务" disabled={task.status === 'running'} onClick={() => { if (window.confirm('删除此任务、工具记录和成果？')) void store.removeTask(task.id).catch(e => setError(e instanceof Error ? e.message : '删除失败。')); }}><Trash2 size={16} /></button></div>
           {task.error && <p className="mt-3 text-sm text-danger">{task.error}</p>}
           {task.status === 'running' && <ModelProgress owner={'task:' + task.id} />}
@@ -165,7 +172,7 @@ export function DocumentTasks({ active = true }: { active?: boolean }) {
             {tool.outputArtifactId && <p>{tool.previousArtifactId ? `基于版本 ${artifacts.find(item => item.id === tool.previousArtifactId)?.version ?? '未知'} · ` : ''}生成版本 {artifacts.find(item => item.id === tool.outputArtifactId)?.version ?? '未知'}</p>}
             {tool.outputName && <p>{tool.outputName} · SHA-256 {tool.outputSha256?.slice(0, 12)}…</p>}{tool.error && <p>{tool.error}</p>}{tool.warnings?.map(warning => <p key={warning}>{warning}</p>)}</div>)}</details>
           {store.storageError && <button className="work-command mt-3" onClick={() => void store.retryStorage().catch(e => setError(e instanceof Error ? e.message : '保存失败。'))}>重试本机保存</button>}
-          {pptTask ? <p className="mt-4 text-sm text-ink-secondary">{task.status === 'succeeded' ? '逐页文字已校验，可继续编辑并导出 PPTX。' : '原设计已保留，可复用设计后重试。'}</p> : !!artifacts.length && <DocumentArtifact key={task.id} versions={artifacts} preferredFormat={task.outputFormat} />}
+          {pptTask ? <p className="mt-4 text-sm text-ink-secondary">{task.status === 'succeeded' ? '逐页文字已校验，可继续编辑并导出 PPTX。' : '原设计已保留，可复用设计后重试。'}</p> : !!artifacts.length && <DocumentArtifact key={task.id} versions={artifacts} preferredFormat={webTask ? 'html' : task.outputFormat} />}
         </section>}
       </div>
       <div hidden={!creating}>

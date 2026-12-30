@@ -3,7 +3,7 @@
 import { chromium, expect } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import JSZip from 'jszip';
@@ -15,12 +15,12 @@ await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
 const port = probe.address().port;
 await new Promise(resolve => probe.close(resolve));
 const base = 'http://127.0.0.1:' + port;
-let app, browser, page;
+let app, browser, page, profile;
 const errors = [], checks = [];
 try {
   let context;
   if (native) {
-    const profile = await mkdtemp(path.join(tmpdir(), 'geiit-flow-qa-'));
+    profile = await mkdtemp(path.join(tmpdir(), 'geiit-flow-qa-'));
     app = spawn(path.resolve('src-tauri/target-dev/release/geiit-workbench.exe'), [], { windowsHide: true, stdio: 'ignore', env: {
       ...process.env, WEBVIEW2_USER_DATA_FOLDER: profile,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=' + port,
@@ -41,7 +41,7 @@ try {
   await context.route('**/*', route => {
     const url = new URL(route.request().url());
     if (url.pathname.startsWith('/api/v1/')) return route.fulfill({ json: [] });
-    if (['https:', 'http:'].includes(url.protocol) && !['tauri.localhost', '127.0.0.1', 'ipc.localhost'].includes(url.hostname)) return route.abort();
+    if (['https:', 'http:'].includes(url.protocol) && !['tauri.localhost', '127.0.0.1', 'ipc.localhost', 'geiit-preview.localhost'].includes(url.hostname)) return route.abort();
     return route.continue();
   });
   await context.routeWebSocket('**/ws/notifications', () => {});
@@ -52,6 +52,11 @@ try {
   const click = name => button(name).click();
   const password = 'synthetic-test-vault';
   await field('解锁口令').fill(password); await field('确认口令').fill(password); await click('创建');
+  if (process.argv.includes('--web-assets')) {
+    await (await import('./web-assets-qa.mjs')).trialWebAssets(page, password, native, checks);
+    expect(errors).toEqual([]);
+    console.log(JSON.stringify({ native, checks, errors }));
+  } else {
   await tab('任务'); await tab('长任务');
   await field('工作流名称').fill('合成月报验收');
   await click('添加整理 Markdown');
@@ -117,10 +122,16 @@ try {
   }
   expect(errors).toEqual([]);
   console.log(JSON.stringify({ native, checks, bytes: bytes.length, errors }));
+  }
 } catch (error) {
   console.error({ checks, errors, page: await page?.locator('body').innerText({ timeout: 1000 }).catch(() => '') });
   throw error;
 } finally {
   await browser?.close().catch(() => {});
-  if (app?.exitCode === null) app.kill();
+  if (app?.exitCode === null) {
+    const done = new Promise(resolve => app.once('exit', resolve));
+    app.kill(); await done;
+  }
+  if (profile && path.dirname(profile) === path.resolve(tmpdir()) && path.basename(profile).startsWith('geiit-flow-qa-'))
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
 }

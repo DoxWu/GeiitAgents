@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { GripVertical, MoveDiagonal2 } from 'lucide-react';
-import type { WorkImage } from '@/types/workbench';
+import type { WebAsset } from '@/officeTasks/webAssets';
 import { moveWebComponent, resizeWebComponent, shapeRadius, type WebDesignComponent } from './webDesignerSchema';
 
 interface Props {
   components: WebDesignComponent[];
-  images: WorkImage[];
+  images: WebAsset[];
   selectedId: string;
   onSelect: (id: string) => void;
   onChange: Dispatch<SetStateAction<WebDesignComponent[]>>;
@@ -20,7 +20,7 @@ type Interaction = {
   canvasHeight: number;
 };
 
-function ComponentContent({ component, images }: { component: WebDesignComponent; images: WorkImage[] }) {
+function ComponentContent({ component, images }: { component: WebDesignComponent; images: WebAsset[] }) {
   const [activeTab, setActiveTab] = useState(0);
   const lines = component.content.split('\n').map(value => value.trim()).filter(Boolean);
   const itemStyle = { backgroundColor: component.background, color: component.color };
@@ -28,10 +28,10 @@ function ComponentContent({ component, images }: { component: WebDesignComponent
     case 'text':
       return <div className="grid content-center gap-2 overflow-hidden p-3" style={itemStyle}><h3 className="text-base font-semibold">{component.label}</h3><p className="whitespace-pre-wrap break-words text-xs leading-5">{component.content}</p></div>;
     case 'image': {
-      const image = images[component.imageIndex ?? -1];
+      const image = images.find(asset => asset.id === component.imageId)?.image;
       return image
         ? <img className="h-full w-full object-cover" src={image.dataUrl} alt={component.description || image.name} />
-        : <div className="flex h-full items-center justify-center border-2 border-dashed p-3 text-center text-xs" style={{ ...itemStyle, borderColor: component.color }}>图片素材预览</div>;
+        : <div className="flex h-full items-center justify-center border-2 border-dashed p-3 text-center text-xs" style={{ ...itemStyle, borderColor: component.color }}>{component.imageId ? '图片已移除，请重新绑定' : '图片素材预览'}</div>;
     }
     case 'table': {
       const rows = lines.map(line => line.split('|').map(cell => cell.trim())).slice(0, 4);

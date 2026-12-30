@@ -2,7 +2,9 @@ import { unified } from "unified";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import type { Root, RootContent, PhrasingContent, List, ListItem, Table } from "mdast";
-import { htmlFromArtifact } from '@/components/workbench/webDesignerOutput';
+import { offlineWebHtml } from '@/components/workbench/webDesignerOutput';
+import { webTaskAssets, type WebSource } from './webAssets';
+import type { WorkImage } from '@/types/workbench';
 
 export const HTML_CONVERTER_VERSION = "markdown-html/1";
 
@@ -95,16 +97,11 @@ export function markdownToHtml(content: string, title: string): HtmlResult {
   return { html, warnings: [...warnings], converterVersion: HTML_CONVERTER_VERSION };
 }
 
-export function generatedHtmlDocument(content: string, images: import('@/types/workbench').WorkImage[] = []): string {
+export function generatedHtmlDocument(content: string, source: WebSource | WorkImage[] = []): string {
   const value = content.trim();
   const fenced = value.match(/^```(?:html|htm)\s*\n([\s\S]*?)\n```$/i);
   const html = (fenced?.[1] ?? value).trim();
   if (!html || html.length > 1_000_000 || !/<html(?:\s[^>]*)?>/i.test(html) || /<\/?(?:iframe|object|embed|base)\b/i.test(html)
     || /<meta\b[^>]*http-equiv\s*=\s*["']?refresh\b/i.test(html)) throw new Error('HTML 成果无效或超过限制。');
-  for (const [, index] of html.matchAll(/asset:\/\/image-(\d+)/g)) {
-    if (!images[Number(index) - 1]) throw new Error('网页缺少素材 image-' + index + '，请修复图片引用后再导出。');
-  }
-  const safe = htmlFromArtifact(`\`\`\`html\n${html}\n\`\`\``, images);
-  if (!safe) throw new Error('HTML 成果无法安全导出。');
-  return safe;
+  return offlineWebHtml(html, webTaskAssets(Array.isArray(source) ? { referenceImages: source } : source));
 }
