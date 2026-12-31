@@ -148,6 +148,52 @@ describe("apiClient.get", () => {
 describe("apiClient.streamPost", () => {
   beforeEach(() => { localStorage.clear(); mockFetch.mockReset(); });
 
+  it("preserves large source events, fragmented Unicode and multiline SSE, and emits one terminal event", async () => {
+    const source = { kind: "document_excerpt", text: "中😀".repeat(10000) };
+    const wire = ": keep-alive\r\n\r\ndata: " + JSON.stringify({ type: "sources", content: [source] })
+      + '\r\n\r\ndata: {"type": "chunk",\r\ndata: "content": "问😀"}\r\n\r\ndata: {"type":"done","conversation_id":12}\r\r'
+      + 'data: {"type": "error", "content":"late"}\n\n';
+    const bytes = new TextEncoder().encode(wire);
+    mockFetch.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < bytes.length; i += 53) controller.enqueue(bytes.slice(i, i + 53));
+        controller.close();
+      },
+    })));
+    const callbacks = { onSources: vi.fn(), onChunk: vi.fn(), onDone: vi.fn(), onError: vi.fn() };
+    await apiClient.streamPost("/test", {}, callbacks);
+    expect(callbacks.onSources).toHaveBeenCalledWith([source]);
+    expect(callbacks.onChunk).toHaveBeenCalledWith("问😀");
+    expect(callbacks.onDone).toHaveBeenCalledTimes(1);
+    expect(callbacks.onDone).toHaveBeenCalledWith(expect.objectContaining({ content: "问😀", conversation_id: 12 }));
+    expect(callbacks.onError).not.toHaveBeenCalled();
+  });
+
+  it.each(["", 'data: {"type":"chunk","content":"partial"}\n\n', "event: error\ndata: unavailable\n\n",
+    'data: {"type":"done","content":""}', 'data: {"type":"error","content":"无法继续"}\n\n'])("signals a failed stream %# exactly once", async wire => {
+    mockFetch.mockResolvedValueOnce(new Response(wire));
+    const callbacks = { onDone: vi.fn(), onError: vi.fn() };
+    await apiClient.streamPost("/test", {}, callbacks);
+    expect(callbacks.onDone).not.toHaveBeenCalled();
+    expect(callbacks.onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("acknowledges saved prompts on stream errors and cancels without a second error", async () => {
+    const callbacks = { onReceipt: vi.fn(), onError: vi.fn(), onDone: vi.fn() };
+    mockFetch.mockResolvedValueOnce(new Response('data: {"type":"error","content":"中断","conversation_id":9,"question_id":23,"message_id":24}\n\n'));
+    await apiClient.streamPost("/test", {}, callbacks);
+    expect(callbacks.onReceipt).toHaveBeenCalledWith({ conversation_id: 9, question_id: 23, message_id: 24 });
+    const controller = new AbortController();
+    mockFetch.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(stream) { controller.signal.addEventListener("abort", () => stream.error(new DOMException("停止", "AbortError"))); },
+    })));
+    const pending = apiClient.streamPost("/test", {}, callbacks, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(callbacks.onError).toHaveBeenCalledTimes(1);
+    expect(callbacks.onDone).not.toHaveBeenCalled();
+  });
+
   it("merges request-specific headers into an SSE request", async () => {
     const encoder = new TextEncoder();
     mockFetch.mockResolvedValueOnce(new Response(new ReadableStream({

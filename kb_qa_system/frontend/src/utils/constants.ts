@@ -64,6 +64,8 @@ export const API_PATHS = {
   DOCUMENT_CHAT_UPLOAD: "/document-chat/upload",
   DOCUMENT_CHAT_ASK_STREAM: "/document-chat/ask/stream",
   DOCUMENT_CHAT_FROM_LIBRARY: "/document-chat/from-library",
+  DOCUMENT_CHAT_RESUME: "/document-chat/resume",
+  DOCUMENT_CHAT_FIND: "/document-chat/find",
 } as const;
 
 /** 支持上传的文件类型 */

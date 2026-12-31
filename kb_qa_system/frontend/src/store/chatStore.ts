@@ -33,6 +33,8 @@ let streamingController: AbortController | null = null;
 let listVersion = 0;
 let detailVersion = 0;
 let sessionVersion = 0;
+let nextTemporaryId = -1;
+export function temporaryId() { return --nextTemporaryId; }
 
 /** 聊天 Store 状态接口 */
 interface ChatState {
@@ -41,11 +43,17 @@ interface ChatState {
   conversations: Conversation[];
   /** 对话列表加载中 */
   loadingConversations: boolean;
+  conversationPage: number;
+  conversationCursor?: number;
+  conversationSearch: string;
+  hasMoreConversations: boolean;
+  currentTitle: string;
 
   // ===== 当前对话状态 =====
   /** 当前对话ID（null 表示新对话） */
   currentConversationId: number | null;
   knowledgeScope: string;
+  documentReader: Conversation["document_reader"];
   /** 当前对话的消息列表 */
   messages: ChatMessage[];
   /** 消息加载中 */
@@ -65,7 +73,7 @@ interface ChatState {
 
   // ===== 对话操作 =====
   /** 加载对话列表 */
-  loadConversations: () => Promise<void>;
+  loadConversations: (search?: string, more?: boolean) => Promise<void>;
   /** 选择对话，加载消息历史 */
   selectConversation: (id: number) => Promise<void>;
   /** 开始新对话（清空当前对话和消息） */
@@ -83,7 +91,7 @@ interface ChatState {
    *
    * @param question - 用户问题
    */
-  sendMessage: (question: string) => Promise<void>;
+  sendMessage: (question: string) => Promise<boolean>;
   /**
    * 重新生成最后一条 AI 回答（流式）
    *
@@ -116,9 +124,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
   // ===== 初始状态 =====
   conversations: [],
   loadingConversations: false,
+  conversationPage: 0,
+  conversationSearch: "",
+  hasMoreConversations: false,
+  currentTitle: "",
 
   currentConversationId: null,
   knowledgeScope: 'all',
+  documentReader: null,
   messages: [],
   loadingMessages: false,
 
@@ -129,14 +142,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
   error: null,
 
   // ===== 对话操作 =====
-  loadConversations: async () => {
+  loadConversations: async (search = get().conversationSearch, more = false) => {
+    const state = get();
+    const query = search.trim();
+    if (more && (state.loadingConversations || !state.hasMoreConversations || state.conversationSearch !== query)) return;
     const version = ++listVersion;
-    set({ loadingConversations: true, error: null });
+    const page = more ? state.conversationPage + 1 : 1;
+    const reset = query !== state.conversationSearch;
+    set({ loadingConversations: true, conversationSearch: query,
+      ...(reset && { conversations: [], hasMoreConversations: false, conversationCursor: undefined, conversationPage: 0 }) });
     try {
-      const response = await chatApi.getConversations();
+      const response = await chatApi.getConversations(page, 20, query, more ? state.conversationCursor : undefined);
       if (version !== listVersion) return;
+      const results = new Map((more ? state.conversations : []).map(row => [row.id, row]));
+      for (const row of response.items) results.set(row.id, row);
       set({
-        conversations: response.items,
+        conversations: [...results.values()],
+        conversationPage: page,
+        conversationCursor: response.next_cursor ?? undefined,
+        hasMoreConversations: !!response.next_cursor || (response.items.length > 0 && page * 20 < response.total),
+        currentTitle: results.get(get().currentConversationId ?? -1)?.title ?? get().currentTitle,
         loadingConversations: false,
       });
     } catch (err) {
@@ -158,6 +183,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     set({
       currentConversationId: id,
+      currentTitle: get().conversations.find(c => c.id === id)?.title ?? "",
+      documentReader: null,
       knowledgeScope: get().conversations.find(c => c.id === id)?.knowledge_scope ?? 'all',
       streaming: false, streamingContent: '', streamingSources: [],
       messages: [],
@@ -170,6 +197,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (detailVersion !== version || get().currentConversationId !== id) return;
       set({
         knowledgeScope: conversation.knowledge_scope ?? 'all',
+        currentTitle: conversation.title,
+        documentReader: conversation.document_reader,
         messages: conversation.messages || [],
         loadingMessages: false,
       });
@@ -192,6 +221,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({
       currentConversationId: null,
       knowledgeScope: scope,
+      currentTitle: "",
+      documentReader: null,
       streaming: false, loadingMessages: false,
       messages: [],
       streamingContent: "",
@@ -205,15 +236,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const state = get();
 
     // 流式输出中不允许发送新消息
-    if (state.streaming || state.loadingMessages) return;
+    if (state.streaming || state.loadingMessages) return false;
 
     // 空问题不发送
     const trimmedQuestion = question.trim();
-    if (!trimmedQuestion) return;
+    if (!trimmedQuestion) return false;
 
     // 1. 立即追加用户消息到 messages（前端临时 ID）
     const userMessage: ChatMessage = {
-      id: Date.now(),
+      id: temporaryId(),
       role: "user",
       content: trimmedQuestion,
       created_at: new Date().toISOString(),
@@ -234,6 +265,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     let receivedConversationId: number | undefined;
     let answered = false;
+    let receivedMessageId: number | undefined;
     // 3. 构建请求
     const requestData = {
       question: trimmedQuestion,
@@ -247,6 +279,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       await chatApi.askStream(
         requestData,
         {
+          onReceipt: receipt => {
+            if (!active() || controller.signal.aborted) return;
+            receivedConversationId = receipt.conversation_id;
+            receivedMessageId = receipt.message_id;
+            const id = receipt.question_id;
+            if (id) set(s => ({ messages: s.messages.map(m => m === userMessage ? { ...m, id } : m) }));
+          },
           onSources: (sources) => {
             if (!active() || controller.signal.aborted) return;
             set({ streamingSources: sources as SourceItem[] });
@@ -257,16 +296,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
           },
           onDone: (data) => {
             if (!active() || controller.signal.aborted) return;
-            receivedConversationId = data.conversation_id;
+            receivedConversationId = data.conversation_id ?? receivedConversationId;
             answered = true;
             // 追加完整的 assistant 消息到 messages
             const assistantMessage: ChatMessage = {
-              id: Date.now() + 1,
+              id: data.message_id ?? temporaryId(),
               role: "assistant",
               content: data.content,
               sources: get().streamingSources,
               created_at: new Date().toISOString(),
               is_degraded: data.degraded,
+              degrade_reason: data.degrade_reason,
             };
             set((s) => ({
               messages: [...s.messages, assistantMessage],
@@ -281,12 +321,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
             //       导致用户只能看见自己的提问，看不见智能体任何反馈。
             //       修复后：以"降级回复"形式追加 assistant 消息，明确告知失败原因。
             const errorMessage: ChatMessage = {
-              id: Date.now() + 1,
+              id: receivedMessageId ?? temporaryId(),
+              unsaved: !receivedMessageId,
               role: "assistant",
-              content: "",
+              content: get().streamingContent,
+              sources: get().streamingSources,
               created_at: new Date().toISOString(),
               is_degraded: true,
-              degrade_reason: `智能体响应失败：${message}`,
+              degrade_reason: get().streamingContent ? `回答未完成：${message}` : `智能体响应失败：${message}`,
             };
             set((s) => ({
               messages: [...s.messages, errorMessage],
@@ -299,8 +341,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         controller.signal,
       );
 
-      if (!active()) return;
-      if (!state.currentConversationId && receivedConversationId) set({ currentConversationId: receivedConversationId });
+      if (!active()) return true;
+      if (!state.currentConversationId && receivedConversationId) set({
+        currentConversationId: receivedConversationId, currentTitle: Array.from(trimmedQuestion).slice(0, 20).join(""),
+      });
       await get().loadConversations();
       // Compatibility for old servers: never attach a different existing conversation by list order.
       if (active() && answered && !state.currentConversationId && !receivedConversationId) {
@@ -308,8 +352,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           && (c.knowledge_scope ?? 'all') === state.knowledgeScope);
         if (created.length === 1) set({ currentConversationId: created[0].id });
       }
+      return answered || !active();
     } catch (err) {
-      if (!active()) return;
+      if (!active()) return true;
       // 处理取消操作（AbortError）
       // 注意：DOMException 在部分环境中不是 Error 实例，需通过 name 判断
       if (err && typeof err === "object" && err.name === "AbortError") {
@@ -318,7 +363,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const partialContent = get().streamingContent;
         if (partialContent.trim()) {
           const partialMessage: ChatMessage = {
-            id: Date.now() + 1,
+            id: temporaryId(), unsaved: true,
             role: "assistant",
             content: partialContent,
             sources: get().streamingSources,
@@ -338,7 +383,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 若已累积部分流式内容，保存为降级回复（保留已生成内容）
         const partialContent = get().streamingContent;
         const errorMessage: ChatMessage = {
-          id: Date.now() + 1,
+          id: temporaryId(), unsaved: true,
           role: "assistant",
           content: partialContent,
           sources: get().streamingSources,
@@ -355,6 +400,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           streamingSources: [],
         }));
       }
+      return answered;
     } finally {
       if (active()) {
         streamingController = null;
@@ -368,18 +414,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *
    * 实现步骤：
    *   1. 校验：必须存在 currentConversationId 和 assistant 消息
-   *   2. 移除 messages 中目标 assistant 消息（及之后的消息，通常无）
+   *   2. 保留原回答，移除上次未保存的临时片段
    *   3. 启动流式重新生成请求
    *   4. 流式累积内容到 streamingContent
-   *   5. 完成后追加新 assistant 消息（is_regenerated=true）
-   *   6. 异常时追加降级 assistant 消息
+   *   5. 收到成功回执后替换原回答（is_regenerated=true）
+   *   6. 失败或停止时保留原回答和本次已接收的临时片段
    */
   regenerateMessage: async (messageId?: number) => {
     const state = get();
-    if (state.streaming) {
-      get().stopStreaming();
-      streamingController = null;
-    }
+    if (state.streaming || state.loadingMessages) return;
 
     const conversationId = state.currentConversationId;
     if (!conversationId) {
@@ -387,29 +430,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
 
-    // 定位目标 assistant 消息（默认最后一条）
     const messages = state.messages;
-    let targetIndex = -1;
-    if (messageId) {
-      targetIndex = messages.findIndex(
-        (m) => m.role === "assistant" && m.id === messageId,
-      );
-    } else {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === "assistant") {
-          targetIndex = i;
-          break;
-        }
-      }
-    }
-
-    if (targetIndex === -1) {
-      set({ error: "未找到可重新生成的 AI 消息" });
+    let targetIndex = messages.length - 1;
+    while (targetIndex >= 0 && messages[targetIndex].unsaved) targetIndex--;
+    const targetMessage = messages[targetIndex];
+    if (!targetMessage || targetMessage.role !== 'assistant' || targetMessage.is_document_chat ||
+        (messageId !== undefined && messageId !== targetMessage.id)) {
+      set({ error: "请重新打开对话，确认要重新生成的最近回答。" });
       return;
     }
-
-    const targetMessage = messages[targetIndex];
-    // 移除目标 assistant 消息（保留之前的所有消息）
     const remainingMessages = messages.slice(0, targetIndex);
 
     // 重置流式状态
@@ -424,11 +453,41 @@ export const useChatStore = create<ChatState>((set, get) => ({
       error: null,
     });
 
+    const restore = (reason: string, cancelled = false) => {
+      const partial = get().streamingContent;
+      const restored: ChatMessage[] = partial.trim() ? [...messages, {
+        id: temporaryId(), unsaved: true,
+        role: "assistant",
+        sources: get().streamingSources,
+        content: partial,
+        created_at: new Date().toISOString(),
+        is_degraded: true,
+        degrade_reason: reason,
+        is_regenerated: true,
+      }] : messages;
+      set({ messages: restored, streamingContent: "", streamingSources: [], error: cancelled ? null : reason });
+    };
     try {
+      let savedId = targetMessage.id;
+      if (savedId < 1) {
+        // A legacy stream did not include database IDs. Never submit a local ID, or
+        // replace an unrelated answer if another device has appended a turn.
+        const detail = await chatApi.getConversationDetail(conversationId);
+        if (!active()) return;
+        if (controller.signal.aborted) throw new DOMException("已停止", "AbortError");
+        const reply = detail.messages?.at(-1);
+        const prompt = detail.messages?.at(-2);
+        if (!reply || reply.role !== "assistant" || reply.is_document_chat || reply.content !== targetMessage.content ||
+            reply.id < 1 || !prompt || prompt.role !== "user" || prompt.content !== remainingMessages.at(-1)?.content) {
+          throw new Error("对话记录已变化，请重新打开对话再试。");
+        }
+        savedId = reply.id;
+      }
       await chatApi.regenerateStream(
         {
           conversation_id: conversationId,
-          message_id: targetMessage.id,
+          message_id: savedId,
+          idempotency_key: generateIdempotencyKey(),
         },
         {
           onSources: (sources) => {
@@ -444,12 +503,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           onDone: (data) => {
             if (!active() || controller.signal.aborted) return;
             const newMessage: ChatMessage = {
-              id: Date.now() + 1,
+              id: data.message_id ?? temporaryId(),
               role: "assistant",
               content: data.content,
               sources: get().streamingSources,
               created_at: new Date().toISOString(),
               is_degraded: data.degraded,
+              degrade_reason: data.degrade_reason,
               is_regenerated: true,
             };
             set((s) => ({
@@ -459,66 +519,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }));
           },
           onError: (msg) => {
-            if (!active() || controller.signal.aborted) return;
-            const errorMessage: ChatMessage = {
-              id: Date.now() + 1,
-              role: "assistant",
-              content: "",
-              created_at: new Date().toISOString(),
-              is_degraded: true,
-              degrade_reason: `智能体重新生成失败：${msg}`,
-              is_regenerated: true,
-            };
-            set((s) => ({
-              messages: [...s.messages, errorMessage],
-              error: msg,
-              streamingContent: "",
-              streamingSources: [],
-            }));
+            if (active() && !controller.signal.aborted) restore("重新生成未完成：" + msg);
           },
         },
         controller.signal,
       );
 
-      // 重新生成后刷新对话列表（更新 updated_at 排序）
-      await get().loadConversations();
+      if (active()) await get().loadConversations();
     } catch (err) {
       if (!active()) return;
-      // 用户取消（AbortError）不报错，仅恢复原消息
-      if (err instanceof DOMException && err.name === "AbortError") {
-        // 用户取消：保留已生成的流式内容作为新消息
-        const partialContent = get().streamingContent;
-        if (partialContent.trim()) {
-          const partialMessage: ChatMessage = {
-            id: Date.now(),
-            role: "assistant",
-            content: partialContent + "\n\n_(重新生成已中断)_",
-            created_at: new Date().toISOString(),
-            is_regenerated: true,
-            is_degraded: true,
-            degrade_reason: "user_aborted",
-          };
-          set((s) => ({ messages: [...s.messages, partialMessage] }));
-        } else {
-          // 无内容：恢复原消息
-          set((s) => ({ messages: [...s.messages, targetMessage] }));
-        }
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        restore("已停止重新生成", true);
       } else {
-        const errMsg =
-          err instanceof Error ? err.message : "重新生成失败，请稍后重试";
-        const errorMessage: ChatMessage = {
-          id: Date.now(),
-          role: "assistant",
-          content: "",
-          created_at: new Date().toISOString(),
-          is_degraded: true,
-          degrade_reason: errMsg,
-          is_regenerated: true,
-        };
-        set((s) => ({
-          messages: [...s.messages, errorMessage],
-          error: errMsg,
-        }));
+        restore(err instanceof Error ? err.message : "重新生成失败，请稍后重试");
       }
     } finally {
       if (active()) {

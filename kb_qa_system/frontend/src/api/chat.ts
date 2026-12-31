@@ -59,7 +59,7 @@ export async function askStream(
  * 重新生成 AI 回答（流式 SSE）
  *
  * 调用 POST /chat/regenerate/stream，重新生成指定对话中的 AI 回答。
- * 后端会删除原 AI 消息并重新生成，不保存新的用户消息。
+ * 后端在新回答保存成功时替换原回答，复用用户问题。
  *
  * @param data - 重新生成请求（conversation_id 必填，message_id 可选）
  * @param callbacks - SSE 事件回调（onSources/onChunk/onDone/onError）
@@ -92,10 +92,14 @@ export async function regenerateStream(
 export async function getConversations(
   page = 1,
   pageSize = 20,
+  search = "",
+  cursor?: number,
 ): Promise<ConversationListResponse> {
   const query = new URLSearchParams();
   query.set("page", String(page));
   query.set("page_size", String(pageSize));
+  if (search.trim()) query.set("search", search.trim());
+  if (cursor) query.set("cursor", String(cursor));
   return apiClient.get<ConversationListResponse>(
     `${API_PATHS.CONVERSATIONS}?${query.toString()}`,
   );

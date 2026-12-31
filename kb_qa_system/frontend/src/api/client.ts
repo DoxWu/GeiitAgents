@@ -1,3 +1,4 @@
+import { SseFrames } from '@/services/sseFrames';
 import { getAccountServer, accountFetch, getAccountGeneration, getAccountSignal } from '@/services/accountServer';
 /**
  * API 客户端核心封装
@@ -306,6 +307,8 @@ interface ApiClient {
 
 /** SSE 流式回调接口 */
 export interface StreamCallbacks {
+  /** Acknowledged database IDs, including a saved question on a failed turn. */
+  onReceipt?: (receipt: { conversation_id: number; question_id?: number; message_id?: number }) => void;
   /** 收到 sources 事件（引用来源） */
   onSources?: (sources: unknown[]) => void;
   /** 收到 chunk 事件（文本增量） */
@@ -316,6 +319,9 @@ export interface StreamCallbacks {
     model?: string;
     metrics?: unknown;
     degraded?: boolean;
+    degrade_reason?: string;
+    message_id?: number;
+    question_id?: number;
     /** 对话ID（文档对话后端在 done 事件中返回，用于刷新侧边栏对话列表） */
     conversation_id?: number;
   }) => void;
@@ -625,7 +631,7 @@ export const apiClient: ApiClient = {
    * 实现方式：
    *   1. fetch POST 获取 ReadableStream
    *   2. 用 TextDecoder 逐块解码
-   *   3. 按 `\n\n` 分割 SSE 事件，解析 `data: ` 前缀的 JSON
+   *   3. 增量解析 SSE 事件，支持多行数据和跨网络分片的换行符
    *   4. 根据 type 字段触发对应回调
    *   5. 支持 AbortSignal 取消
    *
@@ -673,102 +679,73 @@ export const apiClient: ApiClient = {
       throw await parseError(response);
     }
 
-    // 无响应体或不支持流式：直接返回
-    if (!response.body) {
-      return;
+    let terminal = false;
+    let content = "";
+    function fail(message: string) {
+      terminal = true;
+      if (callbacks.onError) callbacks.onError(message);
+      else throw new Error(message);
     }
-
+    if (!response.body) return fail("响应中没有可读取的内容，请重试。");
     const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    // 缓冲区：累积未解析完的数据，按 `\n\n` 分割 SSE 事件
-    let buffer = "";
-
-    /**
-     * 解析并分发单个 SSE 事件
-     *
-     * 作用：
-     *   提取 `data:` 行后的 JSON，按 type 字段触发对应回调。
-     *   提取为独立函数，使 while 循环内和流结束后的残留处理共用同一逻辑。
-     */
-    const processEvent = (event: string): void => {
-      const line = event.trim();
-      if (!line || !line.startsWith("data:")) return;
-
-      // 提取 data: 后的 JSON 内容
-      const jsonStr = line.slice(5).trim();
-      if (!jsonStr) return;
-
-      try {
-        const data = JSON.parse(jsonStr);
-        // 根据 type 字段触发对应回调
-        switch (data.type) {
-          case "sources":
-            callbacks.onSources?.(data.content || []);
-            break;
-          case "chunk":
-            callbacks.onChunk?.(data.content || "");
-            break;
-          case "done":
-            callbacks.onDone?.({
-              content: data.content || "",
-              model: data.model,
-              metrics: data.metrics,
-              degraded: data.degraded,
-              conversation_id: data.conversation_id,
-            });
-            break;
-          case "error":
-            callbacks.onError?.(data.content || "未知错误");
-            break;
-        }
-      } catch {
-        // JSON 解析失败：跳过该事件（不影响后续处理）
+    const decoder = new TextDecoder();
+    const frames = new SseFrames(event => {
+      const raw = event.data.trim();
+      if (!raw) {
+        if (event.error) fail("服务器中断了本次回答。");
+        return;
       }
-    };
-
+      let data;
+      try { data = JSON.parse(raw); }
+      catch {
+        if (event.error) fail("服务器中断了本次回答。");
+        return;
+      }
+      const validId = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+      const conversation = validId(data?.conversation_id) ? data.conversation_id : undefined;
+      const question = validId(data?.question_id) ? data.question_id : undefined;
+      const message = validId(data?.message_id) ? data.message_id : undefined;
+      if (conversation && (data.type === "done" || data.type === "error" || data.type === "sources")) {
+        callbacks.onReceipt?.({ conversation_id: conversation, question_id: question, message_id: message });
+      }
+      if (event.error || data?.type === "error") {
+        fail(typeof data?.content === "string" && data.content || "回答生成失败，请重试。");
+      } else if (data?.type === "sources" && Array.isArray(data.content)) {
+        callbacks.onSources?.(data.content);
+      } else if (data?.type === "chunk" && typeof data.content === "string") {
+        content += data.content;
+        callbacks.onChunk?.(data.content);
+      } else if (data?.type === "done") {
+        const answer = typeof data.content === "string" && data.content ? data.content : content;
+        if (!answer.trim() && !data.degraded) return fail("未收到完整回答，请重试。");
+        terminal = true;
+        callbacks.onDone?.({
+          content: answer, model: data.model, metrics: data.metrics, degraded: data.degraded,
+          conversation_id: conversation, message_id: message, question_id: question,
+          degrade_reason: typeof data.degrade_reason === 'string' ? data.degrade_reason : undefined,
+        });
+      }
+    }, () => terminal);
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        // 解码当前块并追加到缓冲区
-        buffer += decoder.decode(value, { stream: true });
-
-        // 按 `\n\n` 分割 SSE 事件（事件间以空行分隔）
-        const events = buffer.split("\n\n");
-        // 最后一段可能不完整，保留在缓冲区
-        buffer = events.pop() || "";
-
-        // 处理每个完整事件
-        for (const event of events) {
-          processEvent(event);
+      // Drain after the terminal event. Some servers finish recording the
+      // conversation before closing the response.
+      for (;;) {
+        let next;
+        try { next = await reader.read(); }
+        catch (error) {
+          if (terminal) return;
+          if (signal?.aborted || error instanceof DOMException && error.name === 'AbortError') throw error;
+          return fail("连接中断，回答可能不完整。");
         }
+        if (next.done) break;
+        if (!terminal) frames.push(decoder.decode(next.value, { stream: true }));
       }
-
-      // 修复：流结束后处理 buffer 中残留的最后一个 SSE 事件
-      //
-      // 问题根因：
-      //   当 done 事件是最后一个 SSE 事件时，如果 `\n\n` 分隔符和事件数据
-      //   跨在不同的 reader.read() 中（网络分块），或流在事件发送后立即关闭，
-      //   done 事件可能残留在 buffer 中不被 split("\n\n") 处理，
-      //   导致 onDone 回调不触发 → loadConversations() 不被调用 → 侧边栏不刷新。
-      //
-      // 修复方式：
-      //   流结束时刷新 decoder（获取未完成的 UTF-8 尾字符），
-      //   并强制处理 buffer 中残留的事件数据。
-      if (buffer.trim()) {
-        const tail = decoder.decode();
-        if (tail) {
-          buffer += tail;
-        }
-        // 残留数据可能包含一个或多个以 \n\n 分隔的事件，也可能是不完整的单事件
-        const tailEvents = buffer.split("\n\n");
-        for (const event of tailEvents) {
-          processEvent(event);
-        }
+      if (!terminal) {
+        frames.push(decoder.decode()); frames.finish();
+        if (signal?.aborted) throw new DOMException('已停止', 'AbortError');
+        if (!terminal) fail("连接在回答完成前结束，请重试。");
       }
     } finally {
-      // 确保释放 reader
       reader.releaseLock();
     }
   },

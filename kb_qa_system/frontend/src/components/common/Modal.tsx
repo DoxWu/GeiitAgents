@@ -78,7 +78,7 @@ export function Modal({
       }}
     >
       {/* 遮罩层 */}
-      <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" />
+      <div className="pointer-events-none absolute inset-0 bg-black/40 backdrop-blur-sm" aria-hidden="true" />
 
       {/* 弹窗内容 */}
       <div
@@ -95,6 +95,7 @@ export function Modal({
           <div className="flex items-center justify-between border-b border-line px-5 py-4">
             <h2 id={titleId} className="text-base font-semibold text-ink">{title}</h2>
             <button
+              type="button"
               onClick={onClose}
               className="rounded-md p-1 text-ink-tertiary transition-colors hover:bg-muted hover:text-ink"
               aria-label="关闭"

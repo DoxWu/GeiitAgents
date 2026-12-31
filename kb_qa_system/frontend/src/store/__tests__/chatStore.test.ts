@@ -18,6 +18,7 @@ const { mockChatApi } = vi.hoisted(() => ({
   mockChatApi: {
     ask: vi.fn(),
     askStream: vi.fn(),
+    regenerateStream: vi.fn(),
     getConversations: vi.fn(),
     getConversationDetail: vi.fn(),
     deleteConversation: vi.fn(),
@@ -47,6 +48,11 @@ describe("chatStore", () => {
     // 重置 store 到初始状态
     useChatStore.setState({
       conversations: [],
+      conversationSearch: "",
+      hasMoreConversations: false,
+      conversationPage: 0,
+      conversationCursor: undefined,
+      currentTitle: "",
       loadingConversations: false,
       currentConversationId: null,
       knowledgeScope: 'all',
@@ -61,6 +67,25 @@ describe("chatStore", () => {
   });
 
   describe("loadConversations", () => {
+    it("loads older titles once, ignores stale pages and preserves the open title", async () => {
+      const first = createMockConversation({ id: 2, title: "正在阅读" });
+      const other = createMockConversation({ id: 8, title: "匹配" });
+      useChatStore.setState({ currentConversationId: 2 });
+      mockChatApi.getConversations.mockResolvedValueOnce({ items: [first], total: 2, next_cursor: 2 });
+      await useChatStore.getState().loadConversations();
+      expect(useChatStore.getState().hasMoreConversations).toBe(true);
+      let finish!: (data: { items: Conversation[] }) => void;
+      mockChatApi.getConversations.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const old = useChatStore.getState().loadConversations("", true);
+      expect(mockChatApi.getConversations).toHaveBeenLastCalledWith(2, 20, "", 2);
+      mockChatApi.getConversations.mockResolvedValueOnce({ items: [other], total: 1 });
+      await useChatStore.getState().loadConversations(" 匹配 ");
+      finish({ items: [first] });
+      await old;
+      expect(useChatStore.getState()).toMatchObject({
+        currentTitle: "正在阅读", conversations: [other], conversationSearch: "匹配", hasMoreConversations: false,
+      });
+    });
     it("成功加载对话列表", async () => {
       const mockConversations = [
         createMockConversation({ id: 1, title: "对话1" }),
@@ -140,6 +165,56 @@ describe("chatStore", () => {
   });
 
   describe("sendMessage", () => {
+    it("uses the original saved ID again after a partial replacement, then adopts the committed ID", async () => {
+      mockChatApi.getConversations.mockResolvedValue({ items: [], total: 0 });
+      mockChatApi.askStream.mockImplementationOnce(async (_, callbacks) => {
+        callbacks.onReceipt({ conversation_id: 8, question_id: 9, message_id: 10 });
+        callbacks.onDone({ conversation_id: 8, message_id: 10, content: "原文" });
+      });
+      await useChatStore.getState().sendMessage("提问");
+      expect(useChatStore.getState().messages.map(m => m.id)).toEqual([9, 10]);
+      mockChatApi.regenerateStream.mockImplementationOnce(async (_, events) => {
+        events.onChunk("半条"); events.onError("失败");
+      }).mockImplementationOnce(async (_, events) => events.onDone({ content: "新文", message_id: 11 }));
+      await useChatStore.getState().regenerateMessage();
+      expect(useChatStore.getState().messages.at(-1)).toMatchObject({ unsaved: true, content: "半条" });
+      await useChatStore.getState().regenerateMessage();
+      expect(mockChatApi.regenerateStream.mock.calls.map(([req]) => req.message_id)).toEqual([10, 10]);
+      expect(useChatStore.getState().messages.map(m => m.id)).toEqual([9, 11]);
+    });
+    it("never submits a temporary ID or replaces an unrelated legacy answer", async () => {
+      const question = { id: -2, role: "user" as const, content: "问题", created_at: "" };
+      const answer = { id: -3, role: "assistant" as const, content: "回答", created_at: "" };
+      useChatStore.setState({ currentConversationId: 3, messages: [question, answer] });
+      mockChatApi.getConversationDetail.mockResolvedValueOnce({ messages: [question, { ...answer, id: 4, content: "另一个答案" }] });
+      await useChatStore.getState().regenerateMessage();
+      expect(mockChatApi.regenerateStream).not.toHaveBeenCalled();
+      expect(useChatStore.getState().messages).toEqual([question, answer]);
+      mockChatApi.getConversationDetail.mockResolvedValueOnce({ messages: [question, { ...answer, id: 12 }] });
+      mockChatApi.regenerateStream.mockImplementationOnce(async (_, events) => events.onDone({ content: "成功" }));
+      await useChatStore.getState().regenerateMessage();
+      expect(mockChatApi.regenerateStream.mock.calls[0][0].message_id).toBe(12);
+    });
+    it("keeps partial messages and the prior answer on a failed regeneration", async () => {
+      mockChatApi.getConversations.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 });
+      const interrupt = async (_: unknown, callbacks: { onChunk: (value: string) => void; onError: (value: string) => void }) => {
+        callbacks.onChunk("不完整内容");
+        callbacks.onError("连接中断");
+      };
+      mockChatApi.askStream.mockImplementationOnce(interrupt);
+      await useChatStore.getState().sendMessage("提问");
+      expect(useChatStore.getState().messages.at(-1)).toMatchObject({ content: "不完整内容", is_degraded: true });
+      const prior = { id: 777, role: "assistant" as const, content: "已有回答", created_at: "2026-12-30T12:00:00Z" };
+      useChatStore.setState({ currentConversationId: 1, messages: [prior] });
+      mockChatApi.regenerateStream.mockImplementationOnce(interrupt);
+      await useChatStore.getState().regenerateMessage(prior.id);
+      expect(useChatStore.getState().messages).toMatchObject([prior, { content: "不完整内容", is_degraded: true, is_regenerated: true }]);
+      useChatStore.setState({ messages: [prior] });
+      mockChatApi.regenerateStream.mockRejectedValueOnce(new DOMException("用户停止", "AbortError"));
+      await useChatStore.getState().regenerateMessage(prior.id);
+      expect(useChatStore.getState().messages).toEqual([prior]);
+      expect(useChatStore.getState().error).toBeNull();
+    });
     it("流式发送消息：用户消息立即追加，完成后追加 AI 回答", async () => {
       // 模拟 askStream：捕获回调并手动触发
       let capturedCallbacks: {
@@ -242,7 +317,7 @@ describe("chatStore", () => {
     it("请求失败时设置错误", async () => {
       mockChatApi.askStream.mockRejectedValueOnce(new Error("请求失败"));
 
-      await useChatStore.getState().sendMessage("测试");
+      expect(await useChatStore.getState().sendMessage("测试")).toBe(false);
 
       const state = useChatStore.getState();
       expect(state.error).toBe("请求失败");

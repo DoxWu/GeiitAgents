@@ -22,13 +22,17 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { Send, Square, Paperclip, X, FileText, Loader2, Library } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { DocumentChatUploadResponse } from "@/types/documentChat";
+import type { ReadingChoice } from '@/types/documentChat';
+import { readingRequest } from '@/services/documentReading';
+import { DocumentReading } from './DocumentReading';
 
 /** ChatInput 组件属性 */
 interface ChatInputProps {
   /** 是否正在流式输出 */
   streaming: boolean;
   /** 发送消息回调 */
-  onSend: (message: string) => void;
+  onSend: (message: string) => void | Promise<boolean>;
+  busy?: boolean;
   /** 停止流式输出回调 */
   onStop: () => void;
   /** 文件选择回调（用户选择文件后触发） */
@@ -43,6 +47,8 @@ interface ChatInputProps {
   uploading?: boolean;
   /** 上传进度（0-100） */
   uploadProgress?: number;
+  reading?: ReadingChoice;
+  onReadingChange?: (next: ReadingChoice) => void;
 }
 
 /** 最大输入字符数（对齐后端 question max_length=2000） */
@@ -63,12 +69,15 @@ export function ChatInput({
   streaming,
   onSend,
   onStop,
+  busy = false,
   onFileSelect,
   onOpenLibrary,
   uploadedFile,
   onClearFile,
   uploading = false,
   uploadProgress = 0,
+  reading,
+  onReadingChange,
 }: ChatInputProps) {
   const [value, setValue] = useState("");
   const [isComposing, setIsComposing] = useState(false); // D5-01 IME 输入法组合状态
@@ -96,10 +105,13 @@ export function ChatInput({
   /** 发送消息 */
   function handleSend() {
     const trimmed = value.trim();
-    if (!trimmed || streaming) return;
+    if (!canSend) return;
 
-    onSend(trimmed);
+    const pending = onSend(trimmed);
     setValue("");
+    if (pending) void pending.catch(() => false).then(ok => {
+      if (!ok) setValue(draft => draft || trimmed);
+    });
   }
 
   /** 键盘事件：Enter 发送，Shift+Enter 换行 */
@@ -142,10 +154,10 @@ export function ChatInput({
     (e: React.DragEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (uploading || streaming) return;
+      if (uploading || streaming || busy) return;
       setIsDragging(true);
     },
-    [uploading, streaming],
+    [uploading, streaming, busy],
   );
 
   /** 处理拖拽离开 */
@@ -168,7 +180,7 @@ export function ChatInput({
       e.stopPropagation();
       setIsDragging(false);
 
-      if (uploading || streaming) return;
+      if (uploading || streaming || busy) return;
 
       const file = e.dataTransfer.files?.[0];
       if (!file) return;
@@ -181,15 +193,16 @@ export function ChatInput({
 
       onFileSelect?.(file);
     },
-    [onFileSelect, uploading, streaming],
+    [onFileSelect, uploading, streaming, busy],
   );
 
   /** 当前字符数 */
-  const charCount = value.length;
+  const charCount = Array.from(value.trim()).length;
   /** 是否达到上限 */
-  const isOverLimit = charCount >= MAX_LENGTH;
+  const isOverLimit = charCount > MAX_LENGTH;
   /** 是否可以发送 */
-  const canSend = value.trim().length > 0 && !streaming && !isOverLimit;
+  const validReading = !reading || !uploadedFile || !!readingRequest(uploadedFile, reading);
+  const canSend = charCount > 0 && !busy && !uploading && !streaming && !isOverLimit && validReading;
   /** 是否在文档对话模式 */
   const inDocMode = !!uploadedFile;
 
@@ -221,7 +234,7 @@ export function ChatInput({
                 </span>
               </>
             )}
-            {!uploading && onClearFile && (
+            {!uploading && !streaming && onClearFile && (
               <button
                 onClick={onClearFile}
                 className="shrink-0 rounded p-0.5 text-ink-tertiary hover:bg-muted hover:text-danger"
@@ -234,6 +247,9 @@ export function ChatInput({
           </div>
         )}
 
+        {uploadedFile && !uploading && reading && onReadingChange &&
+          <DocumentReading key={uploadedFile.session_id} file={uploadedFile} choice={reading}
+            change={onReadingChange} disabled={streaming} onUnavailable={onClearFile} />}
         <div
           className={cn(
             "relative flex items-end gap-2 rounded-lg border bg-surface px-3 py-2",
@@ -260,7 +276,7 @@ export function ChatInput({
                 <>
                   <button
                     onClick={() => fileInputRef.current?.click()}
-                    disabled={streaming || uploading}
+                    disabled={streaming || uploading || busy}
                     className={cn(
                       "flex h-8 w-8 shrink-0 items-center justify-center rounded-md",
                       "transition-colors",
@@ -286,7 +302,7 @@ export function ChatInput({
               {onOpenLibrary && (
                 <button
                   onClick={onOpenLibrary}
-                  disabled={streaming || uploading}
+                  disabled={streaming || uploading || busy}
                   className={cn(
                     "flex h-8 w-8 shrink-0 items-center justify-center rounded-md",
                     "transition-colors",
@@ -305,12 +321,7 @@ export function ChatInput({
           <textarea
             ref={textareaRef}
             value={value}
-            onChange={(e) => {
-              // 限制最大字符数
-              if (e.target.value.length <= MAX_LENGTH) {
-                setValue(e.target.value);
-              }
-            }}
+            onChange={e => setValue(e.target.value)}
             onCompositionStart={() => setIsComposing(true)}
             onCompositionEnd={() => setIsComposing(false)}
             onKeyDown={handleKeyDown}
@@ -324,7 +335,7 @@ export function ChatInput({
             disabled={streaming}
             rows={MIN_ROWS}
             className={cn(
-              "flex-1 resize-none bg-transparent text-sm text-ink",
+              "min-w-0 flex-1 resize-none bg-transparent text-sm text-ink",
               "placeholder:text-ink-tertiary",
               "focus:outline-none",
               "disabled:cursor-not-allowed disabled:opacity-60",

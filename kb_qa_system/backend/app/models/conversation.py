@@ -113,7 +113,7 @@ class Conversation(Base):
         "Message",
         back_populates="conversation",
         cascade="all, delete-orphan",
-        order_by="Message.created_at"
+        order_by="(Message.created_at, Message.id)"
     )
 
     # 对话所属的用户（多对一）
@@ -128,6 +128,14 @@ class Conversation(Base):
         Index("ix_conversations_user_active",
               "user_id", "is_active"),
     )
+
+    @property
+    def document_reader(self) -> Optional[str]:
+        """Only disclose the kind. A resume request still checks the live source."""
+        info = (self.metadata_ or {}).get("document_reader")
+        if not isinstance(info, dict) or not info.get("scope"):
+            return None
+        return "library" if info.get("source_document_id") else "upload"
 
     def __repr__(self) -> str:
         return f"<Conversation(id={self.id}, title='{self.title}', turn_count={self.turn_count})>"
@@ -172,6 +180,13 @@ class Message(Base):
 
     # 消息角色：user（用户）/ assistant（AI）/ system（系统）
     role: Mapped[str] = mapped_column(String(20))
+
+    # Random history partition, independent of the temporary file's Redis session ID.
+    document_chat_scope: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+
+    @property
+    def is_document_chat(self) -> bool:
+        return self.document_chat_scope is not None
 
     # 消息内容
     content: Mapped[str] = mapped_column(Text)
@@ -238,7 +253,7 @@ class Message(Base):
         back_populates="messages"
     )
 
-    # 父消息（自引用关系，用于重新生成）
+    # 父消息（新回答关联到对应的提问，旧记录也可能指向之前的回答）
     parent_message: Mapped[Optional["Message"]] = relationship(
         "Message",
         remote_side=[id],

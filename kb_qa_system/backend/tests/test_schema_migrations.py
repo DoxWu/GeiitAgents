@@ -187,7 +187,10 @@ def test_live_upload_and_conversation_upgrade_round_trip(live):  # noqa: F811
             INSERT INTO users (username, email, hashed_password)
             VALUES ('legacy', 'legacy@example.invalid', 'synthetic') RETURNING id
         """).fetchone()[0]
-        conn.execute("INSERT INTO conversations (user_id, title) VALUES (%s, 'old chat')", (uid,))
+        cid = conn.execute(
+            "INSERT INTO conversations (user_id, title) VALUES (%s, 'old chat') RETURNING id", (uid,)
+        ).fetchone()[0]
+        conn.execute("INSERT INTO messages (role, content, conversation_id) VALUES ('user', 'legacy', %s)", (cid,))
         for name in ("a", "b"):
             conn.execute("""
                 INSERT INTO documents (user_id, title, file_name, file_path, file_type, file_size)
@@ -197,6 +200,7 @@ def test_live_upload_and_conversation_upgrade_round_trip(live):  # noqa: F811
     command.upgrade(config, "head")
     with connect(cfg.DATABASE_URL, cfg) as conn:
         assert conn.execute("SELECT knowledge_scope FROM conversations").fetchone() == ("all",)
+        assert conn.execute("SELECT content, document_chat_scope FROM messages").fetchone() == ("legacy", None)
         assert conn.execute("SELECT quality_requested_at FROM documents").fetchall() == [(None,), (None,)]
         assert conn.execute("SELECT upload_receipt FROM documents").fetchall() == [(None,), (None,)]
         conn.execute("UPDATE documents SET upload_receipt='receipt' WHERE title='a'")
@@ -207,10 +211,11 @@ def test_live_upload_and_conversation_upgrade_round_trip(live):  # noqa: F811
     command.downgrade(config, "20261029_0013")
     with connect(cfg.DATABASE_URL, cfg) as conn:
         assert conn.execute("SELECT title FROM conversations").fetchone() == ("old chat",)
+        assert conn.execute("SELECT content FROM messages").fetchone() == ("legacy",)
         assert conn.execute("SELECT title FROM documents ORDER BY title").fetchall() == [("a",), ("b",)]
         assert not conn.execute("""
             SELECT column_name FROM information_schema.columns WHERE table_schema='public'
-              AND column_name IN ('knowledge_scope', 'upload_receipt', 'quality_requested_at')
+              AND column_name IN ('knowledge_scope', 'upload_receipt', 'quality_requested_at', 'document_chat_scope')
         """).fetchall()
     command.upgrade(config, "head")
     command.check(config)

@@ -12,13 +12,13 @@
  *   - 新建对话
  *   - 自动滚动到底部
  *   - 移动端侧边栏折叠
- *   - 文档对话模式：上传文件后切换到文档对话，文档全文注入 LLM 上下文
+ *   - 文档对话模式：上传文件后切换到文档对话，按文档长度和本轮选项提供全文或原文片段
  *
  * 使用方式：
  *   <ChatPage />  // 由路由 /chat 和 /chat/:conversationId 渲染
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMemberOrganizations } from '@/hooks/useMemberOrganizations';
 import type { DocumentScope } from '@/types/document';
@@ -34,20 +34,19 @@ import { MessageBubble } from "@/components/chat/MessageBubble";
 import { ChatInput } from "@/components/chat/ChatInput";
 import { DocumentLibraryPicker } from "@/components/chat/DocumentLibraryPicker";
 import { EmptyState, Spinner } from "@/components/common";
-import { useChatStore } from "@/store/chatStore";
+import { temporaryId, useChatStore } from "@/store/chatStore";
 import { useToastStore } from "@/store/toastStore";
 import { useAuthStore } from "@/store/authStore";
 import { cn } from "@/lib/utils";
 import type { ChatMessage } from "@/types/chat";
-import type { DocumentChatUploadResponse } from "@/types/documentChat";
+import type { DocumentChatUploadResponse, DocumentExcerpt, ReadingChoice } from "@/types/documentChat";
+import { defaultReading, readExcerpts, readingRequest } from '@/services/documentReading';
+import { DocumentEvidence } from '@/components/chat/DocumentReading';
+import { HttpClientError } from '@/api/client';
 import * as documentChatApi from "@/api/documentChat";
 
-/** 文档对话本地消息类型 */
-interface DocChatMessage {
-  id: number;
-  role: "user" | "assistant";
-  content: string;
-  created_at: string;
+interface DocChatMessage extends ChatMessage {
+  excerpts?: DocumentExcerpt[];
 }
 
 /** ChatPage 组件 */
@@ -60,6 +59,8 @@ export default function ChatPage() {
     streamingSources,
     loadingMessages,
     currentConversationId,
+    documentReader,
+    currentTitle: savedTitle,
     knowledgeScope = 'all',
     error,
     loadConversations,
@@ -90,19 +91,15 @@ export default function ChatPage() {
   const [isAtTop, setIsAtTop] = useState(true);
 
   // ===== 文档对话状态 =====
-  /** 文档对话会话 ID（null 表示知识库问答模式） */
-  const [docSessionId, setDocSessionId] = useState<string | null>(null);
-  /**
-   * 文档对话对应的数据库 Conversation ID
-   *
-   * 作用：
-   *   首次文档提问不传，后端创建 Conversation 后在 done 事件返回 conversation_id；
-   *   后续追问传入该 ID，使多轮问答归属同一对话记录，侧边栏可正确显示。
-   */
   const [docConversationId, setDocConversationId] = useState<number | null>(null);
+  const [inputVersion, setInputVersion] = useState(0);
+  const [readerKind, setReaderKind] = useState<'upload' | 'library'>('upload');
+  const [resumed, setResumed] = useState(false);
   /** 已上传的文件信息 */
   const [uploadedFile, setUploadedFile] =
     useState<DocumentChatUploadResponse | null>(null);
+  const [reading, setReading] = useState<ReadingChoice>({ mode: 'auto', start: '', end: '' });
+  const newAttachment = useRef(false);
   /** 文件上传中 */
   const [uploading, setUploading] = useState(false);
   /** 上传进度 */
@@ -115,24 +112,14 @@ export default function ChatPage() {
   const [docStreamingContent, setDocStreamingContent] = useState("");
   /** 文档对话 AbortController */
   const docAbortRef = useRef<AbortController | null>(null);
-  /** 文档消息 ID 自增计数器 */
-  const docMsgIdRef = useRef(0);
-  /**
-   * 文档对话流式内容 ref（同步跟踪最新值）
-   *
-   * 修复：handleDocSend 的 catch 块中直接读取 docStreamingContent state，
-   * 但闭包捕获的是函数调用时的初始值（""），导致 abort 时已生成的内容丢失。
-   * 通过 ref 同步更新，catch 块读取 ref 即可获取最新内容。
-   */
-  const docStreamingContentRef = useRef("");
 
   /** 文档库选择弹窗是否打开 */
   const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
-  /** 从文档库选择中（加载文档内容到 Redis） */
+  /** 从文档库选择中（核对文档版本） */
   const [selectingFromLibrary, setSelectingFromLibrary] = useState(false);
 
   /** 当前是否在文档对话模式 */
-  const inDocMode = !!docSessionId;
+  const inDocMode = !!uploadedFile;
 
   /** 当前用户是否为游客（游客不能使用文档对话） */
   const isGuest = user?.user_type === "guest";
@@ -142,7 +129,7 @@ export default function ChatPage() {
     ? knowledgeScope as DocumentScope : 'accessible';
   function changeScope(scope: string) {
     if (isStreaming || loadingMessages || scope === knowledgeScope) return;
-    setDocMessages([]); setDocConversationId(null);
+    switchConversation();
     startNewConversation(scope);
     if (conversationId !== undefined) navigate('/chat');
   }
@@ -195,32 +182,37 @@ export default function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId]);
 
-  /**
-   * 修复问题1：切换对话或新建对话时清除文档对话历史
-   *
-   * 作用：
-   *   当用户通过侧边栏切换到其他对话或点击"新对话"时，
-   *   URL 中的 conversationId 会变化，此时清除上一轮的文档对话历史，
-   *   避免残留的 docMessages 干扰新对话的显示。
-   *   注意：首次挂载时不触发清除（prevRef 初始值与 conversationId 一致）。
-   */
+  // Also called by the sidebar when "新对话" doesn't change the URL.
   const documentSelection = useRef(0);
-  const prevConversationIdRef = useRef(conversationId);
+  const resetReader = useCallback(() => {
+    documentSelection.current++;
+    docAbortRef.current?.abort();
+    docAbortRef.current = null;
+    setInputVersion(version => version + 1);
+    setUploading(false);
+    setSelectingFromLibrary(false);
+    setLibraryPickerOpen(false);
+    setDocMessages([]);
+    setDocConversationId(null);
+    setUploadedFile(null);
+    setDocStreaming(false);
+    setDocStreamingContent("");
+    setResumed(false);
+  }, []);
+  const previousView = useRef({ conversationId, userId: user?.id });
+  function switchConversation(nextId?: number) {
+    // Clear exactly once, before navigation. A second remount from the URL
+    // effect would discard typing or a file chosen immediately afterwards.
+    previousView.current = { conversationId: nextId?.toString(), userId: user?.id };
+    resetReader();
+  }
   useEffect(() => {
-    if (prevConversationIdRef.current !== conversationId) {
-      documentSelection.current++;
-      docAbortRef.current?.abort(); docAbortRef.current = null;
-      setUploading(false); setSelectingFromLibrary(false); setLibraryPickerOpen(false);
-      setDocMessages([]);
-      setDocSessionId(null);
-      setDocConversationId(null);
-      setUploadedFile(null);
-      setDocStreaming(false);
-      setDocStreamingContent("");
-      docStreamingContentRef.current = "";
-      prevConversationIdRef.current = conversationId;
+    const before = previousView.current;
+    if (before.conversationId !== conversationId || before.userId !== user?.id) {
+      previousView.current = { conversationId, userId: user?.id };
+      resetReader();
     }
-  }, [conversationId]);
+  }, [conversationId, user?.id, resetReader]);
 
   // 切换对话时强制滚动到底部
   useEffect(() => {
@@ -262,276 +254,163 @@ export default function ChatPage() {
   /** 当前对话标题 */
   const currentTitle = inDocMode
     ? `📄 ${uploadedFile?.file_name || "文档对话"}`
-    : conversations.find((c) => c.id === currentConversationId)?.title ||
+    : conversations.find((c) => c.id === currentConversationId)?.title || savedTitle ||
       "新对话";
 
-  /** 处理文件上传 */
-  const handleFileSelect = useCallback(
-    async (file: File) => {
-      if (isGuest) {
-        toastError("无法使用", "游客无法使用文档对话功能，请注册账号");
-        return;
-      }
-
-      // 修复：上传新文档前中断正在进行的文档对话流式请求，
-      // 避免旧流式回调写入已清空的 docMessages 导致对话记录错乱
-      docAbortRef.current?.abort();
-      docAbortRef.current = null;
-      setDocStreaming(false);
-      setDocStreamingContent("");
-      docStreamingContentRef.current = "";
-
-      const version = ++documentSelection.current;
-      setUploading(true);
-      setUploadProgress(0);
-
-      try {
-        const response = await documentChatApi.uploadDocument(
-          file,
-          (percent) => { if (version === documentSelection.current) setUploadProgress(percent); },
-        );
-
-        if (version !== documentSelection.current) return;
-        // 切换到文档对话模式
-        // 修复：如果用户在现有对话中上传文档，文档对话应关联到当前对话，
-        // 而不是创建新对话。通过 getState() 获取最新值避免 stale closure。
-        const current = useChatStore.getState();
-        if (current.knowledgeScope && current.knowledgeScope !== 'all') current.startNewConversation();
-        const currentConvId = useChatStore.getState().currentConversationId;
-        setDocSessionId(response.session_id);
-        setUploadedFile(response);
-        setDocMessages([]);
-        // 关键修复：保留当前对话 ID，使文档对话在当前对话中继续，不新开对话窗口
-        setDocConversationId(currentConvId);
-        setDocStreamingContent("");
-
-        // 提示用户
-        toastSuccess(
-          "文档已上传",
-          `${response.char_count.toLocaleString()} 字符${
-            response.truncated ? "（内容过长已截断）" : ""
-          }，可以开始提问了`,
-        );
-      } catch (err) {
-        if (version === documentSelection.current) apiError("文档上传失败", err);
-      } finally {
-        if (version === documentSelection.current) { setUploading(false); setUploadProgress(0); }
-      }
-    },
-    [isGuest, toastError, toastSuccess, apiError],
-  );
-
-  /**
-   * 清除文档，恢复知识库问答模式
-   *
-   * 修复问题1：此前清除文档时会清空 docMessages，导致文档对话历史完全消失。
-   * 修复后：仅清除文档会话和文件信息，保留 docMessages 历史记录。
-   *   - 用户仍可在当前界面查看之前的文档问答记录
-   *   - 新提问将走知识库问答模式（chatStore）
-   *   - 上传/选择新文档时才清空 docMessages（见 handleFileSelect / handleSelectFromLibrary）
-   *
-   * 修复问题2：清除文档后继续提问，LLM 丢失文档对话上下文。
-   * 根因：用户在新对话中上传文档时，文档对话后端会创建新 Conversation 并返回 id，
-   *       前端仅更新 docConversationId，未同步 chatStore.currentConversationId。
-   *       清除文档后继续提问走 chatStore.sendMessage，传 conversation_id=undefined，
-   *       后端创建新对话，丢失文档对话历史。
-   * 修复：清除文档时将 docConversationId 同步到 chatStore.currentConversationId，
-   *       后续 sendMessage 复用同一对话，后端从数据库加载完整历史（含文档对话消息）。
-   */
-  const handleClearFile = useCallback(() => {
-    documentSelection.current++;
-    docAbortRef.current?.abort(); docAbortRef.current = null;
-    setUploading(false); setSelectingFromLibrary(false);
-
-    // 捕获文档对话关联的 conversation_id，用于同步到 chatStore
-    const convIdToSync = docConversationId;
-
-    setDocSessionId(null);
-    setDocConversationId(null);
-    setUploadedFile(null);
-    // 不清空 docMessages：保留文档对话历史，仅退出文档对话模式
-    setDocStreaming(false);
-    setDocStreamingContent("");
-    docStreamingContentRef.current = "";
-
-    // 同步文档对话的 conversation_id 到 chatStore，
-    // 使后续知识库问答复用同一对话，后端从数据库加载完整历史（含文档对话消息），
-    // 避免 LLM 丢失上下文。仅当两者不同时同步（避免场景 B 重复设置）。
-    if (convIdToSync !== null) {
-      const chatStoreState = useChatStore.getState();
-      if (chatStoreState.currentConversationId !== convIdToSync) {
-        useChatStore.setState({ currentConversationId: convIdToSync });
+  async function openDocument(file: File | number | 'resume') {
+    if (isGuest || uploading || selectingFromLibrary || loadingMessages || streaming || docStreaming) return;
+    const resume = file === 'resume';
+    if (resume && (!currentConversationId || !documentReader)) return;
+    const version = ++documentSelection.current;
+    const kind = resume ? documentReader! : typeof file === "number" ? "library" : "upload";
+    setUploading(file instanceof File);
+    setSelectingFromLibrary(!(file instanceof File));
+    setUploadProgress(0);
+    try {
+      let response: DocumentChatUploadResponse;
+      if (file === 'resume') response = await documentChatApi.resumeDocument(currentConversationId!);
+      else if (typeof file === 'number') response = await documentChatApi.selectDocumentFromLibrary(file);
+      else response = await documentChatApi.uploadDocument(file, percent => {
+        if (version === documentSelection.current) setUploadProgress(percent);
+      });
+      if (version !== documentSelection.current) return;
+      const current = useChatStore.getState();
+      if (current.knowledgeScope !== 'all') current.startNewConversation();
+      setDocConversationId(useChatStore.getState().currentConversationId);
+      setUploadedFile(response);
+      setReaderKind(kind);
+      setReading(defaultReading(response));
+      setResumed(resume);
+      newAttachment.current = !resume;
+      setDocMessages([]);
+      const note = response.truncated ? "（内容过长已截断）" : response.context_mode === 'excerpts' ? "（支持全文选段）" : "";
+      toastSuccess(resume ? "已继续阅读" : "文档已加载",
+        response.file_name + " · " + response.char_count.toLocaleString() + " 字符" + note);
+    } catch (err) {
+      if (version === documentSelection.current) apiError(resume ? "无法继续阅读" : "文档加载失败", err);
+    } finally {
+      if (version === documentSelection.current) {
+        setUploading(false);
+        setSelectingFromLibrary(false);
+        setUploadProgress(0);
       }
     }
-  }, [docConversationId]);
+  }
 
-  /** 从文档库选择文档进行对话 */
-  const handleSelectFromLibrary = useCallback(
-    async (documentId: number) => {
-      if (isGuest) {
-        toastError("无法使用", "游客无法使用文档对话功能，请注册账号");
-        return;
+  function handleClearFile() {
+    if (docAbortRef.current) return;
+    detachDocument();
+  }
+
+  function detachDocument() {
+    documentSelection.current++;
+    // Keep questions and answers in their original order. Excerpts are for this view only.
+    if (docMessages.length) {
+      const chat = useChatStore.getState();
+      const previous = docConversationId === chat.currentConversationId ? chat.messages : [];
+      useChatStore.setState({
+        currentConversationId: docConversationId,
+        currentTitle: docConversationId === chat.currentConversationId ? chat.currentTitle : currentTitle,
+        documentReader: docConversationId ? readerKind : null,
+        messages: [...previous, ...docMessages.map(({ id, role, content, created_at, is_degraded, degrade_reason }) =>
+          ({ id, role, content, created_at, is_degraded, degrade_reason, is_document_chat: true }))],
+      });
+      if (docConversationId && String(docConversationId) !== conversationId) {
+        previousView.current = { conversationId: String(docConversationId), userId: user?.id };
+        navigate('/chat/' + docConversationId, { replace: true });
       }
+    }
+    setDocMessages([]);
+    setDocConversationId(null);
+    setUploadedFile(null);
+    setResumed(false);
+  }
 
-      // 修复问题3：切换文档前中断正在进行的文档对话流式请求，
-      // 避免旧流式回调写入已清空的 docMessages 导致对话记录错乱
-      docAbortRef.current?.abort();
-      docAbortRef.current = null;
-      setDocStreaming(false);
-      setDocStreamingContent("");
-      docStreamingContentRef.current = "";
-
-      const version = ++documentSelection.current;
-      setSelectingFromLibrary(true);
-
-      try {
-        const response = await documentChatApi.selectDocumentFromLibrary(
-          documentId,
-        );
-
-        if (version !== documentSelection.current) return;
-        // 切换到文档对话模式
-        // 修复：如果用户在现有对话中选择文档库文档，文档对话应关联到当前对话，
-        // 而不是创建新对话。通过 getState() 获取最新值避免 stale closure。
-        const current = useChatStore.getState();
-        if (current.knowledgeScope && current.knowledgeScope !== 'all') current.startNewConversation();
-        const currentConvId = useChatStore.getState().currentConversationId;
-        setDocSessionId(response.session_id);
-        setUploadedFile(response);
-        setDocMessages([]);
-        // 关键修复：保留当前对话 ID，使文档对话在当前对话中继续，不新开对话窗口
-        setDocConversationId(currentConvId);
-        setDocStreamingContent("");
-
-        // 提示用户
-        toastSuccess(
-          "文档已加载",
-          `${response.file_name} · ${response.char_count.toLocaleString()} 字符${
-            response.truncated ? "（内容过长已截断）" : ""
-          }`,
-        );
-      } catch (err) {
-        if (version === documentSelection.current) apiError("从文档库加载失败", err);
-      } finally {
-        if (version === documentSelection.current) setSelectingFromLibrary(false);
-      }
-    },
-    [isGuest, toastError, toastSuccess, apiError],
-  );
-
-  /** 文档对话发送消息（流式） */
-  const handleDocSend = useCallback(
-    async (question: string) => {
-      if (!docSessionId) return;
-
-      // 添加用户消息
-      const userMsg: DocChatMessage = {
-        id: ++docMsgIdRef.current,
-        role: "user",
-        content: question,
-        created_at: new Date().toISOString(),
+  async function handleDocSend(question: string): Promise<boolean> {
+    const selection = readingRequest(uploadedFile, reading);
+    if (!uploadedFile || !selection || docAbortRef.current) return false;
+    const userMsg: DocChatMessage = {
+      id: temporaryId(), role: "user", content: question, created_at: new Date().toISOString(),
+    };
+    setDocMessages(prev => [...prev, userMsg]);
+    setDocStreaming(true);
+    setDocStreamingContent("");
+    const controller = new AbortController();
+    docAbortRef.current = controller;
+    const current = () => docAbortRef.current === controller && !controller.signal.aborted;
+    let excerpts: DocumentExcerpt[] = [];
+    let partial = "";
+    let answered = false;
+    let answerId: number | undefined;
+    const append = (content: string, reason?: string) => {
+      const message: DocChatMessage = {
+        id: answerId ?? temporaryId(), role: "assistant", content,
+        excerpts, created_at: new Date().toISOString(), is_degraded: !!reason, degrade_reason: reason,
       };
-      setDocMessages((prev) => [...prev, userMsg]);
-
-      // 启动流式请求
-      setDocStreaming(true);
+      setDocMessages(prev => [...prev, message]);
       setDocStreamingContent("");
-      docStreamingContentRef.current = "";
-
-      const controller = new AbortController();
-      docAbortRef.current = controller;
-
-      try {
-        await documentChatApi.askDocumentStream(
-          {
-            session_id: docSessionId,
-            question,
-            // 传递 conversation_id 使多轮问答归属同一对话记录
-            // 首次提问为 null（不传），后端创建后通过 done 事件返回
-            conversation_id: docConversationId ?? undefined,
-          },
-          {
-            onChunk: (text) => {
-              if (docAbortRef.current !== controller || controller.signal.aborted) return;
-              docStreamingContentRef.current += text;
-              setDocStreamingContent((prev) => prev + text);
-            },
-            onDone: (data) => {
-              if (docAbortRef.current !== controller || controller.signal.aborted) return;
-              // 添加完整 AI 消息
-              const aiMsg: DocChatMessage = {
-                id: ++docMsgIdRef.current,
-                role: "assistant",
-                content: data.content || "",
-                created_at: new Date().toISOString(),
-              };
-              setDocMessages((prev) => [...prev, aiMsg]);
-              setDocStreamingContent("");
-              docStreamingContentRef.current = "";
-
-              // 保存 conversation_id 以便后续追问归属同一对话
-              if (data.conversation_id) {
-                setDocConversationId(data.conversation_id);
-              }
-              // 修复：总是刷新侧边栏对话列表
-              // 后端在请求处理阶段（非生成器内）已创建 Conversation 并 commit，
-              // 无论 done 事件是否携带 conversation_id，数据库中都已存在会话记录，
-              // 必须刷新侧边栏使其立即显示。
-              loadConversations();
-            },
-            onError: (msg) => {
-              if (docAbortRef.current !== controller || controller.signal.aborted) return;
-              toastError("文档对话失败", msg);
-              // 修复问题3：后端发送 error 事件后不会发送 done 事件，
-              // 已生成的流式内容会随 docStreaming=false 丢失。
-              // 保存部分内容到 docMessages，与用户取消（abort）的处理一致。
-              const partialContent = docStreamingContentRef.current;
-              if (partialContent) {
-                const aiMsg: DocChatMessage = {
-                  id: ++docMsgIdRef.current,
-                  role: "assistant",
-                  content: partialContent + "\n\n_(生成中断，请重试)_",
-                  created_at: new Date().toISOString(),
-                };
-                setDocMessages((prev) => [...prev, aiMsg]);
-                setDocStreamingContent("");
-                docStreamingContentRef.current = "";
-              }
-              // 修复：错误时也总是刷新侧边栏
-              // 后端在请求处理阶段已创建 Conversation + 保存用户消息并 commit，
-              // 即使 LLM 调用失败（发送 error 事件），数据库中也有会话记录，
-              // 必须刷新侧边栏使其显示。
-              loadConversations();
-            },
-          },
-          controller.signal,
-        );
-      } catch (err) {
-        if (docAbortRef.current !== controller) return;
-        // 用户取消时不报错
-        if (err instanceof DOMException && err.name === "AbortError") {
-          // 修复：使用 ref 读取最新流式内容，而非闭包中的 stale state
-          const partialContent = docStreamingContentRef.current;
-          if (partialContent) {
-            const aiMsg: DocChatMessage = {
-              id: ++docMsgIdRef.current,
-              role: "assistant",
-              content: partialContent + "\n\n_(已中断)_",
-              created_at: new Date().toISOString(),
-            };
-            setDocMessages((prev) => [...prev, aiMsg]);
-            setDocStreamingContent("");
-            docStreamingContentRef.current = "";
-          }
-        } else {
-          apiError("文档对话失败", err);
-        }
-      } finally {
-        if (docAbortRef.current === controller) { setDocStreaming(false); docAbortRef.current = null; }
+      partial = "";
+    };
+    try {
+      await documentChatApi.askDocumentStream({
+        session_id: uploadedFile.session_id, ...selection, question,
+        ...(docConversationId && uploadedFile.context_mode && newAttachment.current && { new_attachment: true }),
+        conversation_id: docConversationId ?? undefined,
+      }, {
+        onReceipt: receipt => {
+          if (!current()) return;
+          newAttachment.current = false;
+          setDocConversationId(receipt.conversation_id);
+          answerId = receipt.message_id;
+          const saved = receipt.question_id;
+          if (saved) setDocMessages(prev => prev.map(m => m.id === userMsg.id ? { ...m, id: saved } : m));
+        },
+        onSources: items => {
+          if (current()) excerpts = readExcerpts(items, uploadedFile);
+        },
+        onChunk: text => {
+          if (!current()) return;
+          partial += text;
+          setDocStreamingContent(partial);
+        },
+        onDone: data => {
+          if (!current()) return;
+          answered = true;
+          append(data.content);
+          newAttachment.current = false;
+          if (data.conversation_id) setDocConversationId(data.conversation_id);
+          void loadConversations();
+        },
+        onError: msg => {
+          if (!current()) return;
+          append(partial, msg);
+          toastError("文档对话失败", msg);
+          void loadConversations();
+        },
+      }, controller.signal);
+      return answered || docAbortRef.current !== controller;
+    } catch (err) {
+      if (docAbortRef.current !== controller) return true;
+      if (controller.signal.aborted || err instanceof DOMException && err.name === "AbortError") {
+        if (partial.trim()) append(partial, "已停止生成");
+      } else {
+        if (err instanceof HttpClientError && [403, 404, 409].includes(err.status)) {
+          // This closure holds the messages before the failed send. Preserve
+          // earlier replies without their excerpts and return only the draft.
+          detachDocument();
+        } else if (partial.trim()) append(partial, "回答中断，已保留收到的内容");
+        else setDocMessages(prev => prev.filter(item => item.id !== userMsg.id));
+        apiError("文档对话失败", err);
       }
-    },
-    [docSessionId, docConversationId, apiError, toastError, loadConversations],
-  );
+      return false;
+    } finally {
+      if (docAbortRef.current === controller) {
+        setDocStreaming(false);
+        setDocStreamingContent("");
+        docAbortRef.current = null;
+      }
+    }
+  }
 
   /** 文档对话停止生成 */
   const handleDocStop = useCallback(() => {
@@ -542,9 +421,9 @@ export default function ChatPage() {
   function handleSend(message: string) {
     setIsAtBottom(true);
     if (inDocMode) {
-      handleDocSend(message);
+      return handleDocSend(message);
     } else {
-      sendMessage(message);
+      return sendMessage(message);
     }
   }
 
@@ -586,69 +465,14 @@ export default function ChatPage() {
         }
       : null;
 
-  /**
-   * 是否有文档对话历史（文档已清除但历史消息仍保留）
-   *
-   * 修复问题1：清除文档后 docMessages 仍保留，
-   * 需在非文档模式下继续展示这些历史消息。
-   */
-  const hasDocHistory = !inDocMode && docMessages.length > 0;
-
-  /** 是否显示空状态 */
-  const showEmptyState = inDocMode
-    ? docMessages.length === 0 && !docStreaming
-    : docMessages.length === 0 &&
-      messages.length === 0 &&
-      !streaming &&
-      !loadingMessages;
-
-  /** 当前是否在流式输出 */
   const isStreaming = inDocMode ? docStreaming : streaming;
-
-  /**
-   * 当前要显示的消息列表
-   *
-   * 修复问题1：文档对话模式下显示 docMessages；
-   * 非文档模式但有文档历史时，先展示文档对话历史，再展示知识库问答消息，
-   * 用分隔符标记两段对话的边界，让用户清晰区分。
-   */
-  const displayMessages: ChatMessage[] = inDocMode
-    ? docMessages.map((m) => ({
-        ...m,
-        sources: undefined,
-      }))
-    : hasDocHistory
-      ? [
-          ...docMessages.map((m) => ({
-            ...m,
-            sources: undefined,
-          })),
-          // 分隔标记消息：在文档历史和知识库问答之间插入视觉分隔
-          {
-            id: -2,
-            role: "assistant" as const,
-            content: "__DOC_HISTORY_DIVIDER__",
-            created_at: new Date().toISOString(),
-          },
-          ...messages,
-        ]
-      : messages;
-
-  /**
-   * 知识库问答消息列表（chatStore.messages）中最后一条 assistant 消息 ID
-   *
-   * 作用：
-   *   仅最后一条 AI 消息显示"重新生成"按钮，避免每条消息都显示。
-   *   文档对话模式（inDocMode）不显示重新生成按钮（无对应 API）。
-   */
-  const lastAssistantMessageId = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "assistant") {
-        return messages[i].id;
-      }
-    }
-    return null;
-  }, [messages]);
+  const showEmptyState = inDocMode
+    ? !docMessages.length && !docStreaming && !(resumed && messages.length)
+    : !messages.length && !streaming && !loadingMessages;
+  let lastIndex = messages.length - 1;
+  while (lastIndex >= 0 && messages[lastIndex].unsaved) lastIndex--;
+  const lastReply = messages[lastIndex];
+  const canResume = !inDocMode && !isGuest && currentConversationId && documentReader;
 
   return (
     <div className="flex h-screen overflow-hidden bg-canvas">
@@ -669,7 +493,8 @@ export default function ChatPage() {
         {/* 修复：wrapper 添加 bg-surface 确保侧边栏区域完全不透明 */}
         {/* 移动端优化：添加 mobile-solid-bg，在 <768px 时强制纯白/纯黑背景 */}
         <div className="relative h-full w-60 bg-surface mobile-solid-bg">
-          <ChatSidebar onCollapse={() => setSidebarOpen(false)} />
+          <ChatSidebar onCollapse={() => setSidebarOpen(false)} onChangeConversation={switchConversation}
+            activeDocumentConversation={inDocMode ? docConversationId : undefined} />
         </div>
       </div>
 
@@ -696,6 +521,14 @@ export default function ChatPage() {
             <h1 className="truncate text-base font-semibold text-ink">
               {currentTitle}
             </h1>
+
+            {!!canResume && (
+              <button type="button" className="ml-auto shrink-0 rounded-md border border-line px-2.5 py-1.5 text-xs text-brand hover:bg-muted disabled:opacity-50"
+                onClick={() => openDocument('resume')} disabled={loadingMessages || uploading || selectingFromLibrary || streaming}
+                title={documentReader === 'upload' ? '临时文件自上传起保留 1 小时' : '重新检查文档版本与当前访问权限'}>
+                继续阅读{documentReader === 'upload' ? '临时文件' : '库内文档'}
+              </button>
+            )}
 
             {/* 文档对话模式标签 */}
             {inDocMode && (
@@ -728,14 +561,23 @@ export default function ChatPage() {
                 <EmptyState
                   icon={<FileText className="h-6 w-6" />}
                   title="文档已就绪"
-                  description={`已加载 ${uploadedFile?.char_count.toLocaleString()} 字符，在下方输入框提问（翻译、总结、解释等）`}
+                  description={uploadedFile?.context_mode === 'excerpts'
+                    ? '已加载 ' + uploadedFile.char_count.toLocaleString() + ' 字符。默认按问题选段，可切换到通篇摘读或指定范围。'
+                    : '已加载 ' + uploadedFile?.char_count.toLocaleString() + ' 字符，在下方输入框提问（翻译、总结、解释等）'}
                   className="py-0"
                 />
               </div>
             ) : (
               <div className="mx-auto max-w-3xl space-y-4">
-                {displayMessages.map((message) => (
-                  <MessageBubble key={message.id} message={message} />
+                {resumed && messages.length > 0 && <>
+                  {messages.map(message => <MessageBubble key={message.id} message={message} />)}
+                  <p className="border-t border-line pt-3 text-center text-xs text-ink-secondary">已继续阅读 · 只使用这份文档的完整问答作为追问上下文</p>
+                </>}
+                {docMessages.map((message) => (
+                  <div key={message.id}>
+                    <MessageBubble message={message} />
+                    {!!message.excerpts?.length && <DocumentEvidence parts={message.excerpts} disabled={docStreaming} change={setReading} />}
+                  </div>
                 ))}
                 {docStreamingMessage && (
                   <MessageBubble message={docStreamingMessage} streaming={true} />
@@ -759,34 +601,14 @@ export default function ChatPage() {
             </div>
           ) : (
             <div className="mx-auto max-w-3xl space-y-4">
-              {displayMessages.map((message) =>
-                // 修复问题1：分隔标记消息渲染为视觉分隔线，不作为普通消息气泡
-                message.content === "__DOC_HISTORY_DIVIDER__" ? (
-                  <div
-                    key={message.id}
-                    className="flex items-center gap-3 py-2"
-                  >
-                    <div className="h-px flex-1 bg-line" />
-                    <span className="text-xs text-ink-tertiary">
-                      文档已清除 · 以下为知识库问答
-                    </span>
-                    <div className="h-px flex-1 bg-line" />
-                  </div>
-                ) : (
-                  <MessageBubble
-                    key={message.id}
-                    message={message}
-                    showRegenerate={
-                      !inDocMode &&
-                      !streaming &&
-                      message.role === "assistant" &&
-                      message.id === lastAssistantMessageId
-                    }
-                    regenerating={streaming}
-                    onRegenerate={() => regenerateMessage(message.id)}
-                  />
-                ),
-              )}
+              {messages.map((message) => (
+                <MessageBubble key={message.id} message={message}
+                  showRegenerate={!!currentConversationId && !streaming && message === lastReply &&
+                    message.role === "assistant" && !message.is_document_chat}
+                  regenerating={streaming}
+                  onRegenerate={() => regenerateMessage(message.id)}
+                />
+              ))}
               {kbStreamingMessage && (
                 <MessageBubble message={kbStreamingMessage} streaming={true} />
               )}
@@ -834,12 +656,16 @@ export default function ChatPage() {
         </label>}
         {/* 输入区 */}
         <ChatInput
+          key={inputVersion}
           streaming={isStreaming}
+          busy={loadingMessages}
           onSend={handleSend}
           onStop={handleStop}
-          onFileSelect={isGuest ? undefined : handleFileSelect}
+          onFileSelect={isGuest ? undefined : openDocument}
           onOpenLibrary={isGuest ? undefined : () => { refreshScopes(); setLibraryPickerOpen(true); }}
           uploadedFile={uploadedFile}
+          reading={reading}
+          onReadingChange={setReading}
           onClearFile={inDocMode ? handleClearFile : undefined}
           uploading={uploading || selectingFromLibrary}
           uploadProgress={uploadProgress}
@@ -856,7 +682,7 @@ export default function ChatPage() {
         membershipPending={!scopesReady}
         membershipError={scopesFailed}
         onClose={() => setLibraryPickerOpen(false)}
-        onSelect={handleSelectFromLibrary}
+        onSelect={openDocument}
       />
     </div>
   );

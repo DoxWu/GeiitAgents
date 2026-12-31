@@ -20,6 +20,17 @@ import { SourceCard } from "./SourceCard";
 import { TypingIndicator } from "./TypingIndicator";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
+function replyNotice(reason?: string | null) {
+  switch (reason) {
+    case "stream_error": return "回答中断，已保留收到的内容";
+    case "circuit_open": return "模型服务暂时停用，请稍后重试";
+    case "llm_unavailable": return "暂时无法连接模型，请稍后重试";
+    case "no_citation": return "未找到足以核实答案的引用，请核对原文";
+    case "unknown_error": return "生成时出现异常，请重试";
+    default: return reason;
+  }
+}
+
 /** MessageBubble 组件属性 */
 interface MessageBubbleProps {
   /** 消息数据 */
@@ -76,7 +87,7 @@ export function MessageBubble({
             <AlertTriangle className="h-3 w-3" />
             <span>
               降级回复
-              {message.degrade_reason ? ` · ${message.degrade_reason}` : ""}
+              {message.degrade_reason ? ` · ${replyNotice(message.degrade_reason)}` : ""}
             </span>
           </div>
         )}
@@ -144,6 +155,7 @@ export function MessageBubble({
           <div className="flex items-center gap-2">
             <span className="text-xs text-ink-tertiary">
               {formatTime(message.created_at)}
+              {message.is_document_chat && " · 文档问答"}
               {message.is_regenerated && " · 已重新生成"}
             </span>
             {/* 重新生成按钮：仅最后一条 AI 消息显示，流式输出中禁用 */}

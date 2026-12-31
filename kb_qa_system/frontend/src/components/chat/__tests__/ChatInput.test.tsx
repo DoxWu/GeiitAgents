@@ -12,11 +12,43 @@
  */
 
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ChatInput } from "../ChatInput";
 
 describe("ChatInput 组件", () => {
+  it("keeps pasted overflow editable, returns failed requests and never overwrites a newer draft", async () => {
+    let complete!: (value: boolean) => void;
+    const send = vi.fn(() => new Promise<boolean>(resolve => { complete = resolve; }));
+    render(<ChatInput streaming={false} onSend={send} onStop={vi.fn()} />);
+    const input = screen.getByPlaceholderText("输入您的问题...");
+    const long = "我".repeat(2001);
+    fireEvent.change(input, { target: { value: long } });
+    expect(input).toHaveValue(long);
+    expect(screen.getByLabelText("发送消息")).toBeDisabled();
+    fireEvent.change(input, { target: { value: "问题" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    complete(false);
+    await waitFor(() => expect(input).toHaveValue("问题"));
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "新问题" } });
+    complete(false);
+    await waitFor(() => expect(input).toHaveValue("新问题"));
+  });
+  it("allows exactly 2000 Unicode characters and prevents premature Enter submission", () => {
+    const send = vi.fn();
+    const view = render(<ChatInput uploading streaming={false} onSend={send} onStop={vi.fn()} />);
+    const input = screen.getByPlaceholderText("输入您的问题...");
+    const text = "😀".repeat(2000);
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveValue(text);
+    expect(send).not.toHaveBeenCalled();
+    view.rerender(<ChatInput streaming={false} onSend={send} onStop={vi.fn()} />);
+    expect(screen.getByLabelText("发送消息")).toBeEnabled();
+    fireEvent.click(screen.getByLabelText("发送消息"));
+    expect(send).toHaveBeenCalledWith(text);
+  });
   it("渲染 textarea 和发送按钮", () => {
     render(
       <ChatInput streaming={false} onSend={vi.fn()} onStop={vi.fn()} />,

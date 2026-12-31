@@ -5,9 +5,9 @@
     定义对话和问答相关的请求和响应数据模型。
 """
 
-from datetime import datetime
-from typing import Optional, List, Any, Literal
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from datetime import datetime, tzinfo
+from typing import Annotated, Optional, List, Any, Literal
+from pydantic import AfterValidator, BaseModel, Field, ConfigDict, ValidationInfo, field_validator
 
 
 class QuestionRequest(BaseModel):
@@ -121,7 +121,7 @@ class RegenerateRequest(BaseModel):
 
     实现方式：
         接收 conversation_id（必填）和可选 message_id（要重新生成的 assistant 消息 ID），
-        后端查找该消息前最近的 user 消息，删除原 assistant 消息后重新生成。
+        后端查找对应问题，新回答写入成功后再原子替换原回答。
 
     示例请求体：
         {
@@ -204,6 +204,15 @@ class AnswerResponse(BaseModel):
     degrade_reason: Optional[str] = Field(None, description="降级原因")
 
 
+def _localize(value: datetime, info: ValidationInfo) -> datetime:
+    if value.tzinfo is None and isinstance(info.context, tzinfo):
+        return value.replace(tzinfo=info.context)
+    return value
+
+
+ChatTime = Annotated[datetime, AfterValidator(_localize)]
+
+
 class MessageResponse(BaseModel):
     """
     消息响应 Schema
@@ -224,12 +233,29 @@ class MessageResponse(BaseModel):
     role: str
     content: str
     sources: Optional[List[Any]] = None
-    created_at: datetime
+    created_at: ChatTime
+    is_degraded: bool = False
+    degrade_reason: Optional[str] = None
+    is_regenerated: bool = False
+    is_document_chat: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 
 
-class ConversationResponse(BaseModel):
+class ConversationSummary(BaseModel):
+    """Conversation list entry. Loading a sidebar must not fetch every answer."""
+    id: int
+    title: str
+    knowledge_scope: str = "all"
+    is_active: bool
+    created_at: ChatTime
+    updated_at: ChatTime
+    document_reader: Optional[Literal["library", "upload"]] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ConversationResponse(ConversationSummary):
     """
     对话响应 Schema
 
@@ -245,15 +271,7 @@ class ConversationResponse(BaseModel):
             "messages": [...]
         }
     """
-    id: int
-    title: str
-    knowledge_scope: str = 'all'
-    is_active: bool
-    created_at: datetime
-    updated_at: datetime
-    messages: List[MessageResponse] = []
-
-    model_config = ConfigDict(from_attributes=True)
+    messages: List[MessageResponse] = Field(default_factory=list)
 
 
 class ConversationListResponse(BaseModel):
@@ -263,7 +281,7 @@ class ConversationListResponse(BaseModel):
     作用：
         定义对话列表的响应格式。
     """
-    items: List[ConversationResponse]
+    items: List[ConversationSummary]
     total: int
     # M-7 修复：新增分页字段，支持前端分页加载
     page: int = Field(default=1, description="当前页码")

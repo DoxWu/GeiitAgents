@@ -19,6 +19,9 @@ async function freePort() {
 const native = process.argv.includes('--native');
 const workflows = process.argv.includes('--workflow-sharing');
 const scopes = process.argv.includes('--scopes');
+const reading = process.argv.includes('--reading');
+const redisPort = Number(process.env.READING_QA_REDIS_PORT);
+if (reading && (!Number.isInteger(redisPort) || redisPort < 1024 || redisPort > 65535)) throw new Error('Set READING_QA_REDIS_PORT to the loopback port of the disposable QA Redis instance.');
 const qaRoot = await mkdtemp(path.join(tmpdir(), 'geiit-doc-quality-'));
 const backendPort = await freePort();
 const backend = 'http://127.0.0.1:' + backendPort;
@@ -28,7 +31,8 @@ const service = spawn(process.env.QUALITY_QA_PYTHON || 'python',
     env: {
       ...process.env, QUALITY_QA_DIR: qaRoot, QUALITY_QA_PORT: String(backendPort),
       SCOPES_QA: scopes ? '1' : '0',
-      DATABASE_URL: 'postgresql+psycopg://127.0.0.1:1/fixture', REDIS_URL: 'redis://127.0.0.1:1/15',
+      READING_QA: reading ? '1' : '0',
+      DATABASE_URL: 'postgresql+psycopg://127.0.0.1:1/fixture', REDIS_URL: 'redis://127.0.0.1:' + (reading ? redisPort : 1) + '/15',
       DEBUG: 'false', PYTHONUTF8: '1',
     },
   });
@@ -77,9 +81,10 @@ try {
     const req = route.request();
     const url = new URL(req.url());
     if (url.pathname.startsWith('/api/v1/')) {
-      if (url.pathname === '/api/v1/chat/conversations') return route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 20 } });
+      if (!reading && url.pathname === '/api/v1/chat/conversations') return route.fulfill({ json: { items: [], total: 0, page: 1, page_size: 20 } });
       if (url.pathname.startsWith('/api/v1/documents/folders')) return route.fulfill({ json: { items: [], total: 0 } });
-      if (url.pathname.startsWith('/api/v1/documents') || (workflows || scopes) && /^\/api\/v1\/(organizations|capabilities)(?:\/|$)/.test(url.pathname)) {
+      if (url.pathname.startsWith('/api/v1/documents') || reading && /^\/api\/v1\/(document-chat|chat)\//.test(url.pathname)
+        || (workflows || scopes || reading) && /^\/api\/v1\/(organizations|capabilities)(?:\/|$)/.test(url.pathname)) {
         const response = await route.fetch({ url: backend + url.pathname + url.search,
           headers: { ...req.headers(), 'x-qa-user': actor } });
         const result = scopes && url.pathname === '/api/v1/documents' ? await response.json() : null;
@@ -110,10 +115,13 @@ try {
     // Use an intercepted test origin; WebView2 permits HTTPS but not random HTTP ports.
     }, { person: user(), server: 'https://quality.example.test/api/v1', target });
     await page.reload();
-    if (!workflows && !scopes) await expect(page.getByText('report.txt', { exact: true }).first()).toBeVisible();
+    if (!workflows && !scopes && !reading) await expect(page.getByText('report.txt', { exact: true }).first()).toBeVisible();
   };
   if (!native) await page.goto(base + '/workbench');
-  if (scopes) {
+  if (reading) {
+    const { verifyReading } = await import('./document-reading.qa.mjs');
+    await verifyReading({ backend, openAs, page, button, expect, native, checks, calls });
+  } else if (scopes) {
     const { verifyScopes } = await import('./document-scopes.qa.mjs');
     await verifyScopes({ backend, openAs, page, button, expect, native, checks, calls });
   } else if (workflows) {
@@ -186,7 +194,10 @@ try {
   // A successful organization change may still be refreshing the member list.
   await page.waitForLoadState('networkidle');
   await context.unrouteAll({ behavior: 'wait' });
-  expect(calls.filter(([, , , status]) => status >= 400)).toEqual([]);
+  expect(calls.filter(([, , , status]) => status >= 400)).toEqual(reading ? [
+    ['member', 'POST', '/api/v1/document-chat/find', 404],
+    ['member', 'POST', '/api/v1/document-chat/ask/stream', 404],
+  ] : []);
   expect(errors).toEqual([]);
   console.log(JSON.stringify({ target: native ? 'WebView2' : 'Chromium', checks, requests: calls.length }));
 } catch (error) {

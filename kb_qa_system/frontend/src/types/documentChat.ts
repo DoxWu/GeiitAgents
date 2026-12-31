@@ -20,7 +20,20 @@ export interface DocumentChatUploadResponse {
   char_count: number;
   /** 是否被截断（超出最大字符数限制） */
   truncated: boolean;
+  context_mode?: 'full' | 'excerpts';
+  context_limit?: number;
+  can_search?: boolean;
 }
+
+export type DocumentMatch = {
+  start: number; end: number; text: string; match_start: number; match_end: number;
+};
+
+export type DocumentMatches = { items: DocumentMatch[]; next_cursor?: number | null };
+
+export type ReadingMode = 'auto' | 'overview' | 'range';
+export type ReadingChoice = { mode: ReadingMode; start: string; end: string };
+export type DocumentExcerpt = { kind: 'document_excerpt'; start: number; end: number; text: string };
 
 /** 文档对话提问请求（对齐后端 DocumentChatRequest） */
 export interface DocumentChatRequest {
@@ -36,6 +49,10 @@ export interface DocumentChatRequest {
    *   后续追问传入该 ID，使多轮问答归属于同一对话记录（在侧边栏对话历史中显示）。
    */
   conversation_id?: number;
+  new_attachment?: boolean;
+  reading_mode?: ReadingMode;
+  start_char?: number;
+  end_char?: number;
 }
 
 /** 文档对话消息（前端展示用） */

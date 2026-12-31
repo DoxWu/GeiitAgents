@@ -33,6 +33,7 @@
 import logging
 from typing import List, Dict, Tuple, Optional
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -74,6 +75,7 @@ class HistorySummaryService:
         db: Session,
         conversation: Conversation,
         exclude_message_id: Optional[int] = None,
+        before_message_id: Optional[int] = None,
     ) -> Tuple[List[Dict[str, str]], Optional[str]]:
         """
         获取有效对话历史（摘要 + 近期消息）
@@ -99,27 +101,19 @@ class HistorySummaryService:
             - 第一个元素：近期历史消息列表 [{role, content}, ...]
             - 第二个元素：历史摘要（无摘要时为 None）
         """
-        # 查询所有消息（按时间排序）
-        query = db.query(Message).filter(
-            Message.conversation_id == conversation.id
+        # Reading a single document is a separate context, even if the user
+        # attached it in an existing general conversation. Never reuse excerpts here.
+        query = db.query(Message.role, Message.content).filter(
+            Message.conversation_id == conversation.id, Message.document_chat_scope.is_(None)
         )
         if exclude_message_id:
             query = query.filter(Message.id != exclude_message_id)
-        messages = query.order_by(Message.created_at).all()
-
-        if not messages:
-            return [], conversation.summary
-
-        # 取最近 N 条消息作为近期历史
-        # 作用：CONVERSATION_HISTORY_LIMIT 控制保留多少条完整消息
-        limit = settings.CONVERSATION_HISTORY_LIMIT * 2  # *2 因为每轮有 user+assistant
-        recent_messages = messages[-limit:] if len(messages) > limit else messages
-
-        # 转为字典格式
-        history = [
-            {"role": msg.role, "content": msg.content}
-            for msg in recent_messages
-        ]
+        if before_message_id:
+            query = query.filter(Message.id < before_message_id)
+        rows = query.order_by(Message.created_at.desc(), Message.id.desc()).limit(
+            settings.CONVERSATION_HISTORY_LIMIT * 2
+        ).all()
+        history = [{"role": role, "content": content} for role, content in reversed(rows)]
 
         # Token 数截断（兜底保护）
         # 作用：即使有摘要，近期历史仍可能超长（如回答很长），需要截断
@@ -221,52 +215,33 @@ class HistorySummaryService:
             # 构建对话文本
             conversation_text = self._format_messages_for_summary(messages_to_summarize)
 
-            # 调用 LLM 生成摘要
-            new_summary = self._call_llm_for_summary(conversation_text, conversation.summary)
-
-            if new_summary:
-                # 更新对话摘要
-                # M-15 修复：commit 失败时重试一次，仍失败则记录 warning 并保留摘要到日志
-                #   作用：原实现 commit 失败直接 rollback，LLM 耗时生成的摘要永久丢失
-                #         修复后：1) 重试一次 commit（瞬时连接断开可恢复）
-                #                 2) 仍失败则记录摘要内容到日志（下次触发时可参考）
-                #                 3) rollback 释放事务，不阻塞主流程
-                conversation.summary = new_summary
-                conversation.summary_turn_count = conversation.turn_count
+            previous = conversation.summary
+            conv_id, turn = conversation.id, conversation.turn_count
+            last_summary = conversation.summary_turn_count
+            # Release the read transaction before the separate summary model call.
+            db.commit()
+            new_summary = self._call_llm_for_summary(conversation_text, previous)
+            if not new_summary:
+                return
+            # M-15: retry one transient commit failure. A slow result must not
+            # replace a newer summary or revive a deleted conversation.
+            for attempt in range(2):
                 try:
+                    db.execute(
+                        update(Conversation).where(
+                            Conversation.id == conv_id, Conversation.is_active.is_(True),
+                            Conversation.summary_turn_count == last_summary, Conversation.turn_count == turn,
+                        ).values(summary=new_summary, summary_turn_count=turn)
+                    )
                     db.commit()
-                    logger.info(
-                        f"对话 {conversation.id} 摘要已更新，"
-                        f"覆盖到第 {conversation.turn_count} 轮"
-                    )
-                except Exception as commit_err:
-                    # 首次 commit 失败，rollback 后重试一次
-                    logger.warning(
-                        f"对话 {conversation.id} 摘要 commit 首次失败: {commit_err}，尝试重试"
-                    )
+                    break
+                except Exception:
                     db.rollback()
-                    try:
-                        # 重新设置属性（rollback 后对象属性可能被 expire）
-                        conversation.summary = new_summary
-                        conversation.summary_turn_count = conversation.turn_count
-                        db.commit()
-                        logger.info(
-                            f"对话 {conversation.id} 摘要 commit 重试成功，"
-                            f"覆盖到第 {conversation.turn_count} 轮"
-                        )
-                    except Exception as retry_err:
-                        # 重试仍失败：记录摘要内容到日志，下次触发时重新生成
-                        logger.error(
-                            f"对话 {conversation.id} 摘要 commit 重试也失败: {retry_err}，"
-                            f"摘要内容（前500字）: {new_summary[:500]}"
-                        )
-                        db.rollback()
-
-        except Exception as e:
-            # 摘要生成失败不阻塞主流程
-            # 作用：记忆衰退是优化项，失败时降级为仅截断
-            logger.error(f"生成对话摘要失败（不影响主流程）: {e}", exc_info=True)
+                    # 仅记录状态，不将摘要内容、SQL 参数或异常详情写入日志。
+                    logger.warning("对话 %s 摘要保存失败，%s", conv_id, "等待下轮" if attempt else "重试一次")
+        except Exception:
             db.rollback()
+            logger.warning("生成对话摘要失败，保留近期历史")
 
     def _get_messages_to_summarize(
         self,
@@ -288,8 +263,8 @@ class HistorySummaryService:
             List[Message] - 需要摘要的旧消息列表
         """
         query = db.query(Message).filter(
-            Message.conversation_id == conversation.id
-        ).order_by(Message.created_at)
+            Message.conversation_id == conversation.id, Message.document_chat_scope.is_(None)
+        ).order_by(Message.created_at, Message.id)
 
         all_messages = query.all()
 

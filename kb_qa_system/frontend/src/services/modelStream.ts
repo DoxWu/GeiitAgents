@@ -1,34 +1,10 @@
+import { SseFrames } from './sseFrames';
 import { ModelTimeout } from './modelQueue';
 
 export type FinishReason = 'stop' | 'length' | 'content_filter' | 'tool_calls' | 'unknown';
 export const finishReason = (value: unknown): FinishReason => value === 'stop' || value === 'length' || value === 'content_filter' || value === 'tool_calls' ? value : 'unknown';
 export const finishLabel = (reason?: FinishReason) => ({ stop: '模型已结束生成', length: '已达到模型输出上限，回答可能不完整', content_filter: '输出受到模型服务限制，回答可能不完整', tool_calls: '模型请求了工具；此对话未执行工具', unknown: '传输已结束，模型未提供可识别的停止原因' })[reason ?? 'unknown'];
 
-type Event = { data: string; error: boolean };
-/** Incremental SSE framing: CR/LF/CRLF, BOM via TextDecoder, multi-line data. */
-class Frames {
-  private line = '';
-  private data: string[] = [];
-  private error = false;
-  private afterCR = false;
-  constructor(private emit: (event: Event) => void, private done: () => boolean) {}
-  push(text: string) {
-    for (const char of text) {
-      if (this.done()) break;
-      if (this.afterCR && char === '\n') { this.afterCR = false; continue; }
-      this.afterCR = char === '\r';
-      if (char === '\r' || char === '\n') this.consume(); else this.line += char;
-    }
-  }
-  private consume() {
-    const line = this.line; this.line = '';
-    if (!line) { this.emit({ data: this.data.join('\n'), error: this.error }); this.data = []; this.error = false; return; }
-    const colon = line.indexOf(':'), field = colon < 0 ? line : line.slice(0, colon);
-    let value = colon < 0 ? '' : line.slice(colon + 1); if (value.startsWith(' ')) value = value.slice(1);
-    if (field === 'data') this.data.push(value); else if (field === 'event') this.error = value === 'error';
-  }
-  finish() { if (!this.done()) { if (this.line) this.consume(); if (!this.done()) this.emit({ data: this.data.join('\n'), error: this.error }); } }
-}
 function firstChoice(data: Record<string, unknown>): Record<string, unknown> | undefined {
   const choices = data.choices;
   if (!Array.isArray(choices)) throw new Error('Invalid choices');
@@ -47,7 +23,7 @@ export async function readModelResponse(response: Response, signal: AbortSignal,
     check(); if (typeof value !== 'string' || content.length + value.length > 1_000_000) throw new Error('Invalid model content');
     content += value; if (value) onChunk?.(value); check();
   };
-  const frames = new Frames(event => {
+  const frames = new SseFrames(event => {
     check(); if (event.error) throw new Error('Model stream failed');
     const raw = event.data.trim(); if (!raw) return;
     if (!relay && raw === '[DONE]') { done = true; return; }

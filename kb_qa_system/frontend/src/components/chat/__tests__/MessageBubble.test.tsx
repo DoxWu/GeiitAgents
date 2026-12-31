@@ -70,7 +70,13 @@ describe("MessageBubble 组件", () => {
       />,
     );
     expect(screen.getByText(/降级回复/)).toBeInTheDocument();
-    expect(screen.getByText(/circuit_open/)).toBeInTheDocument();
+    expect(screen.getByText(/模型服务暂时停用/)).toBeInTheDocument();
+    expect(screen.queryByText(/circuit_open/)).not.toBeInTheDocument();
+  });
+
+  it("重新打开后将未完成的回答标注为中断", () => {
+    render(<MessageBubble message={createAssistantMessage({ is_degraded: true, degrade_reason: "stream_error" })} />);
+    expect(screen.getByText(/回答中断，已保留收到的内容/)).toBeInTheDocument();
   });
 
   it("非降级消息不显示降级标记", () => {

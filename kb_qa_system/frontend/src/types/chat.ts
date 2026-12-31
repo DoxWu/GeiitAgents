@@ -85,10 +85,14 @@ export interface ChatMessage {
   degrade_reason?: string;
   /** 是否为重新生成的消息 */
   is_regenerated?: boolean;
+  is_document_chat?: boolean;
+  /** Locally retained response from an interrupted request, never a server ID. */
+  unsaved?: boolean;
 }
 
 /** 对话响应（对齐后端 ConversationResponse Schema） */
 export interface Conversation {
+  document_reader?: "library" | "upload" | null;
   knowledge_scope?: string;
   /** 对话ID */
   id: number;
@@ -106,6 +110,7 @@ export interface Conversation {
 
 /** 对话列表响应（对齐后端 ConversationListResponse Schema） */
 export interface ConversationListResponse {
+  next_cursor?: number | null;
   /** 对话列表 */
   items: Conversation[];
   /** 总数 */

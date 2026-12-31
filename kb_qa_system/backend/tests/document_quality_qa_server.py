@@ -121,6 +121,79 @@ app.dependency_overrides[get_current_regular_user] = auth
 app.dependency_overrides[get_current_superuser] = admin
 
 
+if os.getenv("READING_QA") == "1":
+    from app.api.routes import chat, document_chat
+    from app.core import database as database_module
+    from app.core.redis import redis_client
+    from app.models.conversation import Conversation, Message
+
+    if settings.REDIS_URL != "redis://127.0.0.1:" + os.environ["READING_QA_REDIS_PORT"] + "/15":
+        raise ValueError("A disposable local Redis instance is required")
+    redis_client.ping()
+    database_module.SessionLocal = factory
+    app.include_router(document_chat.router, prefix="/api/v1")
+    app.include_router(chat.router, prefix="/api/v1")
+    settings.ENABLE_HISTORY_SUMMARY = False
+    seen = []
+    general = []
+    with factory() as db:
+        for number in range(25):
+            db.add(Conversation(user_id=2, title=f"旧资料 {number:02}"))
+        middle = "海松计划验收码 QA-BIRCH-771"
+        text = "".join(f"普通条款第 {i} 章的材料和正文。\n" for i in range(13000))
+        text = "CHECK_HEAD " + text[:90321] + middle + text[90321:] + " CHECK_TAIL"
+        db.add(Document(id=2, user_id=1, visibility="organization", organization_id=1, title="长文检索资料",
+                        file_name="reading.txt", file_type=".txt", file_size=len(text.encode()),
+                        file_path=str(source), status="completed", content=text, quality_score=98,
+                        processing_progress=100, chunk_count=1))
+        db.commit()
+
+    class SyntheticReader:
+        async def astream(self, messages):
+            prompt = messages[-1].content
+            seen.append({"length": len(prompt), "history": len(messages) - 2, "tail": "CHECK_TAIL" in prompt,
+                         "middle": "QA-BIRCH-771" in prompt, "head": "CHECK_HEAD" in prompt,
+                         "upload": "UPLOAD_END_400" in prompt})
+            yield "合成回复"
+            yield str(len(seen))
+
+    document_chat.get_llm_service = SyntheticReader
+
+    class SyntheticRag:
+        async def ask_stream(self, question, conversation_history, **kwargs):
+            general.append({"question": question, "history": len(conversation_history)})
+            yield {"type": "sources", "content": []}
+            if len(general) == 2:
+                yield {"type": "chunk", "content": "只生成一半的内容"}
+                raise RuntimeError("synthetic interruption")
+            text = "普通回答" + str(len(general))
+            yield {"type": "chunk", "content": text}
+            yield {"type": "done", "content": text}
+
+    sys.modules["app.services.rag_chain"] = SimpleNamespace(get_rag_chain=SyntheticRag)
+    sys.modules["app.services.intent_service"] = SimpleNamespace(
+        intent_service=SimpleNamespace(detect_intent_switch=lambda *_: SimpleNamespace(switched=False))
+    )
+
+    @app.get("/__qa__/reading")
+    def reading_state(session: str):
+        key = "doc_chat:" + session
+        stored = RedisManager.get(key) or {}
+        with factory() as db:
+            return {"calls": seen, "messages": db.query(Message).count(), "general": general,
+                    "ttl": redis_client.ttl(RedisManager.make_key(key)),
+                    "compressed": "compressed_text" in stored,
+                    "pointer": "text_digest" in stored and "text" not in stored and "compressed_text" not in stored}
+
+    @app.post("/__qa__/remove-reader")
+    def remove_reader(restore: bool = False):
+        with factory() as db:
+            member = db.query(OrganizationMembership).filter_by(user_id=2, organization_id=1).one()
+            member.status = "active" if restore else "removed"
+            db.commit()
+        return {"ok": True}
+
+
 @app.get("/healthz")
 def health():
     return {"fixture": "quality"}

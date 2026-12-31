@@ -15,7 +15,6 @@ import ast
 import re
 import pytest
 from pathlib import Path
-from unittest.mock import patch, MagicMock, AsyncMock
 
 # 项目根目录
 BACKEND_DIR = Path(__file__).parent.parent
@@ -478,10 +477,10 @@ class TestM15SummaryCommitRetry:
         assert "重试" in source or "retry" in source.lower(), \
             "应有 commit 重试逻辑"
 
-    def test_summary_logged_on_failure(self):
+    def test_summary_not_logged_on_failure(self):
         source = read_source("services/history_service.py")
-        assert "摘要内容" in source or "new_summary[:500]" in source, \
-            "commit 失败时应记录摘要内容到日志"
+        assert "new_summary[:500]" not in source and "摘要保存失败" in source, \
+            "commit 失败时记录保存结果，不能将用户摘要写入日志"
 
     def test_m15_annotation(self):
         source = read_source("services/history_service.py")

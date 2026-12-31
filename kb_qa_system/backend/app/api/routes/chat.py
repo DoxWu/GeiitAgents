@@ -17,12 +17,19 @@
 
 import json
 import logging
+import time
+from dataclasses import dataclass
+
+from anyio import CancelScope
+from starlette.background import BackgroundTasks
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Path
 from fastapi.responses import StreamingResponse
-from sqlalchemy import update
-from sqlalchemy.orm import Session
-from typing import Any, List, Dict, Optional
-from datetime import datetime
+from sqlalchemy import update, func, or_
+from sqlalchemy.orm import Session, aliased
+from typing import Annotated, Any, Optional
+from datetime import timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.core.database import get_db
 from app.core.config import settings
@@ -36,7 +43,7 @@ from app.services.permission import permission_service
 from app.models.conversation import Conversation, Message
 from app.schemas.chat import (
     QuestionRequest, AnswerResponse, ConversationResponse,
-    ConversationListResponse, MessageResponse, SourceItem,
+    ConversationListResponse, ConversationSummary,
     RegenerateRequest,
 )
 
@@ -46,6 +53,202 @@ logger = logging.getLogger(__name__)
 
 # 创建路由器
 router = APIRouter(prefix="/chat", tags=["对话问答"])
+
+
+def _check_guest_budget(user: User) -> None:
+    if user.user_type != "guest":
+        return
+    used = RedisManager.get(f"guest:question_count:{user.id}")
+    if int(used or 0) >= settings.GUEST_QUESTION_LIMIT:
+        raise HTTPException(429, detail={"error": {
+            "code": "GUEST_QUESTION_LIMIT_EXCEEDED",
+            "message": f"临时用户提问次数已达上限（{settings.GUEST_QUESTION_LIMIT} 次），请注册正式账号继续使用",
+        }})
+
+
+@dataclass(frozen=True)
+class _Turn:
+    conversation_id: int
+    question_id: int
+    question: str
+    user_id: int
+    user_type: str
+    started_at: float
+    target_id: int | None = None
+
+
+class _ChangedAnswer(Exception):
+    """A newer reply already won the race, or this conversation was removed."""
+
+
+def _commit_reply(turn: _Turn, done: dict, sources: list) -> int:
+    """Persist a complete answer before acknowledging it. Never point to a deleted row."""
+    from app.core.database import SessionLocal
+
+    with SessionLocal() as db:
+        conv_id = turn.conversation_id
+        conversation = db.query(Conversation).filter(
+            Conversation.id == conv_id, Conversation.user_id == turn.user_id, Conversation.is_active.is_(True),
+        ).with_for_update().first()
+        if conversation is None:
+            raise _ChangedAnswer()
+        answer = Message(
+            conversation_id=conv_id, role="assistant", content=done["content"], sources=sources,
+            is_degraded=bool(done.get("degraded")), degrade_reason=done.get("degrade_reason"),
+            parent_message_id=turn.question_id, is_regenerated=turn.target_id is not None,
+        )
+        if turn.target_id is None:
+            _increment_turn_count(db, conv_id)
+        else:
+            previous = db.query(Message).filter(
+                Message.id == turn.target_id, Message.conversation_id == conv_id,
+                Message.role == "assistant", Message.document_chat_scope.is_(None),
+            ).with_for_update().first()
+            if previous is None:
+                raise _ChangedAnswer()
+            # Keep the reply in the correct turn, and let the old feedback stay
+            # with the old QA event. FK ON DELETE SET NULL detaches that event.
+            answer.created_at = previous.created_at
+            db.delete(previous)
+            # Match the database clock used by created_at and onupdate. The
+            # bundled PostgreSQL runs in Asia/Shanghai, other instances use UTC.
+            conversation.updated_at = func.now()
+        db.add(answer)
+        db.flush()
+        saved_id = answer.id
+        db.commit()
+        return saved_id
+
+
+def _record_partial(turn: _Turn, text: str, sources: list) -> int | None:
+    # A regenerated fragment is only a local draft. Keep the existing answer intact.
+    if not text.strip() or turn.target_id is not None:
+        return None
+    from app.core.database import SessionLocal
+
+    with SessionLocal() as db:
+        conv_id = turn.conversation_id
+        answer = Message(conversation_id=conv_id, parent_message_id=turn.question_id, role="assistant",
+                         content=text, sources=sources, is_degraded=True, degrade_reason="stream_error")
+        db.add(answer)
+        db.flush()
+        saved_id = answer.id
+        _increment_turn_count(db, conv_id)
+        db.commit()
+        return saved_id
+
+
+def _record_metrics(turn: _Turn, saved_id: int, done: dict, intent: str) -> None:
+    from app.core.database import SessionLocal
+    from app.core.prometheus_metrics import record_total_duration
+    from app.services.qa_event_service import qa_event_service
+
+    if turn.user_type == "guest":
+        key = f"guest:question_count:{turn.user_id}"
+        RedisManager.increment(key)
+        RedisManager.expire(key, settings.GUEST_QUESTION_COUNT_TTL)
+    elapsed = int((time.time() - turn.started_at) * 1000)
+    with SessionLocal() as db:
+        qa_event_service.record_event(
+            db=db, message_id=saved_id, conversation_id=turn.conversation_id,
+            user_id=turn.user_id, question=turn.question, answer=done["content"],
+            metrics=done.get("metrics", {}), degraded=bool(done.get("degraded")),
+            degrade_reason=done.get("degrade_reason"), total_time_ms=elapsed,
+        )
+    record_total_duration(intent, elapsed / 1000.0)
+
+
+def _summarize_after_reply(conversation_id: int) -> None:
+    if not settings.ENABLE_HISTORY_SUMMARY:
+        return
+    from app.core.database import SessionLocal
+    from app.services.history_service import history_service
+
+    try:
+        with SessionLocal() as db:
+            conversation = db.get(Conversation, conversation_id)
+            if conversation is not None and conversation.is_active:
+                history_service.maybe_generate_summary(db, conversation)
+    except Exception:
+        logger.warning("对话 %s 摘要未更新", conversation_id)
+
+
+def _answer_stream(
+    turn: _Turn, *, history: list, summary: str | None, switched: bool, document_ids: list[int] | None,
+    rerank_mode: str, idempotency_lock_key: str | None, idempotency_lock_token: str | None,
+) -> StreamingResponse:
+    """A single terminal event after commit, shared by asking and regenerating."""
+    background = BackgroundTasks()
+    receipt = {"conversation_id": turn.conversation_id, "question_id": turn.question_id}
+
+    def encode(event: dict) -> str:
+        return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+    async def event_stream():
+        sources = []
+        partial = []
+        intent = "kb_query"
+        done = None
+        try:
+            try:
+                from app.services.rag_chain import get_rag_chain
+                async for event in get_rag_chain().ask_stream(
+                    question=turn.question, conversation_history=history, user_id=turn.user_id,
+                    user_type=turn.user_type, summary=summary, intent_switched=switched,
+                    document_ids=document_ids, rerank_mode=rerank_mode,
+                ):
+                    kind = event.get("type")
+                    if kind == "done":
+                        done = event
+                        break
+                    if kind == "error":
+                        break
+                    if kind == "sources":
+                        sources = event["content"]
+                        intent = (event.get("intent") or {}).get("type", intent)
+                        yield encode({**event, **receipt})
+                    elif kind == "chunk":
+                        partial.append(event["content"])
+                        yield encode(event)
+            except Exception:
+                logger.warning("对话 %s 模型流中断", turn.conversation_id)
+            if not done or not isinstance(done.get("content"), str) or not done["content"].strip():
+                saved_id = None
+                try:
+                    saved_id = await run_in_threadpool(_record_partial, turn, "".join(partial), sources)
+                except Exception:
+                    logger.warning("对话 %s 未能记录部分回答", turn.conversation_id)
+                message = "重新生成中断，已保留原回答。" if turn.target_id else "未能完成回答，请重试。"
+                yield encode({"type": "error", "content": message, **receipt, "message_id": saved_id})
+                return
+            if turn.target_id and done.get("degraded") and done.get("degrade_reason") != "no_citation":
+                yield encode({"type": "error", "content": "模型暂时不可用，已保留原回答。", **receipt})
+                return
+            try:
+                saved_id = await run_in_threadpool(_commit_reply, turn, done, sources)
+            except _ChangedAnswer:
+                yield encode({"type": "error", "content": "对话已更新或被删除，请重新打开核对。", **receipt})
+                return
+            except Exception:
+                logger.warning("对话 %s 未能保存回答", turn.conversation_id)
+                yield encode({"type": "error", "content": "未能保存回答，请先复制本次内容后再试。", **receipt})
+                return
+            try:
+                await run_in_threadpool(_record_metrics, turn, saved_id, done, intent)
+            except Exception:
+                logger.warning("对话 %s 统计未更新", turn.conversation_id)
+            if turn.target_id is None:
+                background.add_task(_summarize_after_reply, turn.conversation_id)
+            yield encode({**done, **receipt, "message_id": saved_id})
+        finally:
+            if idempotency_lock_key and idempotency_lock_token:
+                with CancelScope(shield=True):
+                    await run_in_threadpool(RedisManager.release_lock, idempotency_lock_key, idempotency_lock_token)
+
+    return StreamingResponse(
+        event_stream(), media_type="text/event-stream", background=background,
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
 
 
 def _scoped_documents(db: Session, user: User, scope: str) -> list[int] | None:
@@ -159,25 +362,8 @@ def ask_question(
                 detail={"error": {"code": "DUPLICATE_REQUEST", "message": "请求正在处理中，请勿重复提交"}},
             )
 
-    # 任务5：临时用户提问次数限制
-    # 作用：guest 用户最多 GUEST_QUESTION_LIMIT 次提问，防止滥用
-    # 实现：Redis 计数，TTL 24h，仅在 LLM 调用成功后 +1（失败不计数）
-    if getattr(current_user, "user_type", "regular") == "guest":
-        count_key = f"guest:question_count:{current_user.id}"
-        current_count_raw = RedisManager.get(count_key)
-        current_count = int(current_count_raw) if current_count_raw else 0
-        if current_count >= settings.GUEST_QUESTION_LIMIT:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": {
-                        "code": "GUEST_QUESTION_LIMIT_EXCEEDED",
-                        "message": f"临时用户提问次数已达上限（{settings.GUEST_QUESTION_LIMIT} 次），请注册正式账号继续使用",
-                    }
-                },
-            )
-
     try:
+        _check_guest_budget(current_user)
         # 1. 创建或获取对话
         conversation = _get_or_create_conversation(
             db=db,
@@ -212,6 +398,7 @@ def ask_question(
         history, summary = history_service.get_effective_history(
             db, conversation, exclude_message_id=user_message.id
         )
+        db.commit()
 
         # 3.5 意图切换检测
         # 作用：检测用户是否相对于最近一次提问切换了话题
@@ -257,6 +444,7 @@ def ask_question(
         assistant_message = Message(
             conversation_id=conversation.id,
             role="assistant",
+            parent_message_id=user_message.id,
             content=result["answer"],
             sources=result["sources"],
             is_degraded=result.get("degraded", False),
@@ -322,26 +510,11 @@ def ask_question(
                     f"key={idempotency_result_key}），后续相同请求可能重复处理"
                 )
 
-        # L-14 修复：非流式成功后主动释放幂等锁（结果已缓存，锁无需保留到 TTL）
-        # 作用：原实现锁依赖 TTL 过期释放（300s），成功后仍占用锁导致后续相同 key
-        #       的请求在 300s 内被拒绝（返回 409）。成功路径应释放锁，由结果缓存
-        #       承担幂等职责（后续相同 key 的请求会命中缓存直接返回）。
-        if idempotency_lock_key and idempotency_lock_token:
-            RedisManager.release_lock(idempotency_lock_key, idempotency_lock_token)
-
         return response
-
-    except HTTPException:
-        # FastAPI 异常正常传播
-        raise
-    except Exception:
-        # 处理失败：释放幂等性锁，允许用户重试
-        # 作用：异常时不缓存结果，释放锁让用户可以立即重试
-        # H-2: 使用 release_lock 比对 token，防止误删他人锁
+    finally:
+        # L-14: release on successful completion, rejection and unexpected errors.
         if idempotency_lock_key and idempotency_lock_token:
             RedisManager.release_lock(idempotency_lock_key, idempotency_lock_token)
-        raise
-
 
 # ============================================
 # 提问（流式 SSE）
@@ -398,7 +571,6 @@ def ask_question_stream(
         data: {"type": "done", "content": "完整回答...", "metrics": {...}}
     """
     import time as _time
-    from app.services.qa_event_service import qa_event_service
     from app.services.history_service import history_service
     from app.services.intent_service import intent_service
 
@@ -425,28 +597,9 @@ def ask_question_stream(
                 detail={"error": {"code": "DUPLICATE_REQUEST", "message": "请求正在处理中，请勿重复提交"}},
             )
 
-    # 任务5：临时用户提问次数限制（流式接口）
-    # 作用：guest 用户最多 GUEST_QUESTION_LIMIT 次提问，防止滥用
-    if getattr(current_user, "user_type", "regular") == "guest":
-        count_key = f"guest:question_count:{current_user.id}"
-        current_count_raw = RedisManager.get(count_key)
-        current_count = int(current_count_raw) if current_count_raw else 0
-        if current_count >= settings.GUEST_QUESTION_LIMIT:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": {
-                        "code": "GUEST_QUESTION_LIMIT_EXCEEDED",
-                        "message": f"临时用户提问次数已达上限（{settings.GUEST_QUESTION_LIMIT} 次），请注册正式账号继续使用",
-                    }
-                },
-            )
-
-    # C-2 修复：同步代码异常时释放幂等锁，防止锁泄漏
-    # 作用：原实现锁释放在 event_stream() 的 finally，但生成器未被迭代时
-    #       （同步代码抛异常）finally 不执行，锁泄漏 300 秒
-    # 修复：用 try/except 包裹同步代码，异常时主动释放锁后再 raise
+    # C-2 修复：同步校验和请求准备阶段发生异常也要释放幂等锁。
     try:
+        _check_guest_budget(current_user)
         # 1. 创建或获取对话
         conversation = _get_or_create_conversation(
             db=db,
@@ -492,6 +645,8 @@ def ask_question_stream(
         )
         effective_summary = None if intent_result.switched else summary
     except Exception:
+        # M-10: the stream never owns an open request transaction, including on disconnect.
+        db.rollback()
         # C-2: 同步代码异常时释放幂等锁，允许用户立即重试
         # 作用：避免锁泄漏 300 秒阻塞后续相同 idempotency_key 的请求
         # H-2: 使用 release_lock 比对 token
@@ -499,202 +654,12 @@ def ask_question_stream(
             RedisManager.release_lock(idempotency_lock_key, idempotency_lock_token)
         raise
 
-    # 4. 定义流式生成器
-    # 捕获纯值，避免在流式生成器中依赖请求级 session 的 ORM 对象
-    # 原因：FastAPI StreamingResponse 中，请求级 Depends(get_db) 的 session
-    #       可能在生成器后处理阶段已失效，导致 ORM 对象脱离 session
-    conv_id = conversation.id
-    user_id_val = current_user.id
-    # 任务5：捕获用户类型，供 event_stream 闭包内 guest 计数使用
-    user_type_val = getattr(current_user, "user_type", "regular")
-    question_text = question_data.question
-    rerank_mode = question_data.rerank_mode
-
-    async def event_stream():
-        """
-        SSE 事件生成器
-
-        作用：
-            生成 SSE 格式的事件流，发送给前端。
-            流结束后保存 AI 回答、更新对话轮数、记录 QAEvent 埋点，
-            并尝试生成历史摘要。
-
-        实现方式：
-            - 调用 RAG 服务的 ask_stream 方法（传入 summary 实现记忆衰退）
-            - 将每个数据块转为 SSE 格式
-            - done 事件携带 metrics
-            - 最后保存完整的 AI 回答到数据库 + 更新 turn_count + 记录质量埋点
-            - 调用 maybe_generate_summary 触发摘要生成（达到阈值时）
-            - 异常时保存已累积的部分回答（P1-10），并释放幂等性锁
-            - 后处理 DB 操作使用独立 session（SessionLocal），
-              避免 StreamingResponse 中请求级 session 失效问题
-        """
-        full_answer = ""
-        sources = []
-        degraded = False
-        degrade_reason = None
-        metrics = {}
-        # 意图类型（默认 kb_query，无检索路径会从 sources 事件中更新）
-        intent_type = "kb_query"
-
-        try:
-            # 懒加载 RAG 服务
-            from app.services.rag_chain import get_rag_chain
-            rag_chain = get_rag_chain()
-
-            # 流式调用 RAG（传入 user_id 限定检索范围，防止越权）
-            # 传入 effective_summary 让 LLM 获取历史摘要，实现记忆衰退
-            # 传入 intent_switched 让 RAG 调整 query 改写和 LLM 提示
-            # P0-4：此时 DB 事务已关闭，LLM 流式调用期间不会占用 DB 连接
-            async for chunk in rag_chain.ask_stream(
-                question=question_text,
-                conversation_history=history,
-                user_id=user_id_val,
-                user_type=user_type_val,  # 任务5：透传用户类型，guest 仅检索公共库
-                summary=effective_summary,
-                intent_switched=intent_result.switched,
-                document_ids=document_ids,
-                rerank_mode=rerank_mode,
-            ):
-                # 转为 SSE 格式
-                # 格式：data: {json}\n\n
-                if chunk.get("type") == "done":
-                    chunk = {**chunk, "conversation_id": conv_id}
-                sse_data = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                yield sse_data
-
-                # 累积完整回答和降级标记
-                if chunk["type"] == "chunk":
-                    full_answer += chunk["content"]
-                elif chunk["type"] == "sources":
-                    sources = chunk["content"]
-                    # 提取意图类型（无检索路径在 sources 事件中携带 intent 信息）
-                    if "intent" in chunk:
-                        intent_type = chunk["intent"].get("type", "kb_query")
-                elif chunk["type"] == "done":
-                    # done 事件携带权威的完整回答（含兜底文本）
-                    full_answer = chunk["content"]
-                    degraded = chunk.get("degraded", False)
-                    degrade_reason = chunk.get("degrade_reason")
-                    metrics = chunk.get("metrics", {})
-
-            # 任务5：guest 用户提问计数 +1（流式完成后计数，失败不计数）
-            if user_type_val == "guest":
-                count_key = f"guest:question_count:{user_id_val}"
-                RedisManager.increment(count_key)
-                RedisManager.expire(count_key, settings.GUEST_QUESTION_COUNT_TTL)
-
-            # 5. 保存完整的 AI 回答到数据库（含降级标记）+ 更新对话轮数
-            # 使用独立 session，避免请求级 session 在 StreamingResponse 中失效
-            from app.core.database import SessionLocal as _SessionLocal
-            post_db = _SessionLocal()
-            try:
-                assistant_message = Message(
-                    conversation_id=conv_id,
-                    role="assistant",
-                    content=full_answer,
-                    sources=sources,
-                    is_degraded=degraded,
-                    degrade_reason=degrade_reason,
-                )
-                post_db.add(assistant_message)
-                # C-3 修复：原子递增 turn_count，避免并发丢失更新
-                _increment_turn_count(post_db, conv_id)
-                post_db.commit()
-                post_db.refresh(assistant_message)
-
-                # 重新查询 conversation（独立 session 中的持久实例）
-                fresh_conv = post_db.query(Conversation).filter(
-                    Conversation.id == conv_id
-                ).first()
-
-                # 6. 记录 QA 事件质量埋点
-                # 作用：将全链路指标持久化到 qa_events 表
-                # 埋点失败不影响主流程（qa_event_service 内部已 catch all）
-                total_time_ms = int((_time.time() - total_start) * 1000)
-                qa_event_service.record_event(
-                    db=post_db,
-                    message_id=assistant_message.id,
-                    conversation_id=conv_id,
-                    user_id=user_id_val,
-                    question=question_text,
-                    answer=full_answer,
-                    metrics=metrics,
-                    degraded=degraded,
-                    degrade_reason=degrade_reason,
-                    total_time_ms=total_time_ms,
-                )
-
-                # 6.5 Prometheus 指标：记录总处理耗时（含 DB 操作）
-                from app.core.prometheus_metrics import record_total_duration
-                record_total_duration(intent_type, total_time_ms / 1000.0)
-
-                # 7. 尝试生成历史摘要（记忆衰退机制）
-                # 作用：当 turn_count 达到 SUMMARY_EVERY_N_TURNS 阈值时，用 LLM 压缩旧对话为摘要
-                # 摘要生成失败不阻塞主流程（maybe_generate_summary 内部已 catch all）
-                if fresh_conv is not None:
-                    history_service.maybe_generate_summary(post_db, fresh_conv)
-            finally:
-                post_db.close()
-
-        except Exception:
-            # P1-10 修复：保存已累积的部分回答，避免用户重试时上下文丢失
-            # 作用：流式输出中途异常时，已生成的部分回答仍有参考价值，持久化到数据库
-            #       标记为降级回复（degrade_reason=stream_error），便于后续质量分析
-            # P1-15 修复：异常信息脱敏，不向客户端暴露内部错误详情（如 DB 连接串、堆栈等）
-            logger.exception("流式问答处理异常，保存部分回答")
-
-            # 保存部分回答（仅当有实际内容时），使用独立 session
-            if full_answer.strip():
-                try:
-                    from app.core.database import SessionLocal as _SessionLocal2
-                    err_db = _SessionLocal2()
-                    try:
-                        partial_message = Message(
-                            conversation_id=conv_id,
-                            role="assistant",
-                            content=full_answer,
-                            sources=sources,
-                            is_degraded=True,
-                            degrade_reason="stream_error",
-                        )
-                        err_db.add(partial_message)
-                        _increment_turn_count(err_db, conv_id)
-                        err_db.commit()
-                    finally:
-                        err_db.close()
-                except Exception:
-                    pass  # 保存部分回答失败也不影响错误事件发送
-
-            # 发送脱敏的错误事件（不暴露内部异常详情）
-            error_data = {
-                "type": "error",
-                "content": "抱歉，回答生成过程中出现错误，请稍后重试",
-            }
-            yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
-
-        finally:
-            # M-10 修复：客户端断开连接时确保请求级 db session 清理
-            # 作用：流式响应中客户端断开会触发 GeneratorExit，此时可能存在未提交的事务
-            #       若不 rollback，dirty session 被 get_db 依赖 close 时可能残留事务
-            try:
-                db.rollback()
-            except Exception:
-                pass  # session 已关闭或无效，忽略
-
-            # 释放幂等性锁（P0-7）
-            if idempotency_lock_key and idempotency_lock_token:
-                RedisManager.release_lock(idempotency_lock_key, idempotency_lock_token)
-
-    # 8. 返回流式响应
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",  # SSE 的 MIME 类型
-        headers={
-            "Cache-Control": "no-cache",  # 禁用缓存
-            "Connection": "keep-alive",   # 保持连接
-            "X-Accel-Buffering": "no",    # Nginx 禁用缓冲
-        }
+    return _answer_stream(
+        _Turn(conversation.id, user_message.id, question_data.question, current_user.id,
+              current_user.user_type, total_start),
+        history=history, summary=effective_summary, switched=intent_result.switched,
+        document_ids=document_ids, rerank_mode=question_data.rerank_mode,
+        idempotency_lock_key=idempotency_lock_key, idempotency_lock_token=idempotency_lock_token,
     )
 
 
@@ -716,43 +681,17 @@ def regenerate_answer_stream(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ) -> StreamingResponse:
-    """
-    重新生成 AI 回答接口（流式输出）
-
-    作用：
-        当用户对 AI 的回答不满意时，可重新生成回答。
-        后端查找要重新生成的 assistant 消息（默认最后一条），
-        定位其前最近的 user 消息，删除原 assistant 消息后重新调用 LLM 流式生成。
-        不保存新的 user 消息（复用原有的），新 assistant 消息标记 is_regenerated=True。
-
-    实现方式：
-        1. 校验 conversation_id 归属当前用户
-        2. 定位要重新生成的 assistant 消息（message_id 或最后一条）
-        3. 查找其前最近的 user 消息作为当前问题
-        4. 删除原 assistant 消息（物理删除）
-        5. 获取对话历史（排除该 user 消息，避免重复）
-        6. 调用 RAG 流式生成（复用 ask_stream 逻辑）
-        7. 流结束后保存新 assistant 消息（is_regenerated=True）
-
-    请求体：
-        {
-            "conversation_id": 123,
-            "message_id": 456,
-            "idempotency_key": "req-abc-123"
-        }
-
-    响应：
-        SSE 格式，同 /chat/ask/stream
-    """
-    import time as _time
-    from app.services.qa_event_service import qa_event_service
+    """保留原回答直至替换事务成功。单文档问题需通过原资料入口追问。"""
     from app.services.history_service import history_service
     from app.services.intent_service import intent_service
 
-    total_start = _time.time()
+    total_start = time.time()
 
     # 0. 幂等性检查（仅防止并发重复）
-    idempotency_key = request_data.idempotency_key
+    idempotency_key = (
+        f"regen:{request_data.conversation_id}:{request_data.message_id or 0}:{request_data.idempotency_key}"
+        if request_data.idempotency_key else None
+    )
     idempotency_lock_key = None
     idempotency_lock_token = None
     if idempotency_key:
@@ -768,23 +707,8 @@ def regenerate_answer_stream(
                 detail={"error": {"code": "DUPLICATE_REQUEST", "message": "请求正在处理中，请勿重复提交"}},
             )
 
-    # guest 用户限制（同 ask 接口）
-    if getattr(current_user, "user_type", "regular") == "guest":
-        count_key = f"guest:question_count:{current_user.id}"
-        current_count_raw = RedisManager.get(count_key)
-        current_count = int(current_count_raw) if current_count_raw else 0
-        if current_count >= settings.GUEST_QUESTION_LIMIT:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": {
-                        "code": "GUEST_QUESTION_LIMIT_EXCEEDED",
-                        "message": f"临时用户提问次数已达上限（{settings.GUEST_QUESTION_LIMIT} 次），请注册正式账号继续使用",
-                    }
-                },
-            )
-
     try:
+        _check_guest_budget(current_user)
         # 1. 校验对话归属当前用户
         conversation = db.query(Conversation).filter(
             Conversation.id == request_data.conversation_id,
@@ -800,238 +724,47 @@ def regenerate_answer_stream(
 
         document_ids = _scoped_documents(db, current_user, conversation.knowledge_scope)
 
-        # 2. 定位要重新生成的 assistant 消息
+        query = db.query(Message).filter(Message.conversation_id == conversation.id, Message.role == "assistant")
         if request_data.message_id:
-            # 指定 message_id：校验归属和角色
-            target_msg = db.query(Message).filter(
-                Message.id == request_data.message_id,
-                Message.conversation_id == conversation.id,
-                Message.role == "assistant",
-            ).first()
-            if not target_msg:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail={"error": {"code": "MESSAGE_NOT_FOUND", "message": "要重新生成的 AI 消息不存在"}},
-                )
-        else:
-            # 未指定：取最后一条 assistant 消息
-            target_msg = db.query(Message).filter(
-                Message.conversation_id == conversation.id,
-                Message.role == "assistant",
-            ).order_by(Message.created_at.desc()).first()
-
-            if not target_msg:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={"error": {"code": "NO_ASSISTANT_MESSAGE", "message": "对话中没有可重新生成的 AI 消息"}},
-                )
-
-        # 3. 查找 target_msg 之前最近的 user 消息（作为当前问题）
-        user_message = db.query(Message).filter(
-            Message.conversation_id == conversation.id,
-            Message.role == "user",
-            Message.created_at < target_msg.created_at,
-        ).order_by(Message.created_at.desc()).first()
-
-        if not user_message:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"error": {"code": "NO_USER_MESSAGE", "message": "未找到对应的用户提问，无法重新生成"}},
-            )
-
-        # 4. 删除原 assistant 消息（物理删除，避免历史污染）
-        # 作用：重新生成后只保留新回答，避免同一问题出现多个 AI 回答
-        db.delete(target_msg)
+            query = query.filter(Message.id == request_data.message_id)
+        target = query.order_by(Message.created_at.desc(), Message.id.desc()).first()
+        if not target:
+            raise HTTPException(404 if request_data.message_id else 400, detail={"error": {
+                "code": "MESSAGE_NOT_FOUND", "message": "要重新生成的回答不存在，请刷新对话。",
+            }})
+        if target.document_chat_scope:
+            raise HTTPException(409, detail={"error": {
+                "code": "DOCUMENT_CHAT_REQUIRED", "message": "请继续阅读原文档后再提问。",
+            }})
+        # New replies link to their actual prompt. Old records may share the
+        # exact timestamp with a prompt, so use the database ID to break ties.
+        prompts = db.query(Message).filter(Message.conversation_id == conversation.id, Message.role == "user")
+        prompt = prompts.filter(Message.id == target.parent_message_id).first() if target.parent_message_id else None
+        if not prompt:
+            prompt = prompts.filter(Message.id < target.id).order_by(Message.id.desc()).first()
+        if not prompt or prompt.document_chat_scope:
+            raise HTTPException(400, detail={"error": {
+                "code": "NO_USER_MESSAGE", "message": "未找到对应的提问，请重新输入问题。",
+            }})
+        turn = _Turn(conversation.id, prompt.id, prompt.content, current_user.id, current_user.user_type,
+                     total_start, target.id)
+        history, summary = history_service.get_effective_history(db, conversation, before_message_id=prompt.id)
+        # A more recent summary may include information from after an explicitly selected older reply.
+        if db.query(Message.id).filter(Message.conversation_id == conversation.id, Message.id > target.id).first():
+            summary = None
         db.commit()
-
-        # 5. 获取对话历史（排除当前 user 消息，避免它既作为 question 又作为 history）
-        history, summary = history_service.get_effective_history(
-            db, conversation, exclude_message_id=user_message.id
+        intent_result = intent_service.detect_intent_switch(turn.question, history)
+        return _answer_stream(
+            turn, history=history, summary=None if intent_result.switched else summary, switched=intent_result.switched,
+            document_ids=document_ids, rerank_mode=request_data.rerank_mode,
+            idempotency_lock_key=idempotency_lock_key, idempotency_lock_token=idempotency_lock_token,
         )
-        db.commit()
-
-        # 6. 意图切换检测
-        intent_result = intent_service.detect_intent_switch(
-            user_message.content, history
-        )
-        effective_summary = None if intent_result.switched else summary
-    except HTTPException:
-        # 异常时释放幂等锁
-        if idempotency_lock_key and idempotency_lock_token:
-            RedisManager.release_lock(idempotency_lock_key, idempotency_lock_token)
-        raise
     except Exception:
+        db.rollback()
         if idempotency_lock_key and idempotency_lock_token:
             RedisManager.release_lock(idempotency_lock_key, idempotency_lock_token)
         raise
 
-    # 7. 捕获纯值，供流式生成器闭包使用
-    conv_id = conversation.id
-    user_id_val = current_user.id
-    user_type_val = getattr(current_user, "user_type", "regular")
-    question_text = user_message.content
-    rerank_mode = request_data.rerank_mode
-    parent_msg_id = target_msg.id  # 原消息 ID（已被删除，但 ID 值仍可用于追溯）
-
-    async def event_stream():
-        """
-        SSE 事件生成器（重新生成）
-
-        复用 ask_stream 的流式逻辑，区别：
-        - 不保存新的 user 消息（复用原有的）
-        - 新 assistant 消息标记 is_regenerated=True
-        - 不递增 turn_count（同一轮的重新生成，不增加对话轮数）
-        """
-        full_answer = ""
-        sources = []
-        degraded = False
-        degrade_reason = None
-        metrics = {}
-        intent_type = "kb_query"
-
-        try:
-            from app.services.rag_chain import get_rag_chain
-            rag_chain = get_rag_chain()
-
-            async for chunk in rag_chain.ask_stream(
-                question=question_text,
-                conversation_history=history,
-                user_id=user_id_val,
-                user_type=user_type_val,
-                summary=effective_summary,
-                intent_switched=intent_result.switched,
-                document_ids=document_ids,
-                rerank_mode=rerank_mode,
-            ):
-                if chunk.get("type") == "done":
-                    chunk = {**chunk, "conversation_id": conv_id}
-                sse_data = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                yield sse_data
-
-                if chunk["type"] == "chunk":
-                    full_answer += chunk["content"]
-                elif chunk["type"] == "sources":
-                    sources = chunk["content"]
-                    if "intent" in chunk:
-                        intent_type = chunk["intent"].get("type", "kb_query")
-                elif chunk["type"] == "done":
-                    full_answer = chunk["content"]
-                    degraded = chunk.get("degraded", False)
-                    degrade_reason = chunk.get("degrade_reason")
-                    metrics = chunk.get("metrics", {})
-
-            # guest 用户计数
-            if user_type_val == "guest":
-                count_key = f"guest:question_count:{user_id_val}"
-                RedisManager.increment(count_key)
-                RedisManager.expire(count_key, settings.GUEST_QUESTION_COUNT_TTL)
-
-            # 8. 保存新 assistant 消息（标记 is_regenerated=True）
-            from app.core.database import SessionLocal as _SessionLocal
-            post_db = _SessionLocal()
-            try:
-                assistant_message = Message(
-                    conversation_id=conv_id,
-                    role="assistant",
-                    content=full_answer,
-                    sources=sources,
-                    is_degraded=degraded,
-                    degrade_reason=degrade_reason,
-                    is_regenerated=True,
-                    parent_message_id=parent_msg_id,
-                )
-                post_db.add(assistant_message)
-                # 注意：重新生成不递增 turn_count（同一轮的重新生成）
-                post_db.commit()
-                post_db.refresh(assistant_message)
-
-                # 记录 QA 事件埋点
-                total_time_ms = int((_time.time() - total_start) * 1000)
-                qa_event_service.record_event(
-                    db=post_db,
-                    message_id=assistant_message.id,
-                    conversation_id=conv_id,
-                    user_id=user_id_val,
-                    question=question_text,
-                    answer=full_answer,
-                    metrics=metrics,
-                    degraded=degraded,
-                    degrade_reason=degrade_reason,
-                    total_time_ms=total_time_ms,
-                )
-
-                from app.core.prometheus_metrics import record_total_duration
-                record_total_duration(intent_type, total_time_ms / 1000.0)
-            finally:
-                post_db.close()
-
-        except Exception as regen_err:
-            # 重新生成异常：记录详细错误类型和消息，便于排查
-            # 作用：原实现仅记日志，前端只看到通用错误提示；
-            #       改进后区分异常类型（LLM 服务/数据库/其他），日志中携带可定位信息
-            err_type = type(regen_err).__name__
-            err_module = type(regen_err).__module__
-            logger.exception(
-                f"重新生成流式问答处理异常: type={err_type}, module={err_module}, "
-                f"conv_id={conv_id}, parent_msg_id={parent_msg_id}, "
-                f"has_partial={bool(full_answer.strip())}"
-            )
-
-            # 保存部分回答（仅当有实际内容时）
-            if full_answer.strip():
-                try:
-                    from app.core.database import SessionLocal as _SessionLocal2
-                    err_db = _SessionLocal2()
-                    try:
-                        partial_message = Message(
-                            conversation_id=conv_id,
-                            role="assistant",
-                            content=full_answer,
-                            sources=sources,
-                            is_degraded=True,
-                            degrade_reason="stream_error",
-                            is_regenerated=True,
-                            parent_message_id=parent_msg_id,
-                        )
-                        err_db.add(partial_message)
-                        err_db.commit()
-                    finally:
-                        err_db.close()
-                except Exception:
-                    pass
-
-            # 错误事件：包含异常类型，前端可显示更具体的提示
-            # 作用：通用错误提示用户友好，但日志中已有详细信息供开发者排查
-            error_data = {
-                "type": "error",
-                "content": "抱歉，重新生成过程中出现错误，请稍后重试",
-                "error_type": err_type,
-            }
-            yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
-
-        finally:
-            try:
-                db.rollback()
-            except Exception:
-                pass
-
-            if idempotency_lock_key and idempotency_lock_token:
-                RedisManager.release_lock(idempotency_lock_key, idempotency_lock_token)
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        }
-    )
-
-
-# ============================================
-# 辅助函数
-# ============================================
 
 def _increment_turn_count(db: Session, conversation_id: int) -> None:
     """
@@ -1125,6 +858,20 @@ def _get_or_create_conversation(
 # 获取对话列表
 # ============================================
 
+def _database_timezone(db: Session) -> tzinfo:
+    """Interpret timestamp-without-time-zone fields in the DB session's zone."""
+    if db.get_bind().dialect.name == "sqlite":
+        return timezone.utc  # SQLite CURRENT_TIMESTAMP
+    name, seconds = db.query(
+        func.current_setting("TimeZone"), func.extract("timezone", func.now()),
+    ).one()
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        # PostgreSQL also permits fixed offsets and non-IANA names.
+        return timezone(timedelta(seconds=int(seconds)))
+
+
 @router.get(
     "/conversations",
     response_model=ConversationListResponse,
@@ -1142,6 +889,7 @@ def list_conversations(
     ),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
+    search: Annotated[str, Query(max_length=200, description="按对话标题搜索")] = "",
 ) -> Any:
     """
     获取用户的对话列表（分页 + 游标分页）
@@ -1169,29 +917,37 @@ def list_conversations(
         Conversation.is_active == True
     )
 
+    title = search.strip()
+    if title:
+        query = query.filter(func.lower(Conversation.title).contains(title.lower(), autoescape=True))
     total = query.count()
 
-    # D4-02 游标分页：传入 cursor 时使用游标分页，否则保持 offset/limit（向后兼容）
-    next_cursor = None
+    # The first page and subsequent pages must share the same ordering. A
+    # recently updated old conversation may have a small primary key.
     if cursor:
-        # 游标分页：WHERE id < cursor ORDER BY id DESC LIMIT page_size
-        query = query.filter(Conversation.id < cursor)
-        conversations = (
-            query.order_by(Conversation.id.desc())
-            .limit(page_size)
-            .all()
+        if not query.with_entities(Conversation.id).filter(Conversation.id == cursor).first():
+            raise HTTPException(409, detail={"error": {
+                "code": "CONVERSATION_CURSOR_EXPIRED", "message": "对话记录已变化，请刷新列表后再试。",
+            }})
+        # Compare timestamps in the database. A round trip through datetime can
+        # change the precision of a server default and repeat the first page.
+        anchor = aliased(Conversation)
+        stamp = anchor.updated_at
+        query = query.join(anchor, anchor.id == cursor).filter(
+            anchor.user_id == current_user.id, anchor.is_active.is_(True),
+            or_(
+                Conversation.updated_at < stamp,
+                (Conversation.updated_at == stamp) & (Conversation.id < cursor),
+                Conversation.updated_at.is_(None) & (stamp.is_not(None) | (Conversation.id < cursor)),
+            ),
         )
-        if len(conversations) == page_size:
-            next_cursor = conversations[-1].id
-    else:
-        # M-7 修复：分页查询，避免全量加载
-        offset = (page - 1) * page_size
-        conversations = (
-            query.order_by(Conversation.updated_at.desc())
-            .offset(offset)
-            .limit(page_size)
-            .all()
-        )
+    query = query.order_by(Conversation.updated_at.desc().nullslast(), Conversation.id.desc())
+    if not cursor:
+        query = query.offset((page - 1) * page_size)
+    rows = query.limit(page_size + 1).all()
+    zone = _database_timezone(db) if rows else None
+    conversations = [ConversationSummary.model_validate(row, context=zone) for row in rows[:page_size]]
+    next_cursor = conversations[-1].id if len(rows) > page_size else None
 
     return {
         "items": conversations,
@@ -1242,7 +998,7 @@ def get_conversation(
             detail={"error": {"code": "CONVERSATION_NOT_FOUND", "message": "对话不存在"}}
         )
 
-    return conversation
+    return ConversationResponse.model_validate(conversation, context=_database_timezone(db))
 
 
 # ============================================

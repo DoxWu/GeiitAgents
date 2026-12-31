@@ -15,7 +15,7 @@
  *   <ChatSidebar collapsed={sidebarOpen} onCollapse={handleCollapse} />
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import {
   BookOpen,
@@ -44,16 +44,21 @@ interface ChatSidebarProps {
   collapsed?: boolean;
   /** 折叠回调（移动端关闭抽屉） */
   onCollapse?: () => void;
+  onChangeConversation?: (nextId?: number) => void;
+  activeDocumentConversation?: number | null;
 }
 
 /** ChatSidebar 组件 */
-export function ChatSidebar({ onCollapse }: ChatSidebarProps) {
+export function ChatSidebar({ onCollapse, onChangeConversation, activeDocumentConversation }: ChatSidebarProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const {
     conversations,
     currentConversationId,
     loadingConversations,
+    conversationSearch = "",
+    hasMoreConversations,
+    loadConversations,
     selectConversation,
     startNewConversation,
     removeConversation,
@@ -61,6 +66,13 @@ export function ChatSidebar({ onCollapse }: ChatSidebarProps) {
   const { user, logout } = useAuthStore();
   const toast = useToastStore();
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [search, setSearch] = useState(conversationSearch);
+  useEffect(() => {
+    if (search.trim() === conversationSearch) return;
+    const timer = setTimeout(() => { void loadConversations(search); }, 250);
+    return () => clearTimeout(timer);
+  }, [search, conversationSearch, loadConversations]);
+  const activeId = activeDocumentConversation === undefined ? currentConversationId : activeDocumentConversation;
 
   // 当前激活的导航项（基于 URL 路径判断）
   const isDocumentsActive = location.pathname.startsWith("/documents");
@@ -68,12 +80,15 @@ export function ChatSidebar({ onCollapse }: ChatSidebarProps) {
 
   /** 处理新对话 */
   function handleNewConversation() {
+    onChangeConversation?.();
     startNewConversation();
     navigate("/chat");
+    onCollapse?.();
   }
 
   /** 处理选择对话 */
   function handleSelectConversation(id: number) {
+    onChangeConversation?.(id);
     selectConversation(id);
     navigate(`/chat/${id}`);
     onCollapse?.();
@@ -83,9 +98,12 @@ export function ChatSidebar({ onCollapse }: ChatSidebarProps) {
   async function handleDeleteConversation(id: number) {
     try {
       await removeConversation(id);
+      void loadConversations();
       toast.success("对话已删除");
       // 如果删除的是当前对话，导航到 /chat
-      if (id === currentConversationId) {
+      if (id === activeId) {
+        onChangeConversation?.();
+        startNewConversation();
         navigate("/chat");
       }
     } catch (err) {
@@ -159,6 +177,9 @@ export function ChatSidebar({ onCollapse }: ChatSidebarProps) {
         >
           新对话
         </Button>
+        <input type="search" aria-label="搜索对话标题" placeholder="搜索对话标题" maxLength={200}
+          value={search} onChange={e => setSearch(e.target.value)}
+          className="mt-3 w-full rounded-md border border-line bg-canvas px-3 py-2 text-xs text-ink placeholder:text-ink-tertiary focus:border-brand focus:outline-none" />
       </div>
 
       {/* 对话列表 */}
@@ -170,8 +191,8 @@ export function ChatSidebar({ onCollapse }: ChatSidebarProps) {
         ) : conversations.length === 0 ? (
           <EmptyState
             icon={<MessageSquare className="h-5 w-5" />}
-            title="暂无对话"
-            description="点击上方按钮开始新对话"
+            title={conversationSearch ? "未找到对话" : "暂无对话"}
+            description={conversationSearch ? "请换一个标题关键词" : "点击上方按钮开始新对话"}
             className="py-8"
           />
         ) : (
@@ -180,7 +201,7 @@ export function ChatSidebar({ onCollapse }: ChatSidebarProps) {
               <ConversationItem
                 key={conv.id}
                 conversation={conv}
-                active={conv.id === currentConversationId}
+                active={conv.id === activeId}
                 confirmDelete={conv.id === confirmDeleteId}
                 onSelect={() => handleSelectConversation(conv.id)}
                 onDelete={() => setConfirmDeleteId(conv.id)}
@@ -188,6 +209,12 @@ export function ChatSidebar({ onCollapse }: ChatSidebarProps) {
                 onCancelDelete={() => setConfirmDeleteId(null)}
               />
             ))}
+            {hasMoreConversations && <button type="button"
+              className="w-full rounded-md px-3 py-2 text-xs text-brand hover:bg-muted disabled:opacity-50"
+              disabled={loadingConversations || search.trim() !== conversationSearch}
+              onClick={() => loadConversations(conversationSearch, true)}>
+              {loadingConversations ? "正在加载…" : "加载更早的对话"}
+            </button>}
           </div>
         )}
       </div>

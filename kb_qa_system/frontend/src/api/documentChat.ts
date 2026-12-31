@@ -12,7 +12,20 @@ import { API_PATHS } from "@/utils/constants";
 import type {
   DocumentChatUploadResponse,
   DocumentChatRequest,
+  DocumentMatches,
 } from "@/types/documentChat";
+
+export function findDocumentText(sessionId: string, keyword: string, after: number, signal: AbortSignal) {
+  return apiClient.post<DocumentMatches>(
+    API_PATHS.DOCUMENT_CHAT_FIND, { session_id: sessionId, keyword, after }, { signal },
+  );
+}
+
+export function resumeDocument(conversationId: number): Promise<DocumentChatUploadResponse> {
+  return apiClient.post<DocumentChatUploadResponse>(
+    API_PATHS.DOCUMENT_CHAT_RESUME, { conversation_id: conversationId },
+  );
+}
 
 /**
  * 上传文档
