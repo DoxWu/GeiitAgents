@@ -52,7 +52,11 @@ try {
   const click = name => button(name).click();
   const password = 'synthetic-test-vault';
   await field('解锁口令').fill(password); await field('确认口令').fill(password); await click('创建');
-  if (process.argv.includes('--web-assets')) {
+  if (process.argv.includes('--references')) {
+    await (await import('./references-qa.mjs')).trialReferences(page, password, native, checks);
+    expect(errors).toEqual([]);
+    console.log(JSON.stringify({ native, checks, errors }));
+  } else if (process.argv.includes('--web-assets')) {
     await (await import('./web-assets-qa.mjs')).trialWebAssets(page, password, native, checks);
     expect(errors).toEqual([]);
     console.log(JSON.stringify({ native, checks, errors }));

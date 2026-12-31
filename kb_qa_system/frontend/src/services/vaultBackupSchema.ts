@@ -1,6 +1,7 @@
 import { officeCheckpoint } from '@/officeTasks/officeCheckpoint';
 import { OFFICE_TOOL_NAMES } from '@/officeTasks/toolProtocol';
 import { validateEditorProjects } from './editorProjects';
+import { validateReferenceDocuments } from './references';
 import { vaultImageBytes } from './vaultAssets';
 import { validateImageStudio, validateImageTasks } from '@/officeTasks/composition';
 import type { VaultData } from '@/types/workbench';
@@ -91,8 +92,8 @@ const snapshot = obj({ text: str(256 * 1024), sha256: hash, identity: optional(h
 const fileMerge = obj({ base: snapshot, local: snapshot, current: snapshot });
 const fileDraft = obj({ id, editId: id, ...directory, name: filename, before: snapshot, content: str(256 * 1024), newline: one('lf', 'crlf', 'cr', 'mixed'), bom: bool, restoredFrom: optional(id), restoreText: optional(str(256 * 1024)), merge: optional(fileMerge) });
 const fileVersion = obj({ id, draftId: id, ...directory, name: filename, before: snapshot, after: snapshot, batch: optional(obj({ id, index: num(19), total: num(20, 1) })), status: one('not-started', 'running', 'succeeded', 'not-applied', 'interrupted', 'needs-attention'), createdAt: date, updatedAt: date, restoredFrom: optional(id), error: optional(str(100000)), inspection: optional(obj({ outcome: one('before', 'after', 'different'), checkedAt: date })), merge: optional(fileMerge) });
-const referenceDocument = obj({ id, name: str(255, 1), content: str(100000, 1), createdAt: date, updatedAt: date });
-const schema = obj({ editorProjects: optional(validateEditorProjects), imageTasks: optional(value => { validateImageTasks(value); }), imageDraft: optional(nullable(value => { validateImageStudio(value); })), capabilities: optional(arr(value => { validateCapability(value); }, 100)), pptxDraft: optional(nullable(value => { validatePptxDesign(value); })), agents: optional(arr(agent, 100)), workflows: optional(arr(workflow, 30)), workflowSchedules: optional(arr(workflowSchedule, 30)), workflowDraft: optional(nullable(workflowDraft)), profiles: arr(profile, 30), conversations: arr(conversation, 5000), taskRuns: optional(arr(task, 100)), toolRuns: optional(arr(tool, 30000)), artifacts: optional(arr(artifact, 5000)), referenceDocuments: optional(arr(referenceDocument, 20)),
+
+const schema = obj({ editorProjects: optional(validateEditorProjects), imageTasks: optional(value => { validateImageTasks(value); }), imageDraft: optional(nullable(value => { validateImageStudio(value); })), capabilities: optional(arr(value => { validateCapability(value); }, 100)), pptxDraft: optional(nullable(value => { validatePptxDesign(value); })), agents: optional(arr(agent, 100)), workflows: optional(arr(workflow, 30)), workflowSchedules: optional(arr(workflowSchedule, 30)), workflowDraft: optional(nullable(workflowDraft)), profiles: arr(profile, 30), conversations: arr(conversation, 5000), taskRuns: optional(arr(task, 100)), toolRuns: optional(arr(tool, 30000)), artifacts: optional(arr(artifact, 5000)), referenceDocuments: optional(validateReferenceDocuments),
   personalItems: optional(arr(personalItem, 500)), personalDrafts: optional(arr(personalDraft, 100)), reminderLinks: optional(arr(reminderLink, MAX_REMINDER_LINKS)), reminderDrafts: optional(arr(reminderDraft, 20)), reminderTemplates: optional(arr(reminderTemplate, 100)), organizerRuns: optional(arr(organizer, 100)), fileEditDraft: optional(nullable(fileDraft)), fileEditVersions: optional(arr(fileVersion, 50)) });
 
 function unique(values: { id: string }[]) { if (new Set(values.map(v => v.id)).size !== values.length) fail(); }

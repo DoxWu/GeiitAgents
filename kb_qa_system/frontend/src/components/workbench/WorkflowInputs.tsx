@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { FileUp, X } from 'lucide-react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { studioPictures } from '@/officeTasks/composition';
-import type { GeneratedWorkImage, WorkImage } from '@/types/workbench';
+import type { GeneratedWorkImage, LocalDocument, WorkImage } from '@/types/workbench';
+import { openReference, referenceExcerpt, referenceSnapshot } from '@/services/references';
+import { ReferenceReader } from './ReferenceReader';
 import { NODE_LABELS, type WorkflowDefinition, type WorkflowInput, type WorkflowNode } from '@/workflows/definition';
 import { acceptFiles, fileName, isFileNode, readWorkflowFile, validateInputFiles, type InputFileKind, type WorkflowFile } from '@/workflows/inputFiles';
 import { Hint } from './Hint';
@@ -10,7 +12,7 @@ import { ImagePreflight } from './ImagePreflight';
 import { useImagePreflight } from '@/hooks/useImagePreflight';
 
 type Slot = WorkflowNode & { kind: InputFileKind };
-type Option = { label: string; file: WorkflowFile };
+type Option = { label: string; file: WorkflowFile; doc?: LocalDocument };
 type Change = (nodeId: string, file?: WorkflowFile) => void;
 type Library = Pick<ReturnType<typeof useWorkbenchStore.getState>, 'imageTasks' | 'artifacts' | 'taskRuns' | 'referenceDocuments'>;
 function choices(node: Slot, store: Library) {
@@ -24,7 +26,8 @@ function choices(node: Slot, store: Library) {
     for (const item of studioPictures(store.imageTasks ?? [])) picture('生图 · ' + item.name, item.image);
   }
   if (node.kind === 'input_document') {
-    for (const ref of store.referenceDocuments ?? []) options.push({ label: '资料 · ' + ref.name, file: { nodeId, kind: node.kind, name: ref.name, content: ref.content } });
+    for (const ref of store.referenceDocuments ?? []) options.push({ label: '资料 · ' + ref.name, doc: referenceSnapshot(ref),
+      file: { nodeId, kind: node.kind, name: ref.name, content: ref.content } });
     for (const item of store.artifacts) {
       if (item.kind !== 'markdown' || item.finishReason && item.finishReason !== 'stop') continue;
       const task = store.taskRuns.find(t => t.id === item.taskId);
@@ -47,17 +50,27 @@ function choices(node: Slot, store: Library) {
 function InputSlot({ node, file, change }: { node: Slot; file?: WorkflowFile; change: Change }) {
   const request = useRef(0), picker = useRef<HTMLInputElement>(null);
   const [notice, setNotice] = useState(''), [error, setError] = useState(''), [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<LocalDocument>();
+  const [sourceDoc, setSourceDoc] = useState<LocalDocument>();
   const { imageTasks, artifacts, taskRuns, referenceDocuments } = useWorkbenchStore();
   const options = useMemo(() => choices(node, { imageTasks, artifacts, taskRuns, referenceDocuments }), [node, imageTasks, artifacts, taskRuns, referenceDocuments]);
   useEffect(() => () => { request.current++; }, []);
   function reset() {
-    request.current++; setNotice(''); setError(''); setBusy(false); change(node.id);
+    request.current++; setPending(undefined); setSourceDoc(undefined); setNotice(''); setError(''); setBusy(false); change(node.id);
   }
-  async function select(source: File | WorkflowFile) {
+  async function select(source: File | Option) {
     reset(); setBusy(true);
     const version = request.current;
     try {
-      const result = 'nodeId' in source ? { file: validateInputFiles([source])[0], notice: '' } : await readWorkflowFile(node.id, node.kind, source);
+      if (node.kind === 'input_document') {
+        const doc = 'file' in source ? source.doc ?? (source.file.kind === 'input_document'
+          ? { name: source.file.name, content: source.file.content } : undefined) : await openReference(source);
+        if (request.current !== version || !doc) return;
+        if (doc.content.length > 50000) { setPending(doc); return; }
+        const result = validateInputFiles([{ nodeId: node.id, kind: node.kind, name: doc.name, content: doc.content }])[0];
+        change(node.id, result); setSourceDoc(doc); setNotice(doc.warnings?.join(' ') ?? ''); return;
+      }
+      const result = 'file' in source ? { file: validateInputFiles([source.file])[0], notice: '' } : await readWorkflowFile(node.id, node.kind, source);
       if (request.current !== version) return;
       change(node.id, result.file); setNotice(result.notice);
     } catch (e) {
@@ -79,14 +92,26 @@ function InputSlot({ node, file, change }: { node: Slot; file?: WorkflowFile; ch
       <button type="button" className="work-command" aria-label={'移除 ' + node.title} onClick={reset}><X size={16} /></button>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
+      {file && sourceDoc && <button type="button" className="work-command" onClick={() => { reset(); setPending(sourceDoc); }}>从当前材料选段</button>}
       <button type="button" className="work-command shrink-0" onClick={() => picker.current?.click()}><FileUp size={15} />{file ? '更换文件' : '本机文件'}</button>
       <input hidden type="file" aria-label={'选择文件 · ' + node.title} ref={picker} accept={acceptFiles[node.kind]} onChange={event => {
         const source = event.target.files?.[0]; event.target.value = ''; if (source) void select(source);
       }} />
       {options.length > 0 && <select aria-label={'工作台素材 · ' + node.title} className="work-input min-w-0 flex-1 basis-32" value="" onChange={e => {
-        const choice = options[Number(e.target.value)]; if (choice) void select(choice.file);
+        const choice = options[Number(e.target.value)]; if (choice) void select(choice);
       }}><option value="" disabled>从工作台选择</option>{options.map((option, i) => <option key={i} value={i}>{option.label}</option>)}</select>}
     </div>
+    {pending && <ReferenceReader doc={pending} target="工作流" cancel={reset} onQuote={range => {
+      const revision = pending.snapshot;
+      if (revision && !referenceDocuments.some(r => r.id === revision.id && r.updatedAt === revision.updatedAt)) {
+        reset(); setError('快照已更新或删除，请重新选择。'); return;
+      }
+      try {
+        const content = referenceExcerpt(pending, range);
+        const part = validateInputFiles([{ nodeId: node.id, kind: 'input_document', name: pending.name, content }])[0];
+        change(node.id, part); setSourceDoc(pending); setPending(undefined); setNotice(pending.warnings?.join(' ') ?? '');
+      } catch (e) { setError(e instanceof Error ? e.message : '请选择有效片段。'); }
+    }} />}
     <p className="break-words text-xs text-ink-secondary">{node.kind === 'input_image' ? 'PNG、JPEG、WebP' : node.kind === 'input_document' ? 'DOCX、PPTX、PDF、MD、TXT · 提取正文' : 'CSV、XLSX · 首个可见工作表'}</p>
     {(busy || notice) && <p role="status" className="text-xs text-ink-secondary">{busy ? '正在读取…' : notice}</p>}
     {error && <p role="alert" className="break-all text-xs text-danger">{error}</p>}
@@ -104,11 +129,11 @@ function StepImages({ title, images }: { title: string; images: WorkImage[] }) {
 export function WorkflowInputs({ graph, input, change }: { graph: WorkflowDefinition; input: WorkflowInput; change: Change }) {
   const nodes = graph.nodes.filter(isFileNode);
   if (!nodes.length) return null;
-  return <section aria-label="本次输入文件" className="space-y-2">
+  return <section aria-label="本次输入文件" className="min-w-0 space-y-2">
     <div className="flex items-center gap-2"><h3 className="font-medium">本次输入文件 · {input.files?.length ?? 0}/{nodes.length}</h3>
       <Hint label="工作流输入文件">文件按连线交给下游步骤。保存、导出和分享模板不包含这些附件。运行记录和触发器会在本机加密保存所选图片、提取的正文和表格快照。更换文件后请重新保存需要更新的触发器。</Hint>
     </div>
-    <div className="grid min-w-0 gap-3 lg:grid-cols-2">{nodes.map(node => <InputSlot key={node.id} node={node} file={input.files?.find(file => file.nodeId === node.id)} change={change} />)}</div>
+    <div className="grid min-w-0 gap-3 lg:grid-cols-2">{nodes.map(node => <InputSlot key={node.id + ':' + node.kind} node={node} file={input.files?.find(file => file.nodeId === node.id)} change={change} />)}</div>
     {graph.nodes.filter(node => ['generate_document', 'loop'].includes(node.kind)).map(node => {
       const images = graph.edges.filter(edge => edge.to === node.id).flatMap(edge => {
         const file = input.files?.find(f => f.nodeId === edge.from);

@@ -59,14 +59,14 @@ export function checkFileBindings(graph: WorkflowDefinition, input: WorkflowInpu
   if (files.length !== graph.nodes.filter(isFileNode).length) throw new Error('输入中包含不属于当前流程的文件，请重新选择。');
 }
 
-export const acceptFiles = { input_image: 'image/png,image/jpeg,image/webp', input_document: '.docx,.pptx,.pdf,.md,.txt', input_table: '.csv,.xlsx' };
-export async function readWorkflowFile(nodeId: string, kind: InputFileKind, source: File): Promise<{ file: WorkflowFile; notice: string }> {
+export const acceptFiles = { input_image: 'image/png,image/jpeg,image/webp', input_document: '.docx,.pptx,.pdf,.md,.markdown,.txt', input_table: '.csv,.xlsx' };
+export async function readWorkflowFile(nodeId: string, kind: Exclude<InputFileKind, 'input_document'>, source: File): Promise<{ file: WorkflowFile; notice: string }> {
   if (kind === 'input_image') {
     const [image] = await readWorkImages([source], true);
     return { file: { nodeId, kind, image }, notice: '' };
   }
   const name = source.name, suffix = name.slice(name.lastIndexOf('.')).toLowerCase();
-  const limits: Record<string, number> = { '.txt': 200000, '.md': 200000, '.csv': 400000, '.xlsx': 2000000, '.docx': 2000000, '.pptx': 5000000, '.pdf': 10000000 };
+  const limits: Record<string, number> = { '.csv': 400000, '.xlsx': 2000000 };
   if (!acceptFiles[kind].split(',').includes(suffix)) throw new Error('请选择 ' + acceptFiles[kind] + ' 文件。');
   if (!source.size || source.size > limits[suffix]) throw new Error('文件不能为空，且不能超过 ' + limits[suffix] / 1000 + ' KB。');
   const bytes = await source.arrayBuffer();
@@ -74,16 +74,11 @@ export async function readWorkflowFile(nodeId: string, kind: InputFileKind, sour
   if (suffix === '.xlsx') {
     const result = await (await import('@/officeTasks/xlsx')).parseFirstXlsxSheet(bytes);
     content = result.csv; notice = '工作表：' + result.sheetName;
-  } else if (['.docx', '.pptx', '.pdf'].includes(suffix)) {
-    const result = suffix === '.docx' ? await (await import('@/officeTasks/docxImport')).importDocxReference(bytes)
-      : suffix === '.pptx' ? await (await import('@/officeTasks/pptxImport')).importPptxReference(bytes)
-      : await (await import('@/officeTasks/pdfImport')).importPdfReference(bytes);
-    content = result.markdown; notice = result.warnings.join(' ');
   } else {
     try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
     catch { throw new Error('请将文件另存为 UTF-8 后再导入。'); }
   }
-  if (kind === 'input_table') (await import('@/officeTasks/chart')).parseChartCsv(content);
+  (await import('@/officeTasks/chart')).parseChartCsv(content);
   return { file: validateInputFiles([{ nodeId, kind, name, content }])[0], notice };
 }
 

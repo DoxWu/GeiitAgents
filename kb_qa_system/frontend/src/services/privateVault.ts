@@ -1,4 +1,5 @@
 import { validateEditorProjects } from './editorProjects';
+import { validateReferenceDocuments } from './references';
 import { readSnapshot, serializeSnapshot, vaultImageBytes } from './vaultAssets';
 import { validateImageStudio, validateImageTasks } from '@/officeTasks/composition';
 import type { VaultData } from "@/types/workbench";
@@ -109,6 +110,7 @@ export class PrivateVault {
         }
         if (data.imageDraft) validateImageStudio(data.imageDraft);
         if (data.editorProjects !== undefined) validateEditorProjects(data.editorProjects);
+        if (data.referenceDocuments !== undefined) validateReferenceDocuments(data.referenceDocuments);
         if (data.imageTasks !== undefined) validateImageTasks(data.imageTasks);
         if (data.capabilities !== undefined) {
           if (!Array.isArray(data.capabilities) || data.capabilities.length > 100 || new Set(data.capabilities.map(r => r.id)).size !== data.capabilities.length) throw new Error();

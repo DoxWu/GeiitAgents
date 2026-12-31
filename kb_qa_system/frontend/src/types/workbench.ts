@@ -179,11 +179,21 @@ export interface StoredReferenceDocument {
   id: string;
   name: string;
   content: string;
+  location?: ReferenceLocation;
+  /** Only the local encrypted vault and explicit file download read this field. */
+  original?: string;
   createdAt: string;
   updatedAt: string;
 }
 
+export interface ReferenceLocation { kind: 'page' | 'slide'; starts: number[] }
+
 export interface LocalDocument {
   name: string;
   content: string;
+  location?: ReferenceLocation;
+  file?: File;
+  warnings?: string[];
+  snapshot?: { id: string; updatedAt: string };
+  selection?: { start: number; end: number };
 }

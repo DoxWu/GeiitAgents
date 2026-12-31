@@ -20,7 +20,7 @@ interface ZipEntry extends JSZip.JSZipObject {
   internalStream(type: 'uint8array'): StreamHelper;
 }
 
-export interface ImportedPptxReference { markdown: string; warnings: string[] }
+export interface ImportedPptxReference { markdown: string; warnings: string[]; starts: number[] }
 function fail(message: string): never { throw new Error(message); }
 
 function validateArchive(zip: JSZip) {
@@ -151,7 +151,8 @@ function renderSlide(slide: XMLDocument, index: number): { markdown: string; has
   return { markdown: blocks.filter(Boolean).join('\n\n'), hasPicture, hasChart };
 }
 
-export async function importPptxReference(data: ArrayBuffer | Uint8Array): Promise<ImportedPptxReference> {
+export async function importPptxReference(data: ArrayBuffer | Uint8Array, reader = false): Promise<ImportedPptxReference> {
+  const maxText = reader ? 2 * 1024 * 1024 : MAX_TEXT_CHARS;
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   if (!bytes.length || bytes.byteLength > MAX_ARCHIVE_BYTES) fail('请选择不超过 5 MB 的非空 PPTX 文件。');
   const { default: JSZip } = await import('jszip');
@@ -174,14 +175,19 @@ export async function importPptxReference(data: ArrayBuffer | Uint8Array): Promi
   const slideIds = list ? children(list, 'sldId') : [];
   if (!slideIds.length || slideIds.length > MAX_SLIDES) fail('PPTX 幻灯片数量须为 1–120 页。');
   const markdown: string[] = [];
+  const starts: number[] = [];
+  let length = 0;
   let hasPicture = false, hasChart = false;
   for (const [index, slideId] of slideIds.entries()) {
     const id = Array.from(slideId.attributes).find(attribute => attribute.localName === 'id' && attribute.namespaceURI === REL_NS)?.value ?? '';
     const path = rels.get(id);
     if (!path) fail('PPTX 幻灯片引用无效或不受支持。');
     const result = renderSlide(await readXml(zip, path, budget), index);
+    if (index) length += 2;
+    starts.push(length);
+    length += result.markdown.length;
+    if (length > maxText) fail('PPTX 提取文本超过 ' + maxText + ' 个字符限制。');
     markdown.push(result.markdown); hasPicture ||= result.hasPicture; hasChart ||= result.hasChart;
-    if (markdown.join('\n\n').length > MAX_TEXT_CHARS) fail('PPTX 提取文本超过 50000 个字符限制。');
   }
   const result = markdown.join('\n\n');
   if (!result.replace(/^## 幻灯片 \d+$/gm, '').trim()) fail('PPTX 幻灯片中没有可导入的文字。');
@@ -190,5 +196,5 @@ export async function importPptxReference(data: ArrayBuffer | Uint8Array): Promi
   if (hasChart) warnings.push('演示文稿含嵌入图表；图表数据未提取或核验。');
   if (Object.keys(zip.files).some(name => /^ppt\/notesSlides\//i.test(name))) warnings.push('演讲者备注未导入。');
   if (Object.keys(zip.files).some(name => /^ppt\/(comments|commentAuthors)/i.test(name))) warnings.push('演示文稿批注未导入。');
-  return { markdown: result, warnings };
+  return { markdown: result, warnings, starts };
 }

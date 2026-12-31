@@ -16,8 +16,43 @@ vi.mock('../DocumentArtifact', () => ({ DocumentArtifact: () => <p>已保存成�
 vi.mock('../ReferenceLibrary', () => ({ ReferenceLibrary: () => <div>参考资料库</div> }));
 vi.mock('../PptxDesigner', () => ({ PptxDesigner: ({ sourceTask }: { sourceTask?: TaskRun }) => <section aria-label="PPT 页面设计器">{sourceTask ? `恢复设计：${sourceTask.title}` : '新演示文稿设计'}</section> }));
 const task = (patch: Partial<TaskRun> = {}): TaskRun => ({ id: 'doc-1', type: 'document.generate-markdown', title: '项目报告', instruction: '整理本周进展', status: 'succeeded', profileId: 'local', createdAt: '2026-11-05T01:00:00Z', updatedAt: '2026-11-05T01:00:00Z', toolRunIds: [], artifactIds: [], outputFormat: 'docx', ...patch });
-beforeEach(() => { state.accountModel = null; state.standaloneVision = null; state.taskRuns = [task()]; state.startDocumentTask.mockReset(); });
+beforeEach(() => { state.accountModel = null; state.standaloneVision = null; state.taskRuns = [task()]; state.startDocumentTask.mockReset(); state.updateProject.mockReset(); });
 afterEach(cleanup);
+
+it('selects the end of an oversized source without adding the whole file to a task or draft', async () => {
+  state.accountModel = { userId: 1, model: 'text-model', visionModel: '' };
+  state.taskRuns = [task({ profileId: '$account', sourceContent: '旧内容', sourceName: 'old.txt' })];
+  state.startDocumentTask.mockResolvedValue('done');
+  const file = new File(['fixture'], 'handbook.txt');
+  Object.defineProperty(file, 'arrayBuffer', { value: async () => new TextEncoder().encode('不相关内容' + 'x'.repeat(120000) + '\n\n最后答案').buffer });
+  const user = userEvent.setup(); render(<DocumentTasks />);
+  await user.click(screen.getByRole('button', { name: '复用输入新建' }));
+  const consent = screen.getByLabelText(/我允许本次/);
+  await user.click(consent);
+  const pick = () => fireEvent.change(screen.getByLabelText('选择任务参考文件'), { target: { files: [file] } });
+  pick();
+  await user.click(await screen.findByRole('button', { name: '取消选材' }));
+  const source = screen.getByLabelText('参考材料（可选）');
+  expect(source).toHaveValue('旧内容');
+  expect(consent).not.toBeChecked();
+  pick();
+  const search = await screen.findByLabelText('在当前材料中查找');
+  expect(consent).toBeDisabled();
+  fireEvent.change(search, { target: { value: '最后答案' } });
+  fireEvent.keyDown(search, { key: 'Enter' });
+  expect(state.startDocumentTask).not.toHaveBeenCalled();
+  expect(source).toHaveValue('旧内容');
+  await user.click(screen.getByRole('button', { name: '将片段用于任务' }));
+  expect((source as HTMLTextAreaElement).value).toContain('最后答案');
+  expect((source as HTMLTextAreaElement).value).toContain('handbook.txt · 第 1–2 段');
+  expect(JSON.stringify(state.updateProject.mock.calls)).not.toContain('不相关内容');
+  expect(consent).not.toBeChecked();
+  await user.click(consent); await user.click(screen.getByRole('button', { name: '开始生成' }));
+  expect(state.startDocumentTask).toHaveBeenCalledWith('$account', expect.objectContaining({
+    sourceContent: expect.stringContaining('最后答案'), sourceName: 'handbook.txt',
+  }), true);
+  expect(JSON.stringify(state.startDocumentTask.mock.calls)).not.toContain('不相关内容');
+});
 
 it('pins creation before history and separates the new form from task details', async () => {
   const user = userEvent.setup(); render(<DocumentTasks />);

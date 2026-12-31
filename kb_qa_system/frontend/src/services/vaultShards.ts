@@ -1,17 +1,28 @@
-import type { VaultData } from '@/types/workbench';
+import type { StoredReferenceDocument, VaultData } from '@/types/workbench';
 import type { VaultStorage } from './privateVaultStorage';
 import { decodeBase64, encodeBase64 } from './binaryBase64';
 import { MAX_VAULT_SNAPSHOT_BYTES } from './workbenchCapacity';
 
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true });
 const split = new Set(['conversations', 'taskRuns', 'imageTasks', 'artifacts', 'editorProjects', 'organizerRuns',
-  'referenceDocuments', 'personalItems', 'fileEditVersions', 'workflows']);
+  'personalItems', 'fileEditVersions', 'workflows']);
 const maxParts = 20_000;
 const tooLarge = () => new Error('本机工作台数据超过 192 MiB 快照上限，请导出备份后清理历史。');
 interface Manifest { fields: [string, string | string[]][]; images: string[]; templates?: string[] }
 // Plaintext lookup is session-local, just like the unlocked data. Only random
 // object IDs and authenticated ciphertext enter IndexedDB; no filenames/hashes.
 export type ShardCache = Map<string, { id: string; bytes: number }>;
+const referenceText = new WeakMap<StoredReferenceDocument, string>();
+
+function serializeReference(doc: StoredReferenceDocument): string {
+  const previous = referenceText.get(doc);
+  if (previous) return previous;
+  const text = JSON.stringify(doc);
+  if (Object.isFrozen(doc) && (!doc.location || (Object.isFrozen(doc.location) && Object.isFrozen(doc.location.starts)))) {
+    referenceText.set(doc, text);
+  }
+  return text;
+}
 
 /** Freeze before the first await. Large data URLs are already immutable: keep
  * references instead of serializing, copying or hashing their bytes on every edit. */
@@ -38,7 +49,9 @@ export function freezeShards(data: VaultData, previous: ShardCache) {
     }));
   }
   for (const [name, value] of Object.entries(data)) {
-    if (value !== undefined) manifest.fields.push([name, split.has(name) && Array.isArray(value) ? value.map(field) : field(value)]);
+    if (name === 'referenceDocuments' && Array.isArray(value)) {
+      manifest.fields.push([name, value.map(doc => add(serializeReference(doc)))]);
+    } else if (value !== undefined) manifest.fields.push([name, split.has(name) && Array.isArray(value) ? value.map(field) : field(value)]);
   }
   return { manifest, parts };
 }

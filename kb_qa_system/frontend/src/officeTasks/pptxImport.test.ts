@@ -22,6 +22,7 @@ it('reads slides in presentation order and preserves title, text, bullets and ba
   const bytes = await pptx({ slides: { 'ppt/slides/slide1.xml': slide('First', 'Text one', bullet + table), 'ppt/slides/slide2.xml': slide('Second', 'Text two') } });
   const result = await importPptxReference(bytes);
   expect(result.markdown.indexOf('Second')).toBeLessThan(result.markdown.indexOf('First'));
+  expect(result.starts).toEqual([0, result.markdown.indexOf('## 幻灯片 2')]);
   expect(result.markdown).toContain('- Bullet');
   expect(result.markdown).toContain('| Column | Value |\n| --- | --- |\n| Revenue | 10 |');
   expect(result.warnings).toEqual([]);

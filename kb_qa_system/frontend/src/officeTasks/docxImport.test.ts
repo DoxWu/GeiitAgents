@@ -41,6 +41,7 @@ it('rejects invalid packages, DTDs, missing body text and oversized content', as
   await expect(importDocxReference(await docx('<!DOCTYPE document [<!ENTITY x "bad">]><w:p><w:r><w:t>&x;</w:t></w:r></w:p>'))).rejects.toThrow();
   await expect(importDocxReference(await docx('<w:tbl/>'))).rejects.toThrow('没有可导入');
   await expect(importDocxReference(await docx(paragraph('x'.repeat(50_001))))).rejects.toThrow('50000');
+  await expect(importDocxReference(await docx(paragraph('x'.repeat(50_001))), true)).resolves.toMatchObject({ markdown: 'x'.repeat(50_001) });
   await expect(importDocxReference(new Uint8Array(2_000_001))).rejects.toThrow('2 MB');
 });
 

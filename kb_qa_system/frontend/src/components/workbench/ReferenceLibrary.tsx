@@ -1,78 +1,185 @@
 import { Hint } from './Hint';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { BookOpen, Save, Trash2 } from 'lucide-react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useWorkbenchFence } from '@/hooks/useWorkbenchFence';
+import type { LocalDocument, ReferenceLocation, StoredReferenceDocument } from '@/types/workbench';
+import {
+  MAX_REFERENCES, describeRange, downloadOriginal, saveOriginal, matchRange, type ReferenceRange,
+} from '@/services/references';
 
-export function ReferenceLibrary({ valueName, valueContent, maxCharacters = 100000, disabled, onLoad }: {
+type Segment = ReferenceRange & { id: string; revision: string };
+const emptyReferences: StoredReferenceDocument[] = [];
+type Props = {
   valueName: string;
   valueContent: string;
+  location?: ReferenceLocation;
+  file?: File;
+  current?: LocalDocument['snapshot'];
+  onBrowse?: (item: StoredReferenceDocument) => void;
   maxCharacters?: number;
   disabled?: boolean;
-  onLoad: (name: string, content: string) => void;
+  onLoad: (name: string, content: string, item?: StoredReferenceDocument) => void;
+};
+
+// One visible result per file, with lookup in both directions. Do not copy
+// entire documents or enumerate every matching offset for a common character.
+function Match({ item, term, add, disabled }: {
+  item: StoredReferenceDocument; term: string; disabled: boolean; add: (part: Segment) => void;
 }) {
+  const [pos, setPos] = useState(() => term ? item.content.indexOf(term) : -1);
+  const whole = pos < 0;
+  const range = whole ? { start: 0, end: item.content.length } : matchRange(item, pos, term.length);
+  const next = whole ? -1 : item.content.indexOf(term, pos + term.length);
+  const previous = pos > 0 ? item.content.lastIndexOf(term, pos - 1) : -1;
+  const label = useMemo(() => pos < 0 ? item.content.length + ' 字符' :
+    describeRange(item, matchRange(item, pos, term.length)), [item, pos, term.length]);
+  const part = (r: ReferenceRange) => add({ id: item.id, revision: item.updatedAt, ...r });
+  const page = item.location?.starts;
+  const unit = page && page.findIndex(start => start > Math.max(pos, 0));
+  const fullPage = page && unit !== undefined && !whole ? {
+    start: page[unit < 0 ? page.length - 1 : unit - 1], end: unit < 0 ? item.content.length : page[unit],
+  } : undefined;
+  return <div className="grid min-w-0 gap-1 rounded border border-line p-2">
+    <strong className="break-all">{item.name}</strong><span>{label}</span>
+    <p className="line-clamp-3 break-words text-ink-secondary">{whole ? item.content.slice(0, 110) :
+      <>{item.content.slice(Math.max(0, pos - 30), pos)}<mark>{term}</mark>{item.content.slice(pos + term.length, pos + term.length + 75)}</>}</p>
+    <div className="flex flex-wrap gap-1">
+      {!whole && <>
+        <button type="button" className="work-command" disabled={previous < 0} onClick={() => setPos(previous)}>上一处</button>
+        <button type="button" className="work-command" disabled={next < 0} onClick={() => setPos(next)}>下一处</button>
+      </>}
+      <button type="button" className="work-command" disabled={disabled} onClick={() => part(range)}>加入{whole ? '全文' : '片段'}</button>
+      {fullPage && <button type="button" className="work-command" disabled={disabled} onClick={() => part(fullPage)}>加入整页</button>}
+    </div>
+  </div>;
+}
+
+export function ReferenceLibrary({ valueName, valueContent, location, file, current, maxCharacters = 100000, disabled, onLoad, onBrowse }: Props) {
   const store = useWorkbenchStore();
-  const [selectedId, setSelectedId] = useState('');
+  const capture = useWorkbenchFence();
+  const [choice, setChoice] = useState(current);
   const [search, setSearch] = useState('');
-  const [segments, setSegments] = useState<{ id: string; start: number; end: number; revision: string }[]>([]);
+  const [showSearch, setShowSearch] = useState(false);
+  const [segments, setSegments] = useState<Segment[]>([]);
+  const [keepFile, setKeepFile] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const selected = (store.referenceDocuments ?? []).find(item => item.id === selectedId);
-  const options = (store.referenceDocuments ?? []).map(item => ({
-    ...item,
-    label: `${item.name} · ${new Date(item.updatedAt).toLocaleDateString()}`,
-  }));
-
-  const parts = segments.flatMap(part => {
-    const item = options.find(item => item.id === part.id && item.updatedAt === part.revision);
-    return item ? ['【' + item.name + ' · 字符 ' + (part.start + 1) + '–' + part.end + '】\n' + item.content.slice(part.start, part.end)] : [];
-  });
-  const combined = parts.join('\n\n');
-  function add(id: string, start: number, end: number, revision: string) {
-    if (!segments.some(part => part.id === id && part.start === start && part.end === end && part.revision === revision))
-      setSegments([...segments, { id, start, end, revision }]);
+  const options = store.referenceDocuments ?? emptyReferences;
+  const selected = options.find(item => item.id === choice?.id && item.updatedAt === choice.updatedAt);
+  const alreadySaved = current && options.some(item => current.id === item.id && current.updatedAt === item.updatedAt);
+  const inactive = Boolean(disabled || busy);
+  const term = search.trim();
+  const matches = useMemo(() => showSearch ? options.filter(item =>
+    !term || item.name.includes(term) || item.content.includes(term)) : [], [showSearch, options, term]);
+  useEffect(() => { setKeepFile(false); setNotice(''); setError(''); }, [file, valueName]);
+  useEffect(() => { if (current) setChoice(current); }, [current]);
+  function choose(item?: StoredReferenceDocument) {
+    setChoice(item ? { id: item.id, updatedAt: item.updatedAt } : undefined);
+    setNotice(''); setError('');
   }
-  async function save() {
-    setError(''); setNotice('');
+  const entries = useMemo(() => segments.map(range => {
+    const doc = options.find(item => item.id === range.id && item.updatedAt === range.revision);
+    if (!doc) return null;
+    const title = doc.name + ' · ' + describeRange(doc, range);
+    const header = '【' + title + '】\n';
+    return { doc, range, title, header, size: header.length + range.end - range.start };
+  }), [segments, options]);
+  const valid = entries.filter((item): item is NonNullable<typeof item> => !!item);
+  const length = valid.reduce((n, item) => n + item.size, 0) + Math.max(0, valid.length - 1) * 2;
+  function add(part: Segment) {
+    if (segments.some(x => x.id === part.id && x.start === part.start && x.end === part.end && x.revision === part.revision)) return;
+    setSegments([...segments, part]);
+  }
+  function loadParts() {
+    if (inactive || valid.length !== segments.length || length > maxCharacters) return;
+    const combined = valid.map(({ header, doc, range }) => header + doc.content.slice(range.start, range.end)).join('\n\n');
+    onLoad('组合材料.txt', combined); setSegments([]); setNotice('已载入所选引用。');
+  }
+  async function save(target?: StoredReferenceDocument) {
+    if (inactive) return;
+    if (target && !window.confirm('用当前材料更新“' + target.name + '”？旧快照将被替换。'
+      + (target.original && !(keepFile && file) ? '此次只存文字，已保存的旧原件也将删除。' : '')
+      + '已生成的任务不变，待处理的旧引用需重新选择。')) return;
+    const active = capture();
+    setBusy(true); setError(''); setNotice('');
     try {
-      const id = await store.saveReferenceDocument(valueName || '粘贴材料.txt', valueContent);
-      setSelectedId(id); setNotice('材料已加密保存到本机资料库。');
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '保存材料失败。'); }
+      const original = file && keepFile ? await saveOriginal(file) : undefined;
+      if (!active()) return;
+      const id = await store.saveReferenceDocument(valueName || '粘贴材料.txt', valueContent, {
+        location, original, replace: target && { id: target.id, updatedAt: target.updatedAt },
+      });
+      if (active()) {
+        choose(useWorkbenchStore.getState().referenceDocuments.find(item => item.id === id));
+        setNotice(target ? '已更新本机快照。' : original ? '文本与原件已加密保存到本机。' : '材料已加密保存到本机资料库。');
+      }
+    } catch (reason) { if (active()) setError(reason instanceof Error ? reason.message : '保存材料失败。'); }
+    finally { if (active()) setBusy(false); }
   }
   async function remove() {
-    if (!selected || !window.confirm(`从本机加密资料库删除“${selected.name}”？已创建的任务记录不受影响。`)) return;
-    setError(''); setNotice('');
-    try { await store.removeReferenceDocument(selected.id); setSelectedId(''); setNotice('材料已从本机资料库删除。'); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : '删除材料失败。'); }
+    if (inactive || !selected || !window.confirm('从本机资料库删除“' + selected.name + '”及其已保存的原件？已创建的任务不受影响。')) return;
+    const active = capture();
+    setBusy(true); setError(''); setNotice('');
+    try {
+      await store.removeReferenceDocument(selected.id, selected.updatedAt);
+      if (active()) { choose(); setNotice('材料已从本机资料库删除。'); }
+    } catch (reason) { if (active()) setError(reason instanceof Error ? reason.message : '删除材料失败。'); }
+    finally { if (active()) setBusy(false); }
   }
-
-  return <section className="grid gap-2 border-t border-line pt-3" aria-label="本机加密参考资料库">
+  return <section className="grid min-w-0 gap-2 border-t border-line pt-3" aria-label="本机加密参考资料库">
     <div className="flex flex-wrap items-center gap-2">
       <BookOpen size={16} aria-hidden="true" />
-      <label className="work-label min-w-48 flex-1">本机资料库<select aria-label="本机资料库" className="work-input" value={selectedId} disabled={disabled || !options.length} onChange={event => setSelectedId(event.target.value)}>
-        <option value="">选择已保存的材料 · {options.length}/20</option>
-        {options.map(item => <option key={item.id} value={item.id} disabled={item.content.length > maxCharacters}>{item.label}{item.content.length > maxCharacters ? ' · 超过当前任务上限' : ''}</option>)}
-      </select></label>
-      <button type="button" className="work-command" disabled={disabled || !valueContent.trim()} onClick={() => void save()}><Save size={15} />保存当前材料</button>
-      <button type="button" className="work-icon" title="载入所选材料" aria-label="载入所选材料" disabled={disabled || !selected || selected.content.length > maxCharacters} onClick={() => selected && onLoad(selected.name, selected.content)}><BookOpen size={16} /></button>
-      <button type="button" className="work-icon" title="删除所选材料" aria-label="删除所选材料" disabled={disabled || !selected} onClick={() => void remove()}><Trash2 size={16} /></button>
+      <label className="work-label min-w-0 flex-1 basis-48">本机资料库
+        <select aria-label="本机资料库" className="work-input min-w-0" value={selected?.id ?? ''} disabled={inactive || !options.length}
+          onChange={e => choose(options.find(item => item.id === e.target.value))}>
+          <option value="">选择已保存的材料 · {options.length}/{MAX_REFERENCES}</option>
+          {options.map(item => <option key={item.id} value={item.id}>{item.name} · {item.original ? '含原件' : '文本'} · {new Date(item.updatedAt).toLocaleString()}</option>)}
+        </select>
+      </label>
+      <button type="button" className="work-command" disabled={inactive || alreadySaved || !valueContent.trim()} onClick={() => void save()}>
+        <Save size={15} />保存当前材料
+      </button>
+      <button type="button" className="work-icon" title="载入所选材料" aria-label="载入所选材料"
+        disabled={inactive || !selected || selected.content.length > maxCharacters}
+        onClick={() => selected && onLoad(selected.name, selected.content, selected)}><BookOpen size={16} /></button>
+      <button type="button" className="work-icon" title="删除所选材料" aria-label="删除所选材料"
+        disabled={inactive || !selected} onClick={() => void remove()}><Trash2 size={16} /></button>
+      <Hint label="参考资料保存">快照只保存在本机加密库，默认只存文字。原件仅供本机下载，不随引用发送。云端任务仍须单独授权。</Hint>
     </div>
-    {!!options.length && <details className="text-xs"><summary className="cursor-pointer text-ink-secondary">搜索本机文本快照 · 多选引用</summary>
-      <div className="mt-2 grid gap-2">
-        <input className="work-input" aria-label="搜索资料库正文" placeholder="输入关键词定位原文片段" maxLength={150} value={search} onChange={e => setSearch(e.target.value)} />
-        <div className="grid max-h-48 gap-2 overflow-auto">{options.map(item => {
-          const needle = search.trim(), found = needle ? item.content.indexOf(needle) : 0;
-          if (found < 0 && !item.name.includes(needle)) return null;
-          const start = Math.max(0, found - 350), end = needle && found >= 0 ? Math.min(item.content.length, found + needle.length + 600) : item.content.length;
-          return <div key={item.id} className="border border-line p-2"><strong>{item.name}</strong> · {start + 1}–{end}
-            <p className="my-1 line-clamp-3 break-words text-ink-secondary">{item.content.slice(Math.max(0, found - 30), Math.max(0, found) + 100)}</p>
-            <button type="button" className="work-command" disabled={disabled} onClick={() => add(item.id, start, end, item.updatedAt)}>加入{end - start === item.content.length ? '全文' : '片段'}</button></div>;
-        })}</div>
-        {segments.length > 0 && <div className="grid gap-1">{segments.map((part,i) => <button key={i} className="work-command justify-start" type="button" onClick={() => setSegments(segments.filter((_, n) => n !== i))}>移除 · {options.find(item => item.id === part.id && item.updatedAt === part.revision)?.name || '快照失效'} · {part.start + 1}–{part.end}</button>)}
-          <button className="work-command" disabled={disabled || parts.length !== segments.length || combined.length > maxCharacters} type="button" onClick={() => { onLoad('组合材料.txt', combined); setSegments([]); }}>载入 {parts.length} 份引用 · {combined.length} / {maxCharacters} 字符</button>
+    {choice && !selected && !busy && <p role="status" className="text-xs text-ink-secondary">所选快照已更新或删除，请重新选择。</p>}
+    {(file || selected) && <div className="flex flex-wrap items-center gap-2 text-xs">
+      {file && <label className="flex items-center gap-1"><input type="checkbox" checked={keepFile} disabled={inactive}
+        onChange={e => setKeepFile(e.target.checked)} />同时加密保存原件 · {Math.ceil(file.size / 1024)} KiB</label>}
+      {selected && <>
+        <span>{selected.content.length} 字符 · {selected.original ? '文本和原件' : '文本快照'}</span>
+        {onBrowse && <button type="button" className="work-command" disabled={inactive} onClick={() => onBrowse(selected)}>浏览并选段</button>}
+        {!current && !!valueContent.trim() && <button type="button" className="work-command" disabled={inactive}
+          onClick={() => void save(selected)}>更新所选快照</button>}
+        {selected.original && <button type="button" className="work-command" disabled={inactive} onClick={() => {
+          try { downloadOriginal(selected); } catch { setError('无法下载原件，请重新选择原文件。'); }
+        }}>下载原件</button>}
+      </>}
+    </div>}
+    {selected && selected.content.length > maxCharacters &&
+      <p className="text-xs text-ink-secondary">全文超过本次 {maxCharacters} 字符上限，可{onBrowse ? '浏览选段或' : ''}从下方搜索并选取片段。</p>}
+    {!!options.length && <details className="min-w-0 text-xs" onToggle={e => setShowSearch(e.currentTarget.open)}>
+      <summary className="cursor-pointer text-ink-secondary">搜索本机文本快照 · 多选引用</summary>
+      <div className="mt-2 grid min-w-0 gap-2">
+        <input className="work-input" aria-label="搜索资料库正文" placeholder="输入关键词定位原文片段"
+          maxLength={150} value={search} onChange={e => setSearch(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') e.preventDefault(); }} />
+        <div className="grid max-h-52 min-w-0 gap-2 overflow-y-auto">
+          {matches.map(item => <Match key={item.id + ':' + item.updatedAt + ':' + term} item={item} term={term} add={add} disabled={inactive} />)}
+          {!matches.length && term && <p>没有找到匹配的快照。</p>}
+        </div>
+        {!!entries.length && <div className="grid max-h-44 min-w-0 gap-1 overflow-auto">
+          {entries.map((part, i) => <button key={i} className="work-command justify-start" type="button"
+            onClick={() => setSegments(segments.filter((_, n) => n !== i))}>移除 · {part?.title ?? '快照失效，请重选'}</button>)}
+          <button className="work-command" disabled={inactive || valid.length !== segments.length || length > maxCharacters}
+            type="button" onClick={loadParts}>载入 {valid.length} 份引用 · {length} / {maxCharacters} 字符</button>
         </div>}
       </div>
     </details>}
-    <div><Hint label="参考资料保存">最多保存 20 份解析后的文本，随本机密钥库加密，不会自动发送；任务使用云端模型时仍需逐次授权。</Hint></div>
     {error && <p role="alert" className="text-xs text-danger">{error}</p>}
     {notice && <p role="status" className="text-xs text-ink-secondary">{notice}</p>}
   </section>;

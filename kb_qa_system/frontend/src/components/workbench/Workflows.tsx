@@ -1,4 +1,5 @@
 import { ModelProgress } from './ModelProgress';
+import { matchesReference } from '@/services/references';
 import { firstPage, pageSize } from '@/api/library';
 import { LibrarySearch } from './LibrarySearch';
 import { TaskNavigation } from './TaskNavigation';
@@ -154,7 +155,9 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
   ));
   function change(next: WorkflowDefinition) { setDraft(next); setDirty(true); setDraftPending(stageDraft(next) === false); setConsent(false); setNotice(''); }
   function patchNode(id: string, patch: Partial<WorkflowNode>) { change({ ...draft, nodes: draft.nodes.map(n => n.id === id ? { ...n, ...patch } : n) }); }
+  const [inputSession, setInputSession] = useState(0);
   function resetInput(next: WorkflowInput = { reference: '', csv: '' }) {
+    setInputSession(value => value + 1);
     inputGeneration.current++; setInput(next); setInputSheet(''); setInputError(''); setConsent(false); setScheduleConsent({});
   }
   function changeFile(nodeId: string, file?: WorkflowFile) {
@@ -514,7 +517,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
       <div className="flex flex-wrap items-center gap-3"><button className="work-command bg-brand text-white" onClick={() => void save()} disabled={!draft.nodes.length}>保存工作流</button><span className="text-sm text-ink-secondary">{draftPending ? '草稿字段暂时不完整，最后一个有效版本仍保留。' : store.workflowDraftSaving ? '正在加密保存本机草稿…' : store.storageError ? '本机草稿未确认保存，请检查存储后重试。' : dirty ? '修改已加密保存为本机草稿；点击“保存工作流”后才能运行。' : draft.revision ? `已保存修订 ${draft.revision}` : '尚未保存'} · 最多 12 个步骤 / 6 个模型步骤</span></div>
     </fieldset>
     <section aria-label="工作流运行输入" className="space-y-3 border-t border-line pt-4"><h2 className="font-semibold">本次运行输入</h2>
-      <WorkflowInputs key={draft.id} graph={draft} input={input} change={changeFile} />
+      <WorkflowInputs key={draft.id + ':' + inputSession} graph={draft} input={input} change={changeFile} />
       {draft.nodes.some(n => n.kind === 'trigger') && <label className="work-label">本次触发入口<select className="work-input" value={input.triggerNodeId ?? ''} onChange={e => { setInput({ ...input, triggerNodeId: e.target.value || undefined }); setConsent(false); }}><option value="">默认手动入口</option>{draft.nodes.filter(n => n.kind === 'trigger').map(n => <option key={n.id} value={n.id}>{n.title} · {n.trigger?.kind}</option>)}</select></label>}
       <label className="work-label">工作流参考材料<textarea aria-label="工作流参考材料" className="work-input min-h-24" maxLength={50000} value={input.reference} onChange={e => { setInput({ ...input, reference: e.target.value }); setConsent(false); }} /></label>
       <label className="work-label">工作流 CSV<textarea aria-label="工作流 CSV" className="work-input min-h-24 font-mono" maxLength={100000} value={input.csv} onChange={e => { inputGeneration.current++; setInput({ ...input, csv: e.target.value }); setInputSheet(''); setInputError(''); setConsent(false); }} placeholder={'月份,销量\n一月,12\n二月,18'} /></label>
@@ -551,7 +554,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
         const head = item.pendingEvents?.[0];
         const consentId = JSON.stringify([item.id, item.workflowRevision, head?.id, item.profileId, item.nextRunAt]);
         const sourceName = head && (item.eventName === 'task.completed' ? store.artifacts.find(a => a.id === head.artifactId)?.name
-          : item.eventName === 'reference.added' ? store.referenceDocuments.find(a => a.id === head.sourceId)?.name
+          : item.eventName === 'reference.added' ? store.referenceDocuments.find(a => a.id === head.sourceId && matchesReference(a, head.artifactId))?.name
           : item.eventName === 'todo.completed' ? store.personalItems.find(a => a.id === head.sourceId)?.title : undefined);
         return <li key={item.id} className="flex flex-wrap items-center gap-2 rounded border border-line p-3 text-sm"><span>{item.kind === 'interval' ? `每 ${item.intervalMinutes} 分钟` : `事件：${item.eventName}`} · 修订 {item.workflowRevision} · {scheduleStatuses[item.status]}{item.nextRunAt ? ` · 下次 ${new Date(item.nextRunAt).toLocaleString()}` : ''}</span>
           {!!item.input.files?.length && <span className="break-all text-xs text-ink-secondary">固定附件 · {item.input.files.map(fileName).join('、')}</span>}

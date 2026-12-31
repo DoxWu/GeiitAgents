@@ -175,6 +175,50 @@ it('keeps reusable parsed references in the encrypted vault and validates their 
   expect(store.getState().referenceDocuments).toEqual([]);
 });
 
+it('round-trips an optional original and page index, then drops the original on a text-only replacement', async () => {
+  const original = btoa('binary-original-fixture');
+  const content = 'A'.repeat(120000) + '\n\nlast page';
+  const location = { kind: 'page' as const, starts: [0, 120002] };
+  const id = await store.getState().saveReferenceDocument('guide.pdf', content, { original, location });
+  const raw = localStorage.getItem(VAULT_STORAGE_KEY)!;
+  expect(raw).not.toContain(original); expect(raw).not.toContain('last page');
+  await store.getState().lock(); await store.getState().unlock(password);
+  const [doc] = store.getState().referenceDocuments;
+  expect(doc).toMatchObject({ id, content, original, location });
+  const backup = { profiles: [], conversations: [], referenceDocuments: [doc] };
+  await expect(validateVaultBackup(backup)).resolves.toMatchObject(backup);
+  await expect(validateVaultBackup({ ...backup, referenceDocuments: [{ ...doc, original: '!bad' }] })).rejects.toThrow();
+  const first = store.getState().saveReferenceDocument('guide.pdf', 'changed', { replace: doc });
+  const stale = store.getState().saveReferenceDocument('guide.pdf', 'lost update', { replace: doc });
+  await expect(first).resolves.toBe(id);
+  await expect(stale).rejects.toThrow('已更新');
+  await expect(store.getState().removeReferenceDocument(id, doc.updatedAt)).rejects.toThrow('已更新');
+  await store.getState().lock(); await store.getState().unlock(password);
+  const [newer] = store.getState().referenceDocuments;
+  expect(newer).toMatchObject({ id, content: 'changed', createdAt: doc.createdAt });
+  expect(newer.original).toBeUndefined(); expect(newer.location).toBeUndefined();
+  expect(newer.updatedAt).not.toBe(doc.updatedAt);
+});
+
+it('keeps the old reference on failed replacement or removal, and continues processing queued writes', async () => {
+  const id = await store.getState().saveReferenceDocument('a.md', 'kept');
+  const [doc] = store.getState().referenceDocuments;
+  const spy = vi.spyOn(localStorage, 'setItem');
+  try {
+    spy.mockImplementationOnce(() => { throw new DOMException('quota', 'QuotaExceededError'); });
+    await expect(store.getState().saveReferenceDocument('a.md', 'changed', { replace: doc })).rejects.toThrow('保存失败');
+    expect(store.getState().referenceDocuments).toEqual([doc]);
+    spy.mockImplementationOnce(() => { throw new DOMException('quota', 'QuotaExceededError'); });
+    await expect(store.getState().removeReferenceDocument(id, doc.updatedAt)).rejects.toThrow('保存失败');
+    expect(store.getState().referenceDocuments).toEqual([doc]);
+  } finally { spy.mockRestore(); }
+  await Promise.all(['b', 'c'].map(n => store.getState().saveReferenceDocument(n + '.md', n)));
+  await store.getState().lock(); await store.getState().unlock(password);
+  expect(store.getState().referenceDocuments.map(r => r.content)).toEqual(['c', 'b', 'kept']);
+  await store.getState().lock();
+  await expect(store.getState().saveReferenceDocument('locked.md', 'no')).rejects.toThrow('解锁');
+});
+
 it('sends design images with the document request and restores the image from encrypted task history', async () => {
   const image = { name: 'hero-reference.png', mimeType: 'image/png' as const, dataUrl: 'data:image/png;base64,iVBORw0KGgo=', bytes: 8 };
   vi.mocked(completeModel).mockResolvedValue('```html\n<!doctype html><html><body>page</body></html>\n```');

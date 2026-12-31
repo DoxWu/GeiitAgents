@@ -92,7 +92,7 @@ function renderBlock(block: Element): string {
   return '';
 }
 
-export async function importDocxReference(data: ArrayBuffer | Uint8Array): Promise<ImportedDocxReference> {
+export async function importDocxReference(data: ArrayBuffer | Uint8Array, reader = false): Promise<ImportedDocxReference> {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   if (!bytes.length || bytes.byteLength > MAX_ARCHIVE_BYTES) fail('请选择不超过 2 MB 的非空 DOCX 文件。');
   const { default: JSZip } = await import('jszip');
@@ -121,7 +121,8 @@ export async function importDocxReference(data: ArrayBuffer | Uint8Array): Promi
   if (!body) fail('DOCX 主文档没有正文。');
   const markdown = Array.from(body.children).map(renderBlock).filter(Boolean).join('\n\n').trim();
   if (!markdown) fail('DOCX 正文中没有可导入的文字或表格。');
-  if (markdown.length > MAX_TEXT_CHARS) fail('DOCX 提取文本超过 50000 个字符限制。');
+  const maxText = reader ? 2 * 1024 * 1024 : MAX_TEXT_CHARS;
+  if (markdown.length > maxText) fail('DOCX 提取文本超过 ' + maxText + ' 个字符限制。');
   const warnings: string[] = [];
   if (body.querySelector('drawing, pict, object, txbxContent, sym')) warnings.push('正文含图片、文本框、嵌入对象或特殊符号；这些内容未提取。');
   if (Object.keys(zip.files).some(name => /^word\/(header|footer|footnotes|endnotes|comments)/i.test(name))) warnings.push('页眉、页脚、脚注、尾注或批注未导入。');

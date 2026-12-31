@@ -1,6 +1,6 @@
 import { chatRequest, continuationDraft } from '@/services/chatRequest';
 import { vaultImageBytes } from '@/services/vaultAssets';
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { BookOpen, Plus, LockKeyhole, Settings2, FileText, MessageSquare, Send, Square, Download, Trash2, Menu, X, Loader2, ClipboardList, ImagePlus } from "lucide-react";
 import { useWorkbenchStore, VAULT_STORAGE_KEY, ACCOUNT_MODEL_ID } from "@/store/workbenchStore";
@@ -12,6 +12,7 @@ import { ModelProgress, ModelQueueSummary } from '@/components/workbench/ModelPr
 import { OfficeTasks } from "@/components/workbench/OfficeTasks";
 import { ThemeToggle } from "@/components/common/ThemeToggle";
 import type { LocalDocument } from "@/types/workbench";
+import { describeRange, safeBreak } from '@/services/references';
 import { finishLabel } from '@/services/modelStream';
 import { readWorkImages } from '@/services/workbenchImages';
 import { ImagePreflight } from '@/components/workbench/ImagePreflight';
@@ -31,6 +32,7 @@ export default function WorkbenchPage() {
   const userId = useAuthStore((s) => s.user?.id);
   const authenticated = useAuthStore((s) => s.isAuthenticated);
   const [tab, setTab] = useState<"chat" | "tasks" | "preview" | "models" | "personal" | "files" | "backup">("chat");
+  const [returnToReader, setReturnToReader] = useState(false);
   const [password, setPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [unlocking, setUnlocking] = useState(false);
@@ -77,8 +79,21 @@ export default function WorkbenchPage() {
   const conversationHasImages = messages.some(message => message.images?.length);
 
   const segmentLength = 80000;
-  const excerpt = document?.content.slice(segment * segmentLength, (segment + 1) * segmentLength);
-  const prompt = attach && document ? text.trim() + '\n\n文件：' + document.name + '\n\n' + excerpt : text.trim();
+  const quote = document?.selection;
+  const snapshot = document?.snapshot;
+  const expired = !!snapshot && !state.referenceDocuments.some(r => r.id === snapshot.id && r.updatedAt === snapshot.updatedAt);
+  const { excerpt, referenceLabel } = useMemo(() => {
+    if (!document) return { excerpt: '', referenceLabel: '' };
+    const range = document.selection ?? {
+      start: safeBreak(document.content, segment * segmentLength),
+      end: safeBreak(document.content, (segment + 1) * segmentLength),
+    };
+    return {
+      excerpt: document.content.slice(range.start, range.end),
+      referenceLabel: document.selection || document.content.length > segmentLength ? describeRange(document, range) : '',
+    };
+  }, [document, segment]);
+  const prompt = attach && !expired && document ? text.trim() + '\n\n文件：' + document.name + (referenceLabel ? ' · ' + referenceLabel : '') + '\n\n' + excerpt : text.trim();
   const budget = chatRequest([...messages, { role: 'user', content: prompt.trim(), images }], onlyNewImages, selectedConnection);
   const tooLarge = Boolean(budget.maxBytes && budget.bytes > budget.maxBytes);
   const visionOnly = selectedProfile === ACCOUNT_MODEL_ID && !state.accountModel && !!state.standaloneVision;
@@ -93,6 +108,8 @@ export default function WorkbenchPage() {
     state.rename(id, '续聊 · ' + conversation.title);
   }
   useLayoutEffect(() => { setSegment(0); setAttach(false); setAllowCloudImages(false); }, [document]);
+  useLayoutEffect(() => { setAttach(false); setAllowCloudImages(false); }, [tab, useVision, expired]);
+  useEffect(() => { if (tab !== 'chat') setReturnToReader(false); }, [tab]);
   useEffect(() => { void useWorkbenchStore.getState().refreshAccountModel(); }, [userId, authenticated]);
 
   useEffect(() => {
@@ -149,7 +166,8 @@ export default function WorkbenchPage() {
     setUnlocking(true);
     try {
       await state.unlock(password); setHasVault(true); setPassword(""); setConfirmation("");
-      if (!useWorkbenchStore.getState().profiles.length && !useWorkbenchStore.getState().conversations.length && !authenticated) setTab(current => current === 'chat' ? 'models' : current);
+      if (returnToReader) setTab(current => current === 'chat' ? 'preview' : current);
+      else if (!useWorkbenchStore.getState().profiles.length && !useWorkbenchStore.getState().conversations.length && !authenticated) setTab(current => current === 'chat' ? 'models' : current);
     }
     catch (e) { setError(e instanceof Error ? e.message : "无法解锁。"); }
     finally { setUnlocking(false); }
@@ -212,7 +230,7 @@ export default function WorkbenchPage() {
         <span className="hidden text-xs text-ink-tertiary sm:inline">{state.unlocked ? "本机密钥库已解锁" : state.locking ? "正在锁定" : "本机密钥库已锁定"}</span>
       </header>
       {state.storageError && <p role="alert" className="border-b border-line p-3 text-sm text-danger">{state.storageError}</p>}
-      {state.locking ? <p role="status" className="m-auto p-6 text-sm text-ink-secondary">正在保存并锁定本机密钥库，请稍候…</p> : tab === 'backup' ? <Suspense fallback={<p className="p-6">正在加载备份与恢复…</p>}><WorkbenchBackup onUnlock={() => setTab('chat')} /></Suspense> : tab === "preview" ? <LocalMarkdown document={document} onChange={(doc) => { setDocument(doc); setAttach(false); }} /> : !state.unlocked ? hasVault === null ?
+      {state.locking ? <p role="status" className="m-auto p-6 text-sm text-ink-secondary">正在保存并锁定本机密钥库，请稍候…</p> : tab === 'backup' ? <Suspense fallback={<p className="p-6">正在加载备份与恢复…</p>}><WorkbenchBackup onUnlock={() => setTab('chat')} /></Suspense> : tab === "preview" ? <LocalMarkdown document={document} onUnlock={() => { setReturnToReader(true); setTab('chat'); }} onQuote={expired ? undefined : doc => { if (archive) state.newConversation(); setDocument(doc); setAttach(false); setTab('chat'); }} onChange={(doc) => { setDocument(doc); setAttach(false); }} /> : !state.unlocked ? hasVault === null ?
         <div className="flex min-h-0 flex-1 items-center justify-center p-6"><p className="text-sm text-ink-secondary">正在检查本机密钥库…</p></div> :
         <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-6"><form onSubmit={unlock} className="grid w-full max-w-sm gap-5">
           <LockKeyhole className="text-brand" size={28} /><h1 className="text-xl font-semibold">{hasVault ? "解锁工作台" : "创建本机密钥库"}</h1>
@@ -255,10 +273,16 @@ export default function WorkbenchPage() {
                 <span className={budget.tooLong || tooLarge ? 'text-danger' : ''}>预计发送 {budget.messages.length} 条 · {budget.chars} 字符 · {budget.imageCount} 张图 · {(budget.bytes / 1024).toFixed(1)} KiB{budget.maxBytes && ' / 6 MiB'}{tooLarge && ' · 超出请求体上限，请移除图片或省略历史图片'}{budget.omitted ? ' · 省略历史图片 ' + budget.omitted + ' 张' : ''}{selectedConnection?.capabilities?.contextWindow?.value ? ' · 模型上下文 ' + selectedConnection.capabilities.contextWindow.value + ' tokens' : ''}{budget.tooLong && ' · 已超限，请缩短材料或续聊'}</span>
                 {!!messages.length && <button type="button" className="work-command" disabled={running} title="保留原对话，在新对话里编辑仅含文字的本机摘录" onClick={continueChat}>带摘录续聊</button>}
               </div>}
-              {document && document.content.length > segmentLength && <label className="flex items-center gap-2 text-xs">引用段落<select className="work-input" value={segment} onChange={e => { setSegment(Number(e.target.value)); setAttach(false); setAllowCloudImages(false); }}>{Array.from({ length: Math.ceil(document.content.length / segmentLength) }, (_, i) => <option key={i} value={i}>字符 {i * segmentLength + 1}–{Math.min((i + 1) * segmentLength, document.content.length)}</option>)}</select></label>}
+              {expired && <p role="status" className="text-xs text-ink-secondary">资料已更新或删除，请在本地文档中重新载入。</p>}
+              {document && !expired && quote && <details className="mb-2 rounded border border-line p-2 text-xs">
+                <summary className="cursor-pointer">待引用 · {referenceLabel} · {excerpt.length} 字符</summary>
+                <pre className="my-2 max-h-40 overflow-auto whitespace-pre-wrap break-words">{excerpt}</pre>
+                <button type="button" className="work-command" onClick={() => { setDocument({ ...document, selection: undefined }); setAttach(false); }}>取消选段</button>
+              </details>}
+              {document && !expired && !quote && document.content.length > segmentLength && <label className="flex items-center gap-2 text-xs">引用段落<select className="work-input" value={segment} onChange={e => { setSegment(Number(e.target.value)); setAttach(false); setAllowCloudImages(false); }}>{Array.from({ length: Math.ceil(document.content.length / segmentLength) }, (_, i) => <option key={i} value={i}>字符 {safeBreak(document.content, i * segmentLength) + 1}–{safeBreak(document.content, (i + 1) * segmentLength)}</option>)}</select></label>}
               {visionOnly && !budget.imageCount && <p className="mb-2 text-xs text-ink-secondary">请附加图片或改用文字模型。</p>}
               {visionAvailable && <label className="mb-2 flex gap-2 text-xs"><input type="checkbox" checked={accountVision} disabled={running} onChange={e => { setAccountVision(e.target.checked); setAllowCloudImages(false); }} />本次改用账号视觉模型 · {visionAvailable}</label>}
-              {document && <label className="mb-2 flex items-center gap-2 text-xs text-ink-secondary"><input type="checkbox" checked={attach} onChange={(e) => setAttach(e.target.checked)} disabled={running} /><span className="truncate">将 {document.name} 发送给所选模型</span></label>}
+              {document && !expired && <label className="mb-2 flex items-center gap-2 text-xs text-ink-secondary"><input type="checkbox" checked={attach} onChange={(e) => setAttach(e.target.checked)} disabled={running} /><span className="truncate">将 {document.name}{quote ? ' 的所选片段' : document.content.length > segmentLength ? ' 的所选段落' : ''} 发送给所选模型</span></label>}
               {originals.length > 0 && <div className="mb-3 flex flex-wrap gap-2">{originals.map((image, index) => <figure key={`${image.name}-${index}`} className="relative w-20"><img className="h-16 w-20 rounded border border-line object-cover" src={image.dataUrl} alt={image.name} /><button type="button" className="work-icon absolute right-0 top-0 h-6 w-6 bg-surface" aria-label={`移除图片 ${image.name}`} title="移除图片" disabled={running} onClick={() => { imageEpoch.current++; setReadingImages(false); setAllowCloudImages(false); setImages(current => current.filter((_, itemIndex) => itemIndex !== index)); }}><X size={14} /></button><figcaption className="truncate text-xs text-ink-secondary">{image.name}</figcaption></figure>)}</div>}
               {readingImages ? <p role="status" className="text-xs">正在读取图片…</p> : <ImagePreflight plan={inputPlan} />}
               <StudioLibrary disabled={readingImages || running || originals.length >= 3} onImage={image => {

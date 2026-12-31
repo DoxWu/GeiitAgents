@@ -3,6 +3,7 @@ import { scheduleModel, ModelTimeout } from '@/services/modelQueue';
 import { applyBinding, bindingGroups, boundAgent, verifyBinding, type RebindInput } from '@/services/restoreBindings';
 import type { EditorProject } from '@/types/workbench';
 import { validateEditorProjects } from '@/services/editorProjects';
+import { MAX_REFERENCES, MAX_REFERENCE_CHARS, freezeReference, matchesReference, validateReferenceDocuments, type ReferenceChange } from '@/services/references';
 import { vaultImageBytes, readSnapshot, serializeSnapshot } from '@/services/vaultAssets';
 import { deliveryError } from '@/officeTasks/delivery';
 import { validateImageStudio, validateImageTasks, type ImageStudioDraft, type ImageStudioTask } from '@/officeTasks/composition';
@@ -126,8 +127,8 @@ interface WorkbenchState {
   retryPersonalImport: () => Promise<void>;
   workflows: WorkflowDefinition[];
   referenceDocuments: StoredReferenceDocument[];
-  saveReferenceDocument: (name: string, content: string) => Promise<string>;
-  removeReferenceDocument: (id: string) => Promise<void>;
+  saveReferenceDocument: (name: string, content: string, change?: ReferenceChange) => Promise<string>;
+  removeReferenceDocument: (id: string, expectedUpdate?: string) => Promise<void>;
   workflowSchedules: WorkflowSchedule[];
   workflowDraft: WorkflowDefinition | null;
   workflowDraftSaving: boolean;
@@ -466,7 +467,7 @@ async function executeWorkflowSchedule(id: string, allowCloud: boolean): Promise
     if (event && schedule.eventInput && schedule.eventInput !== 'fixed') {
       const current = useWorkbenchStore.getState();
       const value = schedule.eventName === 'task.completed' ? current.artifacts.find(a => a.id === event.artifactId && a.taskId === event.sourceId)?.content
-        : schedule.eventName === 'reference.added' ? current.referenceDocuments.find(r => r.id === event.sourceId)?.content
+        : schedule.eventName === 'reference.added' ? current.referenceDocuments.find(r => r.id === event.sourceId && matchesReference(r, event.artifactId))?.content
         : schedule.eventName === 'todo.completed' ? current.personalItems.find(p => p.id === event.sourceId && p.kind === 'todo' && p.status === 'done' && (!event.artifactId || String(p.revision) === event.artifactId))?.title : undefined;
       if (!value) throw new Error('事件来源已删除、已变更或没有可映射内容。');
       input[schedule.eventInput] = value;
@@ -543,6 +544,18 @@ function eraseMemory() {
   clearWorkflowScheduleTimer();
   workflowSchedulesInFlight.clear();
   useWorkbenchStore.setState({ unlocked: false, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: null, imageTasks: [], editorProjects: [], capabilities: [], pptxDraft: null, agents: [], workflows: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], conversations: [], taskRuns: [], toolRuns: [], artifacts: [], referenceDocuments: [], workflowSchedules: [], personalItems: [], personalDrafts: [], personalDraftSaving: false, reminderLinks: [], reminderDrafts: [], reminderTemplates: [], organizerRuns: [], organizerBusy: organizerInFlight, fileEditDraft: null, fileEditVersions: [], fileEditSaving: false, vaultTransferBusy: false, vaultRestorePreview: null, currentId: null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {} });
+}
+
+// Serialize snapshot changes. A failed save must not roll back another completed update.
+let referenceWrites = Promise.resolve();
+function queueReferenceWrite<T>(change: () => Promise<T>): Promise<T> {
+  const epoch = generation;
+  const result = referenceWrites.then(() => {
+    if (epoch !== generation || !vault || !useWorkbenchStore.getState().unlocked) throw new Error('请先解锁本机密钥库。');
+    return change();
+  });
+  referenceWrites = result.then(() => {}, () => {});
+  return result;
 }
 
 // Edits and restores share the same task lock, immutable append and persistence semantics.
@@ -1245,7 +1258,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           ? { ...schedule, enabled: false, status: 'error' as const, nextRunAt: undefined, lastError: '本机 MCP 不能用于定时或事件触发，请改为手动运行。', updatedAt: unlockedAt }
           : schedule;
       });
-    set({ unlocked: true, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: data.imageDraft ?? null, imageTasks: data.imageTasks ?? [], editorProjects: data.editorProjects ?? [], capabilities: data.capabilities ?? [], pptxDraft: data.pptxDraft ?? null, agents: (data.agents ?? []).map(validateAgent), workflows: data.workflows ?? [], referenceDocuments: data.referenceDocuments ?? [], workflowSchedules: recoveredSchedules, workflowDraft: data.workflowDraft ?? null, workflowDraftSaving: false, profiles: publicProfiles(), conversations: data.conversations, taskRuns, toolRuns, artifacts: data.artifacts ?? [], personalItems: data.personalItems ?? [], personalDrafts: data.personalDrafts ?? [], personalDraftSaving: false, reminderLinks: data.reminderLinks ?? [], reminderDrafts: data.reminderDrafts ?? [], reminderDraftSaving: false, reminderTemplates: data.reminderTemplates ?? [], organizerRuns, organizerBusy: organizerInFlight, fileEditDraft: data.fileEditDraft ?? null, fileEditVersions, fileEditSaving: false,
+    set({ unlocked: true, textBatchPreview: null, personalImportBusy: false, personalImportPreview: null, personalImportResult: null, imageDraft: data.imageDraft ?? null, imageTasks: data.imageTasks ?? [], editorProjects: data.editorProjects ?? [], capabilities: data.capabilities ?? [], pptxDraft: data.pptxDraft ?? null, agents: (data.agents ?? []).map(validateAgent), workflows: data.workflows ?? [], referenceDocuments: (data.referenceDocuments ?? []).map(freezeReference), workflowSchedules: recoveredSchedules, workflowDraft: data.workflowDraft ?? null, workflowDraftSaving: false, profiles: publicProfiles(), conversations: data.conversations, taskRuns, toolRuns, artifacts: data.artifacts ?? [], personalItems: data.personalItems ?? [], personalDrafts: data.personalDrafts ?? [], personalDraftSaving: false, reminderLinks: data.reminderLinks ?? [], reminderDrafts: data.reminderDrafts ?? [], reminderDraftSaving: false, reminderTemplates: data.reminderTemplates ?? [], organizerRuns, organizerBusy: organizerInFlight, fileEditDraft: data.fileEditDraft ?? null, fileEditVersions, fileEditSaving: false,
       currentId: data.conversations[0]?.id ?? null, running: {}, streamingContent: {}, generationPreviews: {}, errors: {}, storageError: null });
     if (taskRuns.some((task, index) => task !== (data.taskRuns ?? [])[index]) || toolRuns.some((tool, index) => tool !== (data.toolRuns ?? [])[index]) || organizerRuns.some((run, index) => run !== data.organizerRuns?.[index]) || fileEditVersions.some((r, i) => r !== data.fileEditVersions?.[i])) await persist();
     if (recoveredSchedules.some((item, index) => item !== workflowSchedules[index])) await persist();
@@ -2014,7 +2027,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
     if (!get().workflowSchedules.some(item => item.enabled && item.kind === 'event' && item.eventName === eventName)) return;
     const now = new Date();
-    const id = source ? JSON.stringify([source.sourceId, source.artifactId ?? null]) : crypto.randomUUID();
+    // Each reference is added once. Keep pre-version event IDs for replay
+    // protection; the timestamp only pins which text a pending run may use.
+    const id = source ? JSON.stringify([source.sourceId, eventName === 'reference.added' ? null : source.artifactId ?? null]) : crypto.randomUUID();
     if (id.length > 200) throw new Error('事件来源标识过长。');
     const event: WorkflowEvent = { id, sourceId: 'manual', ...source, createdAt: now.toISOString() };
     set(state => ({ workflowSchedules: state.workflowSchedules.map(item => scheduleEvent(item, eventName, now, event, workflowSchedulesInFlight.has(item.id))) }));
@@ -2147,34 +2162,48 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     await persist(true);
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
   },
-  saveReferenceDocument: async (name, content) => {
-    if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
-    const cleanName = name.trim(), cleanContent = content.trim();
-    if (!cleanName || cleanName.length > 255 || !cleanContent || cleanContent.length > 100000 || cleanContent.includes('\0')) throw new Error('参考材料需要有效文件名和不超过 100000 个字符的文本。');
-    const current = get().referenceDocuments.find(item => item.name === cleanName && item.content === cleanContent);
-    if (current) return current.id;
-    if (get().referenceDocuments.length >= 20) throw new Error('加密资料库最多保存 20 份材料，请先删除旧材料。');
-    const epoch = generation, now = new Date().toISOString(), document: StoredReferenceDocument = { id: crypto.randomUUID(), name: cleanName, content: cleanContent, createdAt: now, updatedAt: now };
-    set(state => ({ referenceDocuments: [document, ...state.referenceDocuments] }));
+  saveReferenceDocument: (name, content, change = {}) => queueReferenceWrite(async () => {
+    const cleanName = name.trim();
+    if (!cleanName || cleanName.length > 255 || !content.trim() || content.length > MAX_REFERENCE_CHARS || content.includes('\0')) {
+      throw new Error('参考材料需要有效文件名和不超过 2,097,152 个字符的非空文本。');
+    }
+    const previous = get().referenceDocuments;
+    const { replace, location, original } = change;
+    const target = replace && previous.find(item => item.id === replace.id);
+    if (replace && (!target || target.updatedAt !== replace.updatedAt)) throw new Error('原材料已更新或删除，请重新选择后再试。');
+    const same = previous.find(item => item.name === cleanName && item.content === content && item.original === original
+      && JSON.stringify(item.location) === JSON.stringify(location));
+    if (same && (!target || same.id === target.id)) return same.id;
+    if (!target && previous.length >= MAX_REFERENCES) throw new Error('资料库已满，请更新已有快照或移除旧材料。');
+    const epoch = generation;
+    const now = new Date(Math.max(Date.now(), target ? Date.parse(target.updatedAt) + 1 : 0)).toISOString();
+    const document: StoredReferenceDocument = {
+      id: target?.id ?? crypto.randomUUID(), name: cleanName, content,
+      createdAt: target?.createdAt ?? now, updatedAt: now,
+      ...(location && { location: structuredClone(location) }), ...(original !== undefined && { original }),
+    };
+    validateReferenceDocuments([document]);
+    set({ referenceDocuments: [freezeReference(document), ...previous.filter(item => item.id !== document.id)] });
     try { await persist(true); }
     catch (error) {
-      if (epoch === generation) set(state => ({ referenceDocuments: state.referenceDocuments.filter(item => item.id !== document.id) }));
+      if (epoch === generation) set({ referenceDocuments: previous });
       throw error;
     }
-    if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定，参考材料未保存。');
-    void get().triggerWorkflowEvent('reference.added', { sourceId: document.id }).catch(() => {});
+    if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定，请重新打开核对保存结果。');
+    if (!target) void get().triggerWorkflowEvent('reference.added', { sourceId: document.id, artifactId: now }).catch(() => {});
     return document.id;
-  },
-  removeReferenceDocument: async id => {
-    if (!get().unlocked || !vault) throw new Error('请先解锁本机密钥库。');
+  }),
+  removeReferenceDocument: (id, expectedUpdate) => queueReferenceWrite(async () => {
     const previous = get().referenceDocuments;
-    if (!previous.some(item => item.id === id)) throw new Error('参考材料不存在或已删除。');
+    const target = previous.find(item => item.id === id);
+    if (!target) throw new Error('参考材料不存在或已删除。');
+    if (expectedUpdate && target.updatedAt !== expectedUpdate) throw new Error('材料已更新，请重新选择后删除。');
     const epoch = generation;
     set({ referenceDocuments: previous.filter(item => item.id !== id) });
     try { await persist(true); }
     catch (error) { if (epoch === generation) set({ referenceDocuments: previous }); throw error; }
     if (epoch !== generation || !get().unlocked) throw new Error('密钥库已锁定。');
-  },
+  }),
   saveArtifactVersion: (sourceId, content) => appendArtifactVersion(sourceId, { kind: 'edit', content }),
   restoreArtifactVersion: (sourceId, expectedLatestId) => appendArtifactVersion(sourceId, { kind: 'restore', expectedLatestId }),
   exportArtifactDocx: async (sourceId, style = 'standard', format = {}) => {

@@ -25,6 +25,7 @@ it('extracts selectable text by page, warns for empty pages, and uses a worker',
   const result = await importPdfReference(new TextEncoder().encode('%PDF-fixture'));
   expect(result.markdown).toContain('## 第 1 页\n\nQuarterly report');
   expect(result.markdown).toContain('## 第 2 页\n\n[此页未提取到文本]');
+  expect(result.starts).toEqual([0, result.markdown.indexOf('## 第 2 页')]);
   expect(result.warnings.join(' ')).toContain('第 2 页未提取到文本');
   expect(pdfjs.GlobalWorkerOptions.workerSrc).toContain('pdf.worker');
   expect(pdfjs.getDocument).toHaveBeenCalledWith(expect.objectContaining({ isEvalSupported: false, stopAtErrors: true }));
@@ -47,6 +48,14 @@ it('rejects oversized, text-free, overlong, and excessive-page PDFs', async () =
   const manyPages = pdfDocument(Array.from({ length: 101 }, () => pdfPage()));
   pdfjs.getDocument.mockReturnValueOnce({ promise: Promise.resolve(manyPages), destroy: vi.fn() });
   await expect(importPdfReference(new TextEncoder().encode('%PDF-pages'))).rejects.toThrow('100 页');
+});
+
+it('can read more than 100 pages and over 50000 characters without changing index-mode limits', async () => {
+  const pages = Array.from({ length: 101 }, (_, i) => pdfPage([{ str: String(i) + 'x'.repeat(510) }]));
+  pdfjs.getDocument.mockReturnValueOnce({ promise: Promise.resolve(pdfDocument(pages)), destroy: vi.fn() });
+  const result = await importPdfReference(new TextEncoder().encode('%PDF-long'), true);
+  expect(result.markdown.length).toBeGreaterThan(50000);
+  expect(result.markdown.slice(result.starts[100])).toMatch(/^## 第 101 页\n\n100x/);
 });
 
 it('reports password protected documents without leaking parser details', async () => {

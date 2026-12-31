@@ -306,6 +306,21 @@ it('aborts an authorized account workflow on logout and rejects late completion'
   expect(store.getState().artifacts).toHaveLength(0); expect(store.getState().taskRuns[0].status).toBe('cancelled');
 });
 
+it('does not switch a pending reference event to new text after updating its source', async () => {
+  const w = await definition();
+  await store.getState().saveWorkflowSchedule({ id: 'review', workflowId: w.id, workflowRevision: w.revision,
+    kind: 'event', eventName: 'reference.added', eventInput: 'csv', input: { reference: '', csv: '' },
+    enabled: true, status: 'enabled', profileId: '', updatedAt: new Date().toISOString() });
+  await store.getState().saveReferenceDocument('pending.csv', 'not CSV');
+  await vi.waitFor(() => expect(store.getState().workflowSchedules[0].status).toBe('error'));
+  const original = store.getState().referenceDocuments[0];
+  await store.getState().saveReferenceDocument('pending.csv', input.csv, { replace: original });
+  const events = store.getState().workflowSchedules[0].pendingEvents!;
+  expect(events).toHaveLength(1);
+  await expect(store.getState().runWorkflowSchedule('review', true, events[0].id)).rejects.toThrow('已变更');
+  expect(store.getState().taskRuns).toHaveLength(0);
+});
+
 it('maps future CSV events, rejects stale approvals and ignores replay after another result and restart', async () => {
   const w = await definition();
   await store.getState().saveWorkflowSchedule({ id: 'inbox', workflowId: w.id, workflowRevision: w.revision,
