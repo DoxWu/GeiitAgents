@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Download, FileUp, Loader2, Trash2 } from 'lucide-react';
 import { useWorkbenchFence } from '@/hooks/useWorkbenchFence';
 import { fillTemplate, inspectTemplate, readTemplate, templateMime } from '@/officeTasks/officeTemplate';
+import { dateSerial } from '@/officeTasks/excelValues';
 import { validNumber, type TemplateDraft, type TemplateField } from '@/officeTasks/templateFields';
 import { readWorkImages } from '@/services/workbenchImages';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
@@ -12,7 +13,7 @@ import { StudioLibrary } from './StudioLibrary';
 
 async function example(format: TemplateFormat, signal: AbortSignal) {
   if (format === 'xlsx') return (await import('@/officeTasks/xlsx')).exportMarkdownTableXlsx(
-    '| 项目 | 编号 | 金额 |\n| --- | --- | --- |\n| {{项目名称}} | {{编号}} | {{数字:金额}} |', '项目台账');
+    '| 项目 | 编号 | 金额 | 交付日期 |\n| --- | --- | --- | --- |\n| {{项目名称}} | {{编号}} | {{数字:金额}} | {{日期:交付日期}} |', '项目台账');
   if (format === 'pptx') return (await (await import('@/officeTasks/pptx')).exportMarkdownPptx(
     '# {{项目名称}}\n\n负责人：{{负责人}}\n\n# 本周进展\n\n{{进展}}\n\n下周：{{下一步}}', '项目周报')).bytes;
   const { exportDocx } = await import('@/officeTasks/docxClient');
@@ -40,6 +41,7 @@ export default function OfficeTemplateEditor({ format, project, select }: Props)
   const filled = (field: TemplateField) => field.type === 'image' ? pictures.has(field.name) : !!values.get(field.name)?.trim();
   const missing = fields.filter(field => !filled(field)), pending = missing.filter(f => f.type !== 'image');
   const invalid = fields.filter(f => f.type === 'number' && filled(f) && !validNumber(values.get(f.name)!));
+  const invalidDates = fields.filter(f => f.type === 'date' && filled(f) && dateSerial(values.get(f.name)!.trim(), plan?.use1904) === undefined);
   const pages = format === 'pptx' ? [...new Set(fields.flatMap(f => f.places))] : [];
   const visible = (onlyMissing ? fields.filter(f => onlyMissing.has(f.name)) : fields).filter(f => !page || f.places.includes(page));
   const long = fields.filter(f => f.type === 'text' && (values.get(f.name)?.length ?? 0) > (format === 'pptx' ? 80 : 400));
@@ -117,7 +119,7 @@ export default function OfficeTemplateEditor({ format, project, select }: Props)
     {error && <p role="alert" className="text-danger">{error}</p>}
     {!original || !project ? <fieldset disabled={!!busy} className="grid min-w-0 gap-4 rounded-lg border border-line p-5">
       <h2 className="text-base font-semibold">导入自己的 {format.toUpperCase()} 模板</h2>
-      <p>在{format === 'xlsx' ? '单元格' : '正文或表格'}中写入 <code className="bg-muted px-1">{'{{项目名称}}'}</code>，同名字段一次填写、同步替换。{format === 'xlsx' && <>需要参与计算时，将整个单元格写成 <code>{'{{数字:金额}}'}</code>。</>}</p>
+      <p>在{format === 'xlsx' ? '单元格' : '正文或表格'}中写入 <code className="bg-muted px-1">{'{{项目名称}}'}</code>，同名字段一次填写、同步替换。{format === 'xlsx' && <>数字或日期请占满一个单元格，可用 <code>{'{{数字:金额}}'}</code> 或 <code>{'{{日期:交付日期}}'}</code>。</>}</p>
       <p>要替换已有图片，把图片的替代文字或名称设为 <code className="bg-muted px-1">{'{{图片:封面}}'}</code>，保留原位置和裁剪框。</p>
       <label className="work-label">选择本机模板 · 最大 32 MiB<input type="file" aria-label="选择本机模板" className="work-input w-full" accept={'.' + format} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) open(file); }} /></label>
       <div className="flex flex-wrap items-center gap-2"><button type="button" className="work-command" onClick={() => void run('准备示例', async (signal, current) => {
@@ -157,7 +159,7 @@ export default function OfficeTemplateEditor({ format, project, select }: Props)
         {visible.map(field => {
           const { name, type, places, count } = field, picture = pictures.get(name);
           return <div key={name} className="grid min-w-0 gap-2 border-t border-line pt-3 sm:grid-cols-[minmax(130px,1fr)_minmax(0,2fr)]">
-            <div className="min-w-0 break-words"><h3 className="font-medium">{name} · {type === 'image' ? '图片' : type === 'number' ? '数值' : '文字'}</h3>
+            <div className="min-w-0 break-words"><h3 className="font-medium">{name} · {type === 'image' ? '图片' : type === 'number' ? '数值' : type === 'date' ? '日期' : '文字'}</h3>
               <p className="mt-1 text-xs text-ink-secondary">{places.slice(0,3).join('、')}{places.length > 3 ? ' 等' : ''} · {count} 处</p></div>
             {type === 'image' ? <div className="grid min-w-0 gap-2">
               {picture && <div className="flex flex-wrap items-center gap-2"><img className="h-20 max-w-40 object-contain" src={picture.dataUrl} alt={name} /><button className="work-command" onClick={() => attach(name)}>移除替换图</button></div>}
@@ -166,17 +168,18 @@ export default function OfficeTemplateEditor({ format, project, select }: Props)
                 if (file) void run('读取图片', async (_, current) => { const [image] = await readWorkImages([file], true); if (current()) attach(name, image); });
               }} />
               <StudioLibrary onImage={image => attach(name, image)} />
-            </div> : <textarea className="work-input min-w-0 resize-y" rows={type === 'number' ? 1 : 2} aria-label={'填写：' + name} aria-invalid={invalid.includes(field)}
-              maxLength={32000} value={values.get(name) ?? ''} onChange={e => writeValues(new Map([[name, e.target.value]]))} placeholder={type === 'number' ? '纯数字，最多 15 位有效数字' : '填写内容或让模型补填'} />}
+            </div> : <textarea className="work-input min-w-0 resize-y" rows={type === 'text' ? 2 : 1} aria-label={'填写：' + name} aria-invalid={invalid.includes(field) || invalidDates.includes(field)}
+              maxLength={32000} value={values.get(name) ?? ''} onChange={e => writeValues(new Map([[name, e.target.value]]))} placeholder={type === 'number' ? '纯数字，最多 15 位有效数字' : type === 'date' ? '如 2026-12-31 或 2026-12-31 14:30' : '填写内容或让模型补填'} />}
           </div>;
         })}
         {!visible.length && <p>当前范围内没有待填写的字段。</p>}
         {!!invalid.length && <p className="text-danger" role="alert">请检查数字：{invalid.map(f => f.name).join('、')}，最多 15 位有效数字。</p>}
+        {!!invalidDates.length && <p className="text-danger" role="alert">请检查日期：{invalidDates.map(f => f.name).join('、')}。使用年-月-日，可带时分秒，年份不能早于 {plan.use1904 ? '1904' : '1900'}。</p>}
         {!!long.length && <p className="text-ink-secondary">以下字段文字较长，可能超出原版面，请在导出后核对：{long.map(f => f.name).join('、')}。</p>}
         {plan.formula && <p className="text-ink-secondary">原公式保留，打开副本时请在 Excel 中核对重新计算的结果。</p>}
         {!!missing.length && <label className="flex items-center gap-2"><input type="checkbox" checked={keep} onChange={e => setKeep(e.target.checked)} />保留未填写的 {missing.length} 项原占位符或原图</label>}
         <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3"><button className="work-command bg-brand text-white" onClick={download}
-          disabled={!!invalid.length || !!missing.length && !keep || missing.length === fields.length || !!suggestions.size}><Download size={16} />导出 {format.toUpperCase()} 副本</button>
+          disabled={!!invalid.length || !!invalidDates.length || !!missing.length && !keep || missing.length === fields.length || !!suggestions.size}><Download size={16} />导出 {format.toUpperCase()} 副本</button>
           <Hint label="模板导出">仅替换标记的位置，导出明文副本。保留原文件的其他内容，可能含隐藏数据、原图或链接；分享前请用 Office 核对版面、公式和文件属性。</Hint>
           {notice && <span role="status" className="text-xs text-ink-secondary">{notice}</span>}</div>
       </>}

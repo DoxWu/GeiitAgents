@@ -4,6 +4,8 @@ import { PrivateMarkdown } from './LocalMarkdown';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import type { WorkArtifact } from '@/types/workbench';
 import { ArtifactComparison } from './ArtifactComparison';
+import { WorkbookExport } from './WorkbookExport';
+import type { WorkbookPlan } from '@/officeTasks/excelLayout';
 import { documentExportContent } from '@/officeTasks/document';
 import { finishLabel } from '@/services/modelStream';
 import { DEFAULT_DOCX_FORMAT, type DocxFormatOptions, type DocxStyle } from '@/officeTasks/docxStyles';
@@ -105,10 +107,10 @@ export function DocumentArtifact({ versions, preferredFormat }: { versions: Work
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : '导出失败。'); }
     finally { if (mounted.current) setBusy(false); }
   }
-  async function exportOffice(format: 'pptx' | 'xlsx' | 'xls') {
+  async function exportOffice(format: 'pptx' | 'xlsx' | 'xls', plan?: WorkbookPlan) {
     setBusy(true); setError(''); setNotice('');
     try {
-      const result = await store.exportArtifactOffice(artifact.id, format);
+      const result = plan ? await store.exportArtifactOffice(artifact.id, format, plan) : await store.exportArtifactOffice(artifact.id, format);
       if (mounted.current && useWorkbenchStore.getState().unlocked) {
         download(new Blob([result.bytes], { type: result.mimeType }), result.name);
         const label = format === 'pptx' ? 'PPTX 演示文稿' : format === 'xls' ? 'XLS 工作簿' : 'XLSX 工作簿';
@@ -157,8 +159,13 @@ export function DocumentArtifact({ versions, preferredFormat }: { versions: Work
         setError(''); setNotice(''); setRestorePlan({ sourceId: artifact.id, latestId: ordered[0].id, sourceVersion: artifact.version, nextVersion: ordered[0].version + 1 });
       }}><RotateCcw size={16} />恢复为新版本</button>}
     </div>
+    {!isWeb && (preferredFormat === 'xlsx' || /(?:^[ \t]*\|.*\|[ \t]*$|^[ \t]*:?-+:?[ \t]*\|[ \t]*:?-+)/m.test(artifact.content)) && <WorkbookExport
+      key={artifact.id} title={task?.title || artifact.name} content={documentExportContent(artifact)} disabled={busy || editing}
+      previous={[...(store.toolRuns || [])].reverse().find(t => t.sourceArtifactId === artifact.id &&
+        t.tool === 'document.export-xlsx' && t.status === 'succeeded' && t.arguments?.includes('"workbook":'))?.arguments}
+      exportWith={plan => exportOffice('xlsx', plan)} />}
     {isWeb ? <p className="mt-3 text-xs text-ink-secondary">HTML 按当前版本嵌入任务原图。编辑时可选中需要替换的地址，再从下方插入本任务的素材。</p> :
-      <p className="mt-3 text-xs leading-5 text-ink-secondary">DOCX、PPTX、XLS、XLSX 和 HTML 均在本机转换并记录校验值；工作簿保留数值，带前导零的编号及公式样式文本不执行。DOCX 在文末按顺序附上本任务的图片。导出文件为明文，下载后请在目标应用中检查排版。</p>}
+      <p className="mt-3 text-xs leading-5 text-ink-secondary">DOCX、PPTX、XLS、XLSX 和 HTML 均在本机转换并记录校验值；直接导出 XLSX 使用默认格式，列设置需点“按设置导出 XLSX”。XLS 仅导出首表，不含公式。DOCX 在文末按顺序附上本任务的图片。导出文件为明文，下载后请在目标应用中检查排版。</p>}
     {artifact.finishReason && <p className="mt-3 text-sm text-ink-secondary" aria-label="文档生成状态">{finishLabel(artifact.finishReason)}{artifact.finishReason !== 'stop' ? '。导出会附带此生成状态说明。' : ''}</p>}
     {artifact.id !== ordered[0].id && artifact.content === ordered[0].content && <p className="mt-2 text-xs text-ink-secondary">此版本与最新版本内容相同，无需恢复。</p>}
     {comparing && !editing && <ArtifactComparison key={artifact.id} versions={ordered} target={artifact} />}

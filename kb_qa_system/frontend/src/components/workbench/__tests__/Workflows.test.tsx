@@ -11,8 +11,41 @@ vi.mock('@/store/workbenchStore', async () => {
   return { ACCOUNT_MODEL_ID: '$account', useWorkbenchStore: create(() => ({ workflows: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], taskRuns: [], toolRuns: [], artifacts: [], generationPreviews: {}, storageError: null, accountModel: null,
     stageWorkflowDraft: vi.fn(() => true), clearWorkflowDraft: vi.fn().mockResolvedValue(undefined), saveWorkflow: vi.fn(), startWorkflow: vi.fn(), resumeWorkflow: vi.fn(), removeWorkflow: vi.fn(), retryStorage: vi.fn() })) };
 });
+
+it('selects the actual last 50 rows, keeps the header and remembers only the accepted range', async () => {
+  const { exportCsvXlsx } = await import('@/officeTasks/xlsx');
+  const source = '序号,批次\n' + Array.from({ length: 1001 }, (_, i) => (i + 1) + ',台账').join('\n');
+  const bytes = await exportCsvXlsx(source, '长表');
+  const user = userEvent.setup(); render(<Workflows />);
+  await user.upload(screen.getByLabelText('选择工作流 CSV 或 XLSX 文件'), new File([bytes.slice().buffer], 'test.xlsx'));
+  await user.click(await screen.findByRole('button', { name: '最后 50 行' }, { timeout: 4000 }));
+  expect(screen.getByLabelText('工作表选区')).toHaveValue('A953:B1002');
+  const confirm = screen.getByRole('button', { name: '使用此选区' });
+  await waitFor(() => expect(confirm).toBeEnabled(), { timeout: 4000 });
+  await user.click(confirm);
+  const accepted = ['序号,批次', ...source.split('\n').slice(-50)].join('\n');
+  expect(screen.getByLabelText('工作流 CSV')).toHaveValue(accepted);
+  await user.click(screen.getByRole('button', { name: '重新选表或选区' }));
+  expect(await screen.findByLabelText('工作表选区', {}, { timeout: 4000 })).toHaveValue('A953:B1002');
+  await user.click(screen.getByRole('button', { name: '取消' }));
+  expect(screen.getByLabelText('工作流 CSV')).toHaveValue(accepted);
+});
+
+it.each(['csv', 'xlsx'])('discards a delayed %s read after locking and unlocking', async ext => {
+  const user = userEvent.setup(); render(<Workflows />);
+  let finish!: (data: ArrayBuffer) => void;
+  const bytes = new Promise<ArrayBuffer>(resolve => { finish = resolve; });
+  const file = new File(['x'], 'old.' + ext);
+  Object.defineProperty(file, 'arrayBuffer', { value: () => bytes });
+  await user.upload(screen.getByLabelText('选择工作流 CSV 或 XLSX 文件'), file);
+  act(() => { store.setState({ unlocked: false }); store.setState({ unlocked: true }); });
+  await act(async () => { finish(new TextEncoder().encode('列一,列二\n旧数据,1').buffer); await bytes; });
+  expect(screen.getByLabelText('工作流 CSV')).toHaveValue('');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
 beforeEach(() => {
-  store.setState({ workflows: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], taskRuns: [], toolRuns: [], artifacts: [], storageError: null, accountModel: null });
+  store.setState({ unlocked: true, workflows: [], workflowDraft: null, workflowDraftSaving: false, profiles: [], taskRuns: [], toolRuns: [], artifacts: [], storageError: null, accountModel: null });
   vi.mocked(store.getState().resumeWorkflow).mockReset().mockResolvedValue('resumed');
   vi.mocked(store.getState().saveWorkflow).mockReset().mockImplementation(async d => { const saved = { ...d, revision: d.revision + 1 }; store.setState({ workflows: [saved] }); return saved; });
   vi.mocked(store.getState().startWorkflow).mockReset().mockResolvedValue('run');

@@ -8,7 +8,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Download, Eye, FileUp, Play, RotateCcw, Trash2 } from 'lucide-react';
 import { checkChart, parseChartCsv, renderChartSvg, MAX_CHART_SERIES, type ChartInput } from '@/officeTasks/chart';
 import { chartSvgToPng } from '@/officeTasks/chartImage';
-import { exportChartXlsx, parseFirstXlsxSheet, XLSX_MIME } from '@/officeTasks/xlsx';
+import { WorkbookExport } from './WorkbookExport';
+import type { WorkbookPlan } from '@/officeTasks/excelLayout';
+import { useWorkbookPicker } from './useWorkbookPicker';
+import { exportChartXlsx, XLSX_MIME } from '@/officeTasks/xlsx';
 import { ACCOUNT_MODEL_ID, useWorkbenchStore } from '@/store/workbenchStore';
 import { connectionMode } from './useVisionChoice';
 import type { TaskStatus } from '@/types/workbench';
@@ -28,7 +31,7 @@ function ChartImage({ svg, title }: { svg: string; title: string }) {
   return <div className="mt-4 max-w-full overflow-x-auto rounded border border-line bg-white p-2">{url && <img src={url} alt={title} className="max-w-none" />}</div>;
 }
 
-export function ChartTasks() {
+export function ChartTasks({ active = true }: { active?: boolean } = {}) {
   const store = useWorkbenchStore();
   const [original, setOriginal] = useState<ChartInput>();
   const [rule, setRule] = useState<Transform>(defaultTransform);
@@ -39,8 +42,23 @@ export function ChartTasks() {
   const [imageSession, setImageSession] = useState(0);
   const pendingProof = !!proof && !proof.accepted;
   const [imageParsing, setImageParsing] = useState(false);
-  const [workbook, setWorkbook] = useState<{ data: ArrayBuffer; names: string[] }>();
-  const [sheet, setSheet] = useState(''), [range, setRange] = useState(''), [cached, setCached] = useState(false);
+  const workbook = useWorkbookPicker(active);
+  const [workbookVersion, setWorkbookVersion] = useState(0);
+  const capture = useWorkbenchFence();
+  async function downloadTable(plan: WorkbookPlan) {
+    const current = capture(), version = fileGeneration.current;
+    setError(''); setNotice(''); setBusy(true);
+    try {
+      const { exportCsvXlsx } = await import('@/officeTasks/xlsx');
+      const bytes = await exportCsvXlsx(input.csv, input.title, plan);
+      if (current() && version === fileGeneration.current) {
+        const name = input.title.trim().replace(/[<>:"/\\|?*]/g, '_') || '表格';
+        download(new Blob([bytes.slice().buffer], { type: XLSX_MIME }), name + '.xlsx');
+        setNotice('已导出当前表格，公式和格式请在表格软件中复核。');
+      }
+    } catch (err) { if (current()) setError(err instanceof Error ? err.message : '无法导出工作簿。'); }
+    finally { if (mounted.current) setBusy(false); }
+  }
   const [importedSheet, setImportedSheet] = useState('');
   const [busy, setBusy] = useState(false), [reviewing, setReviewing] = useState(false), [reviewProfileId, setReviewProfileId] = useState(''), [allowCloudReview, setAllowCloudReview] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
   const requestId = useRef(crypto.randomUUID()), mounted = useRef(false), fileGeneration = useRef(0), fileInput = useRef<HTMLInputElement>(null);
@@ -64,14 +82,14 @@ export function ChartTasks() {
   const selectedValueColumns = input.valueColumns ?? [input.valueColumn];
   const savedData = useMemo(() => { try { return task?.chartInput ? checkChart(task.chartInput) : null; } catch { return null; } }, [task?.chartInput]);
   function change(patch: Partial<ChartInput>, preserveSource = false) {
-    if (!preserveSource && patch.csv !== undefined) { setOriginal(undefined); setRule(defaultTransform); setProof(undefined); }
+    if (!preserveSource && patch.csv !== undefined) { setWorkbookVersion(n => n + 1); setOriginal(undefined); setRule(defaultTransform); setProof(undefined); }
     fileGeneration.current++; setInput(current => ({ ...current, ...patch })); setImportedSheet(''); setChecked(null); setError(''); setNotice(''); requestId.current = crypto.randomUUID();
   }
   const project = useProject('chart', input.title, { ...input, original, rule, proof }, undefined, ({ original, rule, proof, ...draft }) => {
     if (typeof draft.csv !== 'string' || typeof draft.title !== 'string' || draft.csv.length > 100000) throw new Error();
     const restored = proof ? restoreProof(proof) : undefined;
-    setImageSession(n => n + 1); change(draft); setProof(restored); setInput(draft); setOriginal(original); setRule(rule ?? defaultTransform); setAllowCloudReview(false);
-  }, () => { setImageSession(n => n + 1); change(sample); setInput({ ...sample }); setAllowCloudReview(false); });
+    workbook.reset(); setImageSession(n => n + 1); change(draft); setProof(restored); setInput(draft); setOriginal(original); setRule(rule ?? defaultTransform); setAllowCloudReview(false);
+  }, () => { workbook.reset(); setImageSession(n => n + 1); change(sample); setInput({ ...sample }); setAllowCloudReview(false); });
   async function reviewChart() {
     if (!task || !artifact || !reviewProfile || reviewing) return;
     const controller = new AbortController(); reviewController.current = controller;
@@ -89,38 +107,25 @@ export function ChartTasks() {
     }
   }
   function inspect() { setError(''); setNotice(''); try { setChecked(checkChart(input)); } catch (e) { setChecked(null); setError(e instanceof Error ? e.message : '图表数据检查失败。'); } }
-  async function applySheet() {
-    if (!workbook) return;
-    const epoch = ++fileGeneration.current;
-    try {
-      const parsed = await parseFirstXlsxSheet(workbook.data, { sheetName: sheet, range, cached });
-      if (!mounted.current || epoch !== fileGeneration.current) return;
-      change({ csv: parsed.csv, categoryColumn: 0, valueColumn: 1, valueColumns: undefined });
-      setImportedSheet(parsed.sheetName);
-      if (cached) setNotice('公式只读取上次保存的缓存值，可能已过期，请复核。');
-    } catch (e) { if (epoch === fileGeneration.current) setError(e instanceof Error ? e.message : '选区无效。'); }
-  }
   async function open(file?: File) {
     if (!file) return;
-    const epoch = ++fileGeneration.current;
+    const epoch = ++fileGeneration.current, current = capture();
     try {
-      setWorkbook(undefined); setSheet(''); setRange(''); setCached(false);
+      setError('');
       if (!file.size) throw new Error('请选择非空 CSV 或 XLSX 文件。');
-      let csv: string, sheetName = '';
+      let csv: string, sheetName = '', detail = '';
       if (/\.csv$/i.test(file.name)) {
+        workbook.reset();
         if (file.size > 400000) throw new Error('CSV 文件不能超过 400 KB。');
         csv = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
       } else if (/\.xlsx$/i.test(file.name)) {
-        if (file.size > 2_000_000) throw new Error('XLSX 文件不能超过 2 MB。');
-        const data = await file.arrayBuffer();
-        const parsed = await parseFirstXlsxSheet(data, { onSheets: names => {
-          if (mounted.current && epoch === fileGeneration.current) { setWorkbook({ data, names }); setSheet(names[0] ?? ''); }
-        } });
-        csv = parsed.csv; sheetName = parsed.sheetName;
+        const parsed = await workbook.pick(file);
+        if (!parsed) return;
+        csv = parsed.csv; sheetName = parsed.sheetName; detail = parsed.notice || '';
       } else throw new Error('仅支持 UTF-8 CSV 或 XLSX 文件。');
-      if (!mounted.current || epoch !== fileGeneration.current) return;
-      parseChartCsv(csv, true); change({ csv, categoryColumn: 0, valueColumn: 1, valueColumns: undefined }); setImportedSheet(sheetName);
-    } catch (e) { if (mounted.current && epoch === fileGeneration.current) setError(e instanceof Error ? e.message : '无法读取 CSV 或 XLSX 文件。'); }
+      if (!current() || epoch !== fileGeneration.current) return;
+      parseChartCsv(csv, true); change({ csv, categoryColumn: 0, valueColumn: 1, valueColumns: undefined }); setImportedSheet(sheetName + (detail ? ' · ' + detail : ''));
+    } catch (e) { if (current() && epoch === fileGeneration.current) setError(e instanceof Error ? e.message : '无法读取 CSV 或 XLSX 文件。'); }
   }
   async function create() {
     if (!checked) return;
@@ -152,7 +157,7 @@ export function ChartTasks() {
       <div ref={taskNavigation.resultRef} tabIndex={-1} className="scroll-mt-28 outline-none sm:scroll-mt-20">
       {task && <section aria-label="图表任务详情" className="mt-6 border-t border-line pt-5">
         <div className="flex flex-wrap items-center gap-2"><h2 className="min-w-0 flex-1 break-words text-lg font-semibold">{task.title}</h2>
-          <button className="work-command" disabled={busy || pendingProof || imageParsing || !task.chartInput} onClick={() => { if (task.chartInput) { change({ ...task.chartInput, valueColumns: task.chartInput.valueColumns?.slice() }); taskNavigation.showInput(); } }}><RotateCcw size={15} />复用图表输入</button>
+          <button className="work-command" disabled={busy || pendingProof || imageParsing || !task.chartInput} onClick={() => { if (task.chartInput) { workbook.reset(); change({ ...task.chartInput, valueColumns: task.chartInput.valueColumns?.slice() }); taskNavigation.showInput(); } }}><RotateCcw size={15} />复用图表输入</button>
           <button className="work-command" disabled={busy || task.status === 'running'} onClick={() => { if (window.confirm('删除此图表任务、输入和成果？')) void store.removeTask(task.id).catch(e => setError(e instanceof Error ? e.message : '删除失败。')); }}><Trash2 size={15} />删除图表任务</button></div>
         <p className="mt-2 text-sm">{status[task.status]} · {new Date(task.updatedAt).toLocaleString()}</p>{task.error && <p className="text-sm text-danger">{task.error}</p>}
         <details className="mt-3 text-xs"><summary>图表执行记录</summary>{store.toolRuns.filter(tool => tool.taskId === task.id).map(tool => <p className="mt-1" key={tool.id}>{tool.tool} · {status[tool.status]}{tool.converterVersion ? ` · ${tool.converterVersion}` : ''}</p>)}</details>
@@ -187,14 +192,16 @@ export function ChartTasks() {
       {proof && <ChartProofPanel proof={proof} disabled={busy || imageParsing} current={input.csv !== sample.csv ? input : undefined}
         update={setProof} apply={next => {
           change(next); setInput(next); setProof({ ...proof, accepted: true }); setChecked(checkChart(next));
-          setWorkbook(undefined); setNotice('已载入校对数据。请核对预览后保存图表。');
+          workbook.reset(); setNotice('已载入校对数据。请核对预览后保存图表。');
         }} />}
-      <fieldset disabled={busy || imageParsing || pendingProof} className="mt-5 grid min-w-0 gap-4 border-b border-line pb-5 sm:grid-cols-2">
+      <fieldset disabled={busy || imageParsing || pendingProof || workbook.pending} className="mt-5 grid min-w-0 gap-4 border-b border-line pb-5 sm:grid-cols-2">
         <label className="work-label">图表标题<input className="work-input" maxLength={80} value={input.title} onChange={e => change({ title: e.target.value })} /></label>
         <label className="work-label">单位（可选）<input className="work-input" maxLength={20} value={input.unit} onChange={e => change({ unit: e.target.value })} /></label>
         <label className="work-label sm:col-span-2">CSV 数据<textarea aria-label="CSV 数据" className="work-input min-h-40 resize-y font-mono" maxLength={100000} value={input.csv} onChange={e => change({ csv: e.target.value }, true)} /></label>
-        <div className="flex flex-wrap items-center gap-2 sm:col-span-2"><button className="work-command" onClick={() => fileInput.current?.click()}><FileUp size={16} />导入 CSV / XLSX</button><button className="work-command" onClick={() => change({ ...sample, valueColumns: undefined })}>使用示例数据</button>
-          <input ref={fileInput} hidden type="file" accept=".csv,.xlsx" aria-label="选择图表 CSV 或 XLSX 文件" onChange={e => { void open(e.target.files?.[0]); e.target.value = ''; }} />{importedSheet && <span role="status" className="text-sm text-ink-secondary">工作表：{importedSheet}</span>}</div>
+        <div className="flex flex-wrap items-center gap-2 sm:col-span-2"><button className="work-command" onClick={() => fileInput.current?.click()}><FileUp size={16} />导入 CSV / XLSX</button><button className="work-command" onClick={() => { workbook.reset(); change({ ...sample, valueColumns: undefined }); }}>使用示例数据</button>
+          <input ref={fileInput} hidden type="file" accept=".csv,.xlsx" aria-label="选择图表 CSV 或 XLSX 文件" onChange={e => { void open(e.target.files?.[0]); e.target.value = ''; }} />{workbook.controls(open, busy)}{importedSheet && <span role="status" className="text-sm text-ink-secondary">工作表：{importedSheet}</span>}</div>
+        <div className="min-w-0 sm:col-span-2"><WorkbookExport
+          key={workbookVersion} title={input.title} content={input.csv} disabled={busy || pendingProof || workbook.pending} csv exportWith={downloadTable} /></div>
         <details className="sm:col-span-2 text-sm"><summary className="cursor-pointer">筛选、汇总与换算（原表 2000 行，绘图 50 行） · {original ? '已保留原始数据' : '按下方所选列处理'}</summary>
           <div className="mt-2 grid gap-2 sm:grid-cols-3">
             <label className="work-label">分类包含<input className="work-input" maxLength={60} value={rule.match} onChange={e => setRule({ ...rule, match: e.target.value })} /></label>
@@ -209,12 +216,6 @@ export function ChartTasks() {
             <button className="work-command" type="button" onClick={() => void store.saveReferenceDocument(input.title + '.csv', input.csv).then(() => setNotice('已保存校对表，可在文档生成中从本机资料库载入。')).catch(e => setError(e.message))}>将校对表存入资料库</button>
           </div>
         </details>
-        {workbook && <div className="grid grid-cols-2 items-end gap-2 sm:col-span-2">
-          <label className="work-label">工作表<select className="work-input" value={sheet} onChange={e => setSheet(e.target.value)}>{workbook.names.map(name => <option key={name}>{name}</option>)}</select></label>
-          <label className="work-label">选区（含表头）<input className="work-input" placeholder="例如 B5:E25" value={range} onChange={e => setRange(e.target.value)} /></label>
-          <label className="text-xs"><input type="checkbox" checked={cached} onChange={e => setCached(e.target.checked)} /> 使用公式缓存值（可能过期，不重算）</label>
-          <button type="button" className="work-command" onClick={() => void applySheet()}>读取选区</button>
-        </div>}
         <label className="work-label">{input.chartType === 'scatter' ? 'X 轴数值列' : '分类列'}<select aria-label={input.chartType === 'scatter' ? 'X 轴数值列' : '分类列'} className="work-input" value={input.categoryColumn} onChange={e => { const categoryColumn = Number(e.target.value); const valueColumns = selectedValueColumns.filter(column => column !== categoryColumn); change({ categoryColumn, valueColumn: valueColumns[0] ?? -1, valueColumns }); }}>{columns.map((header, index) => <option key={index} value={index}>{index + 1}. {header}</option>)}</select></label>
         <fieldset className="min-w-0 rounded border border-line p-3">
           <legend className="px-1 text-sm font-medium">数值列（可多选）</legend>

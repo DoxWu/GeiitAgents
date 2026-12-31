@@ -3,6 +3,8 @@ import type { OfficeOriginal, TemplateFormat, WorkImage } from '@/types/workbenc
 import { decodeBase64, encodeBase64 } from '@/services/binaryBase64';
 import { MAX_TEMPLATE_BYTES, validNumber, type FieldType, type TemplateField } from './templateFields';
 import { readOfficeEntry, type ZipEntry } from './officeZip';
+import { dateSerial } from './excelValues';
+import { dateStyleWriter } from './excelTemplateDates';
 import { workflowPicture } from './workflowPicture';
 
 const main = { docx: 'word/document.xml', pptx: 'ppt/presentation.xml', xlsx: 'xl/workbook.xml' };
@@ -73,14 +75,15 @@ function writeRun(run: Element, text: string, format: TemplateFormat) {
     after.after(br, next); after = next;
   }
 }
-function matches(nodes: Element[]) {
+function matches(nodes: Element[], spreadsheet = false) {
   const text = nodes.map(n => n.textContent ?? '').join('');
   const slots = [...text.matchAll(/\{\{([^{}\r\n]{1,100})\}\}/gu)].map(hit => {
-    const key = hit[1].trim(), number = /^数字[:：]/.test(key);
-    const name = (number ? key.slice(3) : key).trim();
+    const key = hit[1].trim();
+    const type: FieldType = /^数字[:：]/.test(key) ? 'number' : spreadsheet && /^日期[:：]/.test(key) ? 'date' : 'text';
+    const name = (type === 'text' ? key : key.slice(3)).trim();
     if (!name || name.length > 100) throw new Error('字段名应为 1 至 100 个字符。');
     if (/^图片[:：]/.test(key)) throw new Error('请将 ' + hit[0] + ' 放在已有图片的替代文字或图片名称中。');
-    return { name, number, start: hit.index!, end: hit.index! + hit[0].length };
+    return { name, type, start: hit.index!, end: hit.index! + hit[0].length };
   });
   return { text, nodes, slots };
 }
@@ -184,6 +187,8 @@ async function processTemplate(original: OfficeOriginal, fill?: Fill) {
   const pkg = await openPackage(original), format = original.format;
   const fields = new Map<string, TemplateField>(), changed = new Set<string>(), media = new Map<string, string>();
   let count = 0, added = 0, formula = false;
+  const use1904 = format === 'xlsx' && ['true', '1'].includes(all(await pkg.xml(pkg.primary), 'workbookPr')[0]?.getAttribute('date1904') ?? '');
+  let applyDate: Awaited<ReturnType<typeof dateStyleWriter>> | undefined;
   function record(name: string, type: FieldType, place: string) {
     const field = fields.get(name) ?? { name, type, places: [] as string[], count: 0 };
     if (field.type !== type) throw new Error('同名字段不能同时用作不同类型：' + name);
@@ -194,19 +199,20 @@ async function processTemplate(original: OfficeOriginal, fill?: Fill) {
   function visit(group: TextGroup, place: string) {
     let filled = false;
     for (const slot of group.slots) {
-      if (slot.number && (format !== 'xlsx' || slot.start !== 0 || slot.end !== group.text.length)) throw new Error('数字占位符仅用于 Excel 整个单元格：' + slot.name);
-      record(slot.name, slot.number ? 'number' : 'text', place);
+      if (slot.type !== 'text' && (format !== 'xlsx' || slot.start !== 0 || slot.end !== group.text.length)) throw new Error((slot.type === 'date' ? '日期' : '数字') + '占位符仅用于 Excel 整个单元格：' + slot.name);
+      record(slot.name, slot.type, place);
       const value = fill?.values.get(slot.name);
       if (!value?.trim()) continue;
       if (value.length > 32000 || /[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/u.test(value)) throw new Error('内容过长或含不支持的字符：' + slot.name);
-      if (slot.number && !validNumber(value)) throw new Error('请输入有效数字，最多 15 位有效数字：' + slot.name);
+      if (slot.type === 'date' && dateSerial(value.trim(), use1904) === undefined) throw new Error('请填写有效日期，年份不得早于 ' + (use1904 ? '1904' : '1900') + '：' + slot.name);
+      if (slot.type === 'number' && !validNumber(value)) throw new Error('请输入有效数字，最多 15 位有效数字：' + slot.name);
       if ((added += value.length) > 8_000_000) throw new Error('填充后内容过长，请缩短重复字段。');
       filled = true;
     }
     return filled;
   }
   const sharedPath = 'xl/sharedStrings.xml';
-  const strings = (container: Element) => matches(all(container, 't').filter(n => ['r', 'is', 'si'].includes(n.parentElement?.localName ?? '')));
+  const strings = (container: Element) => matches(all(container, 't').filter(n => ['r', 'is', 'si'].includes(n.parentElement?.localName ?? '')), true);
   const shared = format === 'xlsx' && pkg.zip.file(sharedPath) ? all(await pkg.xml(sharedPath), 'si').map(strings) : [];
   const replaceShared = new Set<TextGroup>();
   for (const { path, label } of await orderedParts(pkg, format)) {
@@ -218,11 +224,16 @@ async function processTemplate(original: OfficeOriginal, fill?: Fill) {
         const type = cell.getAttribute('t'), value = child(cell, 'v'), inline = child(cell, 'is');
         const group = type === 's' && value ? shared[Number(value.textContent)] : type === 'inlineStr' && inline ? strings(inline) : undefined;
         if (!group || !visit(group, label + ' · ' + (cell.getAttribute('r') ?? '单元格')) || !fill) continue;
-        if (group.slots[0].number) {
+        if (group.slots[0].type !== 'text') {
+          const slot = group.slots[0], text = fill.values.get(slot.name)!.trim();
+          if (slot.type === 'date') {
+            applyDate ??= await dateStyleWriter(pkg, changed);
+            applyDate(cell, /[ T]/.test(text));
+          }
           inline?.remove();
           const v = value ?? tree.createElementNS(cell.namespaceURI, (cell.prefix ? cell.prefix + ':' : '') + 'v');
           if (!value) cell.prepend(v);
-          cell.setAttribute('t', 'n'); v.textContent = String(Number(fill.values.get(group.slots[0].name)));
+          cell.setAttribute('t', 'n'); v.textContent = String(slot.type === 'date' ? dateSerial(text, use1904) : Number(text));
           changed.add(path);
         } else if (type === 's') replaceShared.add(group);
         else { replaceGroup(group, fill.values, format); changed.add(path); }
@@ -246,7 +257,7 @@ async function processTemplate(original: OfficeOriginal, fill?: Fill) {
     }
   }
   if (!fields.size) throw new Error('没有找到可填写的位置。请在文字中加上 {{项目名称}}，或在图片的替代文字中写入 {{图片:封面}} 后再导入。');
-  if (!fill) return { fields: [...fields.values()], formula };
+  if (!fill) return { fields: [...fields.values()], formula, use1904 };
   if (replaceShared.size) {
     for (const group of replaceShared) replaceGroup(group, fill.values, format);
     changed.add(sharedPath);
@@ -270,7 +281,7 @@ async function processTemplate(original: OfficeOriginal, fill?: Fill) {
   fill.signal.throwIfAborted();
   const output = await pkg.zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 4 } });
   fill.signal.throwIfAborted();
-  return { fields: [...fields.values()], formula, output };
+  return { fields: [...fields.values()], formula, use1904, output };
 }
 export async function readTemplate(file: File, format: TemplateFormat): Promise<OfficeOriginal> {
   if (!file.name.toLowerCase().endsWith('.' + format)) throw new Error('请选择 .' + format + ' 模板，或先更改输出类型。');
@@ -279,11 +290,11 @@ export async function readTemplate(file: File, format: TemplateFormat): Promise<
 }
 // Opening a validated import and switching between tasks should not decompress
 // their packages again. Keep the compact field list only, never a mutable DOM.
-const plans = new WeakMap<OfficeOriginal, Promise<{ fields: TemplateField[]; formula: boolean }>>();
+const plans = new WeakMap<OfficeOriginal, Promise<{ fields: TemplateField[]; formula: boolean; use1904: boolean }>>();
 export function inspectTemplate(original: OfficeOriginal) {
   const known = plans.get(original);
   if (known) return known;
-  const plan = processTemplate(original).then(({ fields, formula }) => ({ fields, formula }));
+  const plan = processTemplate(original).then(({ fields, formula, use1904 }) => ({ fields, formula, use1904 }));
   plans.set(original, plan);
   return plan;
 }

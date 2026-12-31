@@ -186,7 +186,7 @@ export function DocumentTasks({ active = true, openWeb }: { active?: boolean; op
             {sourceName && <span className="max-w-72 truncate text-xs text-ink-secondary" title={sourceName}>{sourceName}</span>}
             {sourceContent && <button type="button" className="work-icon" title="移除参考材料" aria-label="移除参考材料" disabled={submitting} onClick={() => { reference.reset(); setSourceName(''); setSourceContent(''); }}><XCircle size={16} /></button>}
             <input ref={input} hidden type="file" accept=".md,.markdown,.txt,.pdf,.docx,.pptx,.xlsx,.csv" aria-label="选择任务参考文件" onChange={e => { void reference.open(e.target.files?.[0]); e.target.value = ''; }} /></div>
-          <p className="text-xs text-ink-secondary">参考文件提取可读文本，保留解析提示；图片另行插入。XLS为精简兼容工作簿，复杂公式和多表样式请使用XLSX。</p>
+          <p className="text-xs text-ink-secondary">参考文件提取可读文本，保留解析提示；图片另行插入。XLS 兼容格式仅导出首表。XLSX 可按表设置日期、金额、计算列和汇总。</p>
           <label className="work-label">{outputFormat === 'docx' ? '文末插图（附图注）' : '参考图片'}<input className="work-input" type="file" accept="image/png,image/jpeg,image/webp" multiple disabled={submitting || intake.reading || referenceImages.length >= MAX_IMAGES_PER_TASK} onChange={e => { setConsent(false); void intake.open(e.currentTarget, MAX_IMAGES_PER_TASK - referenceImages.length); }} /></label>
           <StudioLibrary disabled={submitting || intake.reading || referenceImages.length >= MAX_IMAGES_PER_TASK} onImage={image => addPictures([image])} />
           {!!referenceImages.length && <label className="text-sm"><input type="checkbox" checked={textOnly} onChange={e => setTextOnly(e.target.checked)} /> 仅发送文字和素材清单，原图留在本机</label>}

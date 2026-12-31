@@ -22,6 +22,17 @@ it('reads shared and inline strings, numbers and sparse cell addresses', async (
   await expect(parseFirstXlsxSheet(bytes)).resolves.toEqual({ csv: '分类,收入\n,\n甲,', sheetName: '数据表' });
 });
 
+it('allows a header below a merged title and excludes empty formatted cells when finding the used extent', async () => {
+  const rows = '<row r="1"><c r="A1" t="inlineStr"><is><t>报表说明</t></is></c></row>' +
+    '<row r="2"><c r="A2" t="inlineStr"><is><t>项目</t></is></c><c r="B2" t="inlineStr"><is><t>费用</t></is></c></row>' +
+    '<row r="3"><c r="A3" t="inlineStr"><is><t>甲</t></is></c><c r="B3"><v>0</v></c></row>' +
+    '<row r="65536"><c r="AC65536" s="2"><v/></c></row>';
+  const bytes = await workbook('<sheet name="数据" sheetId="1" r:id="rId1"/>', sheet(rows)
+    .replace('</worksheet>', '<mergeCells><mergeCell ref="A1:B1"/></mergeCells></worksheet>'));
+  expect((await parseFirstXlsxSheet(bytes, { headerRow: 2 })).csv).toBe('项目,费用\n甲,0');
+  await expect(parseFirstXlsxSheet(bytes,{ headerRow: 3 })).rejects.toThrow('表头');
+});
+
 it('chooses the first visible sheet and rejects formulas and spreadsheet errors', async () => {
   const hidden = '<sheet name="隐藏" sheetId="1" state="hidden" r:id="rId1"/><sheet name="可见" sheetId="2" r:id="rId1"/>';
   await expect(parseFirstXlsxSheet(await workbook(hidden, sheet(table), strings))).resolves.toMatchObject({ sheetName: '可见' });
@@ -82,11 +93,11 @@ it('exports the first Markdown table as literal workbook cells and rejects missi
   expect(sheetXml).toContain('<c r="B4" s="4"><v>42</v></c>');
   expect(sheetXml).toContain('<pane xSplit="1" ySplit="1" topLeftCell="B2"');
   expect(sheetXml).toContain('<autoFilter ref="A1:B4"/>');
-  expect(stylesXml).toContain('<cellXfs count="6">');
+  expect(stylesXml).toContain('<cellXfs count="18">');
   expect(stylesXml).toContain('FF187A72');
   expect(sheetXml).not.toMatch(/<f(?:\s|>)/);
   await expect(exportMarkdownTableXlsx('# 没有表格', '空表')).rejects.toThrow('没有可导出的表格');
-  expect(() => markdownTableRows(`| A | B |\n| --- | --- |\n${Array.from({ length: 51 }, () => '| x | y |').join('\n')}`)).toThrow('50 行');
+  expect(() => markdownTableRows(`| A | B |\n| --- | --- |\n${Array.from({ length: 2001 }, () => '| x | y |').join('\n')}`)).toThrow('2000 行');
 });
 
 it('exports a real BIFF8 XLS workbook with Unicode text cells and no formulas', async () => {

@@ -78,7 +78,7 @@ export async function readWorkflowFile(nodeId: string, kind: Exclude<InputFileKi
     try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
     catch { throw new Error('请将文件另存为 UTF-8 后再导入。'); }
   }
-  (await import('@/officeTasks/chart')).parseChartCsv(content);
+  (await import('@/officeTasks/chart')).parseChartCsv(content, true);
   return { file: validateInputFiles([{ nodeId, kind, name, content }])[0], notice };
 }
 

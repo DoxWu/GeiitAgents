@@ -7,7 +7,8 @@ function decode(value: unknown): unknown {
 }
 const cell = (value: unknown) => {
   if (!['string','number','boolean'].includes(typeof value)) throw new Error('明细单元格必须是文字、数字或布尔值。');
-  return '"' + String(value).replace(/"/g, '""') + '"';
+  const text = String(value);
+  return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
 };
 export function sourceCsv(raw: string, path: string, forImport = false): string {
   let value: unknown = decode(raw);

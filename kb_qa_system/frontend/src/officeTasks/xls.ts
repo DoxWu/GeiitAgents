@@ -1,8 +1,9 @@
 import * as XLSX from 'styled-exceljs';
+import { exactExcelNumber } from './excelValues';
 import { markdownTableRows, normalizeSheetName } from './xlsx';
 
 export const XLS_MIME = 'application/vnd.ms-excel';
-export const XLS_DOCUMENT_CONVERTER_VERSION = 'markdown-xls-biff8/2';
+export const XLS_DOCUMENT_CONVERTER_VERSION = 'markdown-xls-biff8/3';
 const MAX_OUTPUT_BYTES = 4_000_000;
 
 function cellAddress(row: number, column: number): string {
@@ -12,12 +13,8 @@ function cellAddress(row: number, column: number): string {
 }
 
 function spreadsheetCell(value: string, row: number) {
-  const numeric = Number(value);
-  if (row > 0 && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)
-    && Number.isFinite(numeric)
-    && (!Number.isInteger(numeric) || Math.abs(numeric) <= Number.MAX_SAFE_INTEGER)) {
-    return { t: 'n', v: numeric };
-  }
+  const numeric = exactExcelNumber(value);
+  if (row > 0 && /^-?\d+(?:\.\d+)?$/.test(value) && numeric !== undefined) return { t: 'n', v: numeric };
   return { t: 's', v: value };
 }
 

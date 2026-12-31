@@ -27,6 +27,8 @@ export async function trialTemplates(page, password) {
     if (ext === 'xlsx') {
       await field('填写：编号').fill('00107'); await field('填写：金额').fill('=1+1');
       await expect(button(deliver)).toBeDisabled(); await field('填写：金额').fill('23.5');
+      await field('填写：交付日期').fill('2025-02-29'); await expect(button(deliver)).toBeDisabled();
+      await field('填写：交付日期').fill('2024-02-29 12:00');
     } else {
       await field('填写：负责人').fill('甲'); await field('填写：进展').fill('复核通过'); await field('填写：下一步').fill('留档');
     }
@@ -44,7 +46,7 @@ export async function trialTemplates(page, password) {
     const paths = zip.file(/^(?:word\/document|ppt\/slides\/slide\d+|xl\/worksheets\/sheet\d+)\.xml$/);
     const text = (await Promise.all(paths.map(p => p.async('text')))).join('');
     expect(text).toContain('合成样本零一'); expect(text).not.toContain('{{');
-    if (ext === 'xlsx') { expect(text).toContain('00107'); expect(text).toContain('<v>23.5</v>'); }
+    if (ext === 'xlsx') { expect(text).toContain('00107'); expect(text).toContain('<v>23.5</v>'); expect(text).toContain('<v>45351.5</v>'); }
     else expect(text).toContain('复核通过');
   }
 }

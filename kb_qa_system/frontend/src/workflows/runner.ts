@@ -61,11 +61,11 @@ export function prepareWorkflow(definition: WorkflowDefinition, input: WorkflowI
     const source = values.files?.find(file => file.nodeId === node.tablePort?.nodeId);
     if (node.kind === 'input_table') {
       const file = values.files?.find(file => file.nodeId === node.id);
-      if (file?.kind === 'input_table') parseChartCsv(file.content);
+      if (file?.kind === 'input_table') parseChartCsv(file.content, true);
     }
     if (node.tablePort ? source?.kind !== 'input_table' : csvFromFutureEvent) continue;
-    const csv = source?.kind === 'input_table' ? sourceCsv(source.content, node.tablePort!.path) : values.csv;
-    if (node.kind === 'inspect_csv') parseChartCsv(csv);
+    const csv = source?.kind === 'input_table' ? sourceCsv(source.content, node.tablePort!.path, true) : values.csv;
+    if (node.kind === 'inspect_csv') parseChartCsv(csv, true);
     if (node.kind === 'render_chart') checkChart({ ...node, csv, valueColumn: node.valueColumns[0] });
   }
   return { definition: graph, input: values };
@@ -210,7 +210,7 @@ export async function runWorkflow(taskId: string, definition: WorkflowDefinition
         if (node.tablePort) {
           const port = node.tablePort;
           if (!enabled.some(edge => edge.from === port.nodeId)) throw new Error(node.title + '：表格来源步骤未执行。');
-          csv = sourceCsv(results.get(port.nodeId)!, port.path);
+          csv = sourceCsv(results.get(port.nodeId)!, port.path, true);
         }
         const args = node.kind === 'inspect_csv' ? {} : node.kind === 'render_chart'
           ? { title: node.title, category_column: node.categoryColumn, value_columns: node.valueColumns, chart_type: node.chartType, unit: node.unit }

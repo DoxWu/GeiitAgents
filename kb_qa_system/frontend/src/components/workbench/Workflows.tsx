@@ -1,3 +1,5 @@
+import { parseChartCsv } from '@/officeTasks/chart';
+import { useWorkbookPicker } from './useWorkbookPicker';
 import { ModelProgress } from './ModelProgress';
 import { matchesReference } from '@/services/references';
 import { firstPage, pageSize } from '@/api/library';
@@ -35,6 +37,7 @@ const statuses: Record<TaskStatus, string> = { running: '运行中', succeeded: 
 const scheduleStatuses = { enabled: '已启用', paused: '已暂停', 'awaiting-device': '待设备', 'awaiting-authorization': '待授权', error: '需处理' } as const;
 const RUNS_PER_PAGE = 10;
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
 export function Workflows({ focus, active = true }: {focus?: { id: string }; active?: boolean} = {}) {
   const store = useWorkbenchStore();
   const organizations = useOrganizationOptions();
@@ -44,6 +47,8 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
   const stageDraft = store.stageWorkflowDraft ?? (() => true);
   const clearDraft = store.clearWorkflowDraft ?? (async () => {});
   const [input, setInput] = useState<WorkflowInput>({ reference: '', csv: '' });
+  const workbook = useWorkbookPicker(active);
+  const [sheetNotice, setSheetNotice] = useState('');
   const [inputSheet, setInputSheet] = useState('');
   const [inputError, setInputError] = useState('');
   const [draftPending, setDraftPending] = useState(false);
@@ -157,12 +162,12 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
   function patchNode(id: string, patch: Partial<WorkflowNode>) { change({ ...draft, nodes: draft.nodes.map(n => n.id === id ? { ...n, ...patch } : n) }); }
   const [inputSession, setInputSession] = useState(0);
   function resetInput(next: WorkflowInput = { reference: '', csv: '' }) {
-    setInputSession(value => value + 1);
+    workbook.reset(); setSheetNotice(''); setInputSession(value => value + 1);
     inputGeneration.current++; setInput(next); setInputSheet(''); setInputError(''); setConsent(false); setScheduleConsent({});
   }
   function changeFile(nodeId: string, file?: WorkflowFile) {
     setInput(current => ({ ...current, files: [...(current.files ?? []).filter(item => item.nodeId !== nodeId), ...(file ? [file] : [])] }));
-    setConsent(false); setError('');
+    setConsent(false); setScheduleConsent({}); setError('');
   }
   function removeNode(id: string) {
     setInput(current => ({ ...current, files: current.files?.filter(f => f.nodeId !== id), triggerNodeId: current.triggerNodeId === id ? undefined : current.triggerNodeId }));
@@ -173,27 +178,25 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
   }
   async function importInputFile(file?: File) {
     if (!file) return;
-    const epoch = ++inputGeneration.current;
-    setConsent(false);
+    const epoch = ++inputGeneration.current, current = workbook.capture();
+    setConsent(false); setScheduleConsent({}); setInputError('');
     try {
       if (!file.size) throw new Error('请选择非空 CSV 或 XLSX 文件。');
-      let csv: string, sheetName = '';
+      let csv: string, sheetName = '', notice = '';
       if (/\.csv$/i.test(file.name)) {
+        workbook.reset();
         if (file.size > 400000) throw new Error('CSV 文件不能超过 400 KB。');
         csv = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
       } else if (/\.xlsx$/i.test(file.name)) {
-        if (file.size > 2_000_000) throw new Error('XLSX 文件不能超过 2 MB。');
-        const { parseFirstXlsxSheet } = await import('@/officeTasks/xlsx');
-        const parsed = await parseFirstXlsxSheet(await file.arrayBuffer());
-        csv = parsed.csv; sheetName = parsed.sheetName;
+        const parsed = await workbook.pick(file);
+        if (!parsed || !current() || epoch !== inputGeneration.current) return;
+        csv = parsed.csv; sheetName = parsed.sheetName; notice = parsed.notice || '';
       } else throw new Error('仅支持 UTF-8 CSV 或 XLSX 文件。');
-      if (!mounted.current || epoch !== inputGeneration.current) return;
-      const { parseChartCsv } = await import('@/officeTasks/chart');
-      parseChartCsv(csv);
-      if (!mounted.current || epoch !== inputGeneration.current) return;
-      setInput(current => ({ ...current, csv })); setInputSheet(sheetName); setInputError(''); setConsent(false);
+      if (!current() || epoch !== inputGeneration.current) return;
+      parseChartCsv(csv, true); setSheetNotice(notice);
+      setInput(current => ({ ...current, csv })); setInputSheet(sheetName); setInputError(''); setConsent(false); setScheduleConsent({});
     } catch (e) {
-      if (mounted.current && epoch === inputGeneration.current) setInputError(e instanceof Error ? e.message : '无法读取 CSV 或 XLSX 文件。');
+      if (current() && epoch === inputGeneration.current) setInputError(e instanceof Error ? e.message : '无法读取 CSV 或 XLSX 文件。');
     }
   }
   async function importDefinition(file?: File) {
@@ -352,7 +355,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
     catch (e) { setError(e instanceof Error ? e.message : '无法自动排列步骤，请先修复工作流连线。'); }
   }
   async function start() {
-    if (starting.current) return;
+    if (starting.current || workbook.pending) return;
     starting.current = true; setError(''); setSelectedRun(''); setArtifactId(''); setRunsPage(1);
     const allowed = consent; setConsent(false);
     try { const id = await store.startWorkflow(draft.id, draft.revision, input, chosen, allowed); if (mounted.current) setSelectedRun(id); }
@@ -517,12 +520,12 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
       <div className="flex flex-wrap items-center gap-3"><button className="work-command bg-brand text-white" onClick={() => void save()} disabled={!draft.nodes.length}>保存工作流</button><span className="text-sm text-ink-secondary">{draftPending ? '草稿字段暂时不完整，最后一个有效版本仍保留。' : store.workflowDraftSaving ? '正在加密保存本机草稿…' : store.storageError ? '本机草稿未确认保存，请检查存储后重试。' : dirty ? '修改已加密保存为本机草稿；点击“保存工作流”后才能运行。' : draft.revision ? `已保存修订 ${draft.revision}` : '尚未保存'} · 最多 12 个步骤 / 6 个模型步骤</span></div>
     </fieldset>
     <section aria-label="工作流运行输入" className="space-y-3 border-t border-line pt-4"><h2 className="font-semibold">本次运行输入</h2>
-      <WorkflowInputs key={draft.id + ':' + inputSession} graph={draft} input={input} change={changeFile} />
+      <WorkflowInputs active={active} key={draft.id + ':' + inputSession} graph={draft} input={input} change={changeFile} />
       {draft.nodes.some(n => n.kind === 'trigger') && <label className="work-label">本次触发入口<select className="work-input" value={input.triggerNodeId ?? ''} onChange={e => { setInput({ ...input, triggerNodeId: e.target.value || undefined }); setConsent(false); }}><option value="">默认手动入口</option>{draft.nodes.filter(n => n.kind === 'trigger').map(n => <option key={n.id} value={n.id}>{n.title} · {n.trigger?.kind}</option>)}</select></label>}
       <label className="work-label">工作流参考材料<textarea aria-label="工作流参考材料" className="work-input min-h-24" maxLength={50000} value={input.reference} onChange={e => { setInput({ ...input, reference: e.target.value }); setConsent(false); }} /></label>
-      <label className="work-label">工作流 CSV<textarea aria-label="工作流 CSV" className="work-input min-h-24 font-mono" maxLength={100000} value={input.csv} onChange={e => { inputGeneration.current++; setInput({ ...input, csv: e.target.value }); setInputSheet(''); setInputError(''); setConsent(false); }} placeholder={'月份,销量\n一月,12\n二月,18'} /></label>
-      <div className="flex flex-wrap items-center gap-2"><button type="button" className="work-command" onClick={() => inputFile.current?.click()}><FileUp size={16} />导入 CSV / XLSX</button><input ref={inputFile} hidden type="file" accept=".csv,.xlsx" aria-label="选择工作流 CSV 或 XLSX 文件" onChange={e => { void importInputFile(e.target.files?.[0]); e.target.value = ''; }} />{inputSheet && <span role="status" className="text-sm text-ink-secondary">工作表：{inputSheet}</span>}{inputError && <span role="alert" className="text-sm text-danger">{inputError}</span>}</div>
-      <p className="text-xs text-ink-secondary">公共参考材料和 CSV 与上方文件分开使用。CSV 最多 50 行、12 列；运行快照在本机加密保存。</p>
+      <label className="work-label">工作流 CSV<textarea aria-label="工作流 CSV" className="work-input min-h-24 font-mono" maxLength={100000} value={input.csv} onChange={e => { inputGeneration.current++; setSheetNotice(''); setScheduleConsent({}); setInput({ ...input, csv: e.target.value }); setInputSheet(''); setInputError(''); setConsent(false); }} placeholder={'月份,销量\n一月,12\n二月,18'} /></label>
+      <div className="flex flex-wrap items-center gap-2"><button type="button" className="work-command" onClick={() => inputFile.current?.click()}><FileUp size={16} />导入 CSV / XLSX</button><input ref={inputFile} hidden type="file" accept=".csv,.xlsx" aria-label="选择工作流 CSV 或 XLSX 文件" onChange={e => { void importInputFile(e.target.files?.[0]); e.target.value = ''; }} />{workbook.controls(importInputFile, busy)}{sheetNotice && <span className="text-xs text-ink-secondary">{sheetNotice}</span>}{inputSheet && <span role="status" className="text-sm text-ink-secondary">工作表：{inputSheet}</span>}{inputError && <span role="alert" className="text-sm text-danger">{inputError}</span>}</div>
+      <p className="text-xs text-ink-secondary">公共参考材料和 CSV 与上方文件分开使用。表格最多 2,000 条、12 列和 10 万字符，单张图最多 50 条。运行快照在本机加密保存。</p>
       {usesModel && <label className="work-label">工作流默认模型<select aria-label="工作流默认模型" className="work-input" value={chosen} onChange={e => { setProfileId(e.target.value); setConsent(false); }}><option value="">选择模型</option>{store.profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}{accountOption}</select></label>}
       {draft.nodes.flatMap(node => [...(node.agent?.capabilities ?? []), ...(node.capability ? [node.capability] : [])]).filter(resource => resource.kind === 'mcp').map((resource,index) => <span key={resource.id+index} className="inline-flex items-center"><Hint label={'MCP 工具 ' + resource.name}>{hasLocalMcp(resource) ? `本机 stdio · ${resource.localPackage?.name}@${resource.localPackage?.version} · 工具 ${resource.toolName}。运行时按任务启动，并以本机用户权限执行。` : `远程 HTTPS · ${resource.endpoint} · 工具 ${resource.toolName}。执行会发送映射输入并可能产生外部操作。`}</Hint></span>)}
       <WorkflowPreview graph={draft} input={input} routes={routes} missingFiles={missingFiles} />
@@ -532,7 +535,7 @@ export function Workflows({ focus, active = true }: {focus?: { id: string }; act
         <span>运行前需审阅代码：</span>{toReview.map(step => <button key={step.id} type="button" className="work-command"
           onClick={() => { setSelected(step.id); taskNavigation.showInput(); }}>审阅 · {step.title}</button>)}
       </div>}
-      <button className="work-command bg-brand text-white" disabled={busy || !!transfer || !!toReview.length || dirty || !draft.revision || Boolean(store.storageError) || missingFiles.length > 0 || routes.some(route => !route.destination) || Boolean(cloud && !consent) || runs.some(r => r.status === 'running' && r.workflow?.definition.id === draft.id)} onClick={() => void start()}>手动运行工作流</button>
+      <button className="work-command bg-brand text-white" disabled={busy || workbook.pending || !!transfer || !!toReview.length || dirty || !draft.revision || Boolean(store.storageError) || missingFiles.length > 0 || routes.some(route => !route.destination) || Boolean(cloud && !consent) || runs.some(r => r.status === 'running' && r.workflow?.definition.id === draft.id)} onClick={() => void start()}>手动运行工作流</button>
     </section>
     <section aria-label="工作流触发器" className="space-y-3 border-t border-line pt-4"><h2 className="font-semibold">触发器</h2>
       <div><Hint label="触发器说明">触发器只在应用开启且密钥库解锁时运行。包括 reference.added、task.completed 和 todo.completed。关闭客户端期间不会后台执行，错过的工作不会自动重放。云端步骤需要本次授权；含本机 MCP 的工作流不能使用触发器。</Hint></div>
